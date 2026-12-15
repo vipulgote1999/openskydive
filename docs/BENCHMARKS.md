@@ -341,3 +341,16 @@ impl session started (frontend bypassed) -> (uint32 0, {'streams': <[(uint32 40,
 capture: timeout -s INT 30 gst-launch-1.0 -q pipewiresrc path=40 ! videoconvert ! pngenc ! filesink location=/data/data/com.termux/files/home/portal-frame.png
 capture: rc=124 png_ok=True size=5395 err=
 ```
+
+## Loop 29 portal capture backend (recorded)
+
+Gated live test under headless sway (dbus+pipewire+wireplumber+source-built portal-wlr): PortalFrameSource captures a 1280x720 PNG via direct impl session + gst pipewiresrc:
+
+```
+test_portal_frame_source_captures_png (tests.test_live_wayland.TestLivePortalCapture.test_portal_frame_source_captures_png) ... ok
+
+----------------------------------------------------------------------
+Ran 1 test in 25.631s
+
+OK
+```

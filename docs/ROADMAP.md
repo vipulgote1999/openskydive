@@ -282,6 +282,14 @@ captures a valid PNG frame (5395B, 1280x720). The probe gained
 `--capture` (gst argv as separate tokens); the GStreamer plugin
 itself is built from PipeWire source (see BUILDING-TOOLS).
 
+## Loop 29 — PortalFrameSource productized (done, ongoing cycle)
+
+The Loop25-28 portal chain is now a library backend:
+`PortalFrameSource` (direct impl session via gdbus, gst
+pipewiresrc frame capture to transient PNG, in-memory Frame)
+behind `--display-backend portal`, with Wayland input backends
+for control and portal as grim fallback in auto mode.
+
 ## Permanently out of scope (unchanged)
 
 macOS/Windows, proprietary OpenAI code/models/benchmark claims,
