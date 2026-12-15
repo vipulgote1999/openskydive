@@ -37,3 +37,18 @@ PASS type-echo-proof: elapsed=0.741s detail=wayland-live
 PASS capture-after-typing: elapsed=0.254s detail=8937 bytes differs=True
 ALL PASS: True
 ```
+
+## Loop 11 in-process X11 capture (recorded)
+
+libX11 `XGetImage` grab under Xvfb 800x600, then `scripts/benchmark.py --live`:
+
+```
+source: xlib-xgetimage | x11 tool capture
+grab median ms=34.3 size=800x600 png=1476
+OpenSkydive LIVE X11 benchmark (live-x11)
+PASS capture-png: elapsed=0.037s detail=1476 bytes
+PASS type-echo-proof: elapsed=1.535s detail=openskydive-live
+PASS type-second-task: elapsed=1.416s detail=second-task-ok
+PASS capture-after-typing: elapsed=0.061s detail=5399 bytes differs=True
+ALL PASS: True
+```

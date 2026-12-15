@@ -114,6 +114,14 @@ this docs update.
 capture, wtype-typed echo proof into foot, capture-after differs) —
 ALL PASS under headless sway, recorded in docs/BENCHMARKS.md.
 
+## Loop 11 — in-process X11 capture (done, ongoing cycle)
+
+X11 capture now prefers libX11 `XGetImage` in-process (BGRA->RGB,
+PNG-encoded; depth 24/32, tool fallback preserved): grab median
+34.3 ms at 800x600 under Xvfb vs ~0.34 s per scrot-subprocess capture
+in the earlier live benchmark; live suite ALL PASS. Recorded in
+docs/BENCHMARKS.md.
+
 ## Permanently out of scope (unchanged)
 
 macOS/Windows, proprietary OpenAI code/models/benchmark claims,

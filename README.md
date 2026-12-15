@@ -49,7 +49,7 @@ X11 → synthetic and tells you which it chose.
 | Backend | What |
 |---|---|
 | frames/input `synthetic` | Generated desktop + simulated pointer — no display, no key, fully testable |
-| `x11` | Capture via `scrot`/`maim`/`import`; input via `xdotool` (argv-only, no shell) |
+| `x11` | Capture in-process via libX11 `XGetImage` (scrot/maim/import fallback); input via `xdotool` (argv-only, no shell) |
 | `wayland` | Capture via `grim` (wlroots) or xdg-desktop-portal; input via `ydotool`/`wtype` **only where the compositor permits** — never bypasses Wayland security, never falls through to X11 |
 | provider `mock` | Deterministic keyword planner (default/demo) |
 | provider `openai-compatible` | Any OpenAI-compatible `/chat/completions` endpoint, your key in `OPENAI_API_KEY` |
