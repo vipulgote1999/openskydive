@@ -128,5 +128,18 @@ class TestLiveGlobalGrab(unittest.TestCase):
             term.terminate()
 
 
+@unittest.skipUnless(
+    LIVE and os.environ.get("OPENSKYDIVE_LIVE_X11_2SCREEN") == "1",
+    "needs a 2-screen Xvfb wrapper (screen0 800x600, screen1 640x480)")
+class TestLiveX11SecondScreen(unittest.TestCase):
+    def test_capture_second_screen_geometry(self):
+        from openskydive.frames import XlibFrameSource
+
+        src = XlibFrameSource(screen_index=1)
+        frame = src.grab(0)
+        self.assertEqual((frame.width, frame.height), (640, 480))
+        self.assertTrue(frame.encoded.startswith(b"\x89PNG\r\n\x1a\n"))
+
+
 if __name__ == "__main__":
     unittest.main()
