@@ -5,7 +5,8 @@ import unittest
 from openskydive.frames import BackendUnavailable
 from openskydive.overlay import HeadlessOverlay, resolve_overlay
 from openskydive.voice import (
-    CommandSpeechInput, NullSpeechInput, NullSpeechOutput, resolve_speech_input,
+    CommandSpeechInput, MicSpeechInput, NullSpeechInput, NullSpeechOutput,
+    resolve_speech_input,
 )
 
 
@@ -47,6 +48,27 @@ class TestVoice(unittest.TestCase):
     def test_command_stt_failure_is_none_not_crash(self):
         inp = CommandSpeechInput([sys.executable, "-c", "raise SystemExit(3)"])
         self.assertIsNone(inp.transcribe())
+
+    def test_mic_capture_record_transcribe_delete(self):
+        # Real subprocesses: fake recorder writes WAV bytes, fake STT
+        # reads the {audio} file and prints a transcript. The WAV must
+        # be deleted afterwards (never retained).
+        recorder = [sys.executable, "-c",
+                    "import sys;open(sys.argv[1],'wb').write(b'audio-bytes')", "{out}"]
+        stt = [sys.executable, "-c",
+               "import sys;print('heard:'+open(sys.argv[1],'rb').read().decode())",
+               "{audio}"]
+        mic = MicSpeechInput(recorder, stt)
+        self.assertEqual(mic.transcribe(), "heard:audio-bytes")
+        self.assertIsNotNone(mic.last_audio_path)
+        self.assertFalse(os.path.exists(mic.last_audio_path))
+
+    def test_mic_recorder_failure_is_none_not_crash(self):
+        mic = MicSpeechInput(
+            [sys.executable, "-c", "raise SystemExit(2)", "{out}"],
+            [sys.executable, "-c", "print('x')", "{audio}"])
+        self.assertIsNone(mic.transcribe())
+        self.assertFalse(os.path.exists(mic.last_audio_path))
 
     def test_resolve_speech_input_from_env(self):
         saved = os.environ.get("OPENSKYDIVE_STT_CMD")

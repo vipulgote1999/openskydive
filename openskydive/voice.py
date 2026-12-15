@@ -14,6 +14,7 @@ import os
 import shlex
 import shutil
 import subprocess
+import tempfile
 
 
 class NullSpeechOutput:
@@ -83,6 +84,46 @@ class CommandSpeechInput:
         return text or None
 
 
+class MicSpeechInput:
+    """Record with an external recorder, transcribe with an external STT
+    command, delete the audio immediately (F12: never retained).
+
+    recorder argv template uses ``{out}`` for the temp WAV path;
+    stt argv template uses ``{audio}`` (appended if no placeholder).
+    Default recorder: ``arecord`` when present, else OPENSKYDIVE_RECORD_CMD.
+    """
+
+    name = "mic-stt"
+
+    def __init__(self, recorder_argv: list[str], stt_argv: list[str]):
+        self.recorder_argv, self.stt_argv = recorder_argv, stt_argv
+        self.last_audio_path: str | None = None
+
+    def transcribe(self) -> str | None:
+        fd, path = tempfile.mkstemp(suffix=".wav")
+        os.close(fd)
+        os.unlink(path)
+        self.last_audio_path = path
+        try:
+            rec = [a.replace("{out}", path) for a in self.recorder_argv]
+            r = subprocess.run(rec, capture_output=True, timeout=30)
+            if r.returncode != 0 or not os.path.exists(path) or os.path.getsize(path) == 0:
+                return None
+            stt = [a.replace("{audio}", path) for a in self.stt_argv]
+            if not any("{audio}" in a for a in self.stt_argv):
+                stt = stt + [path]
+            r = subprocess.run(stt, capture_output=True, text=True, timeout=60)
+            text = (r.stdout or "").strip()
+            return text or None
+        except Exception:
+            return None
+        finally:
+            try:
+                os.unlink(path)  # audio is never retained
+            except OSError:
+                pass
+
+
 def resolve_speech_input():
     cmd = os.environ.get("OPENSKYDIVE_STT_CMD", "").strip()
     if cmd:
@@ -91,6 +132,24 @@ def resolve_speech_input():
         except ValueError:
             argv = []
         if argv:
+            rec_cmd = os.environ.get("OPENSKYDIVE_RECORD_CMD", "").strip()
+            if "{audio}" in cmd or rec_cmd:
+                if rec_cmd:
+                    try:
+                        rec_argv = shlex.split(rec_cmd)
+                    except ValueError:
+                        rec_argv = []
+                elif shutil.which("arecord"):
+                    rec_argv = ["arecord", "-f", "cd", "-t", "wav", "{out}"]
+                else:
+                    rec_argv = []
+                if rec_argv:
+                    return MicSpeechInput(rec_argv, argv), (
+                        f"mic speech input (recorder {rec_argv[0]}, STT {argv[0]}); "
+                        "audio deleted after transcription")
+                return NullSpeechInput(), (
+                    "speech input needs a recorder: install arecord or set "
+                    "OPENSKYDIVE_RECORD_CMD (with {out} placeholder)")
             return CommandSpeechInput(argv), f"speech input via OPENSKYDIVE_STT_CMD ({argv[0]})"
     return NullSpeechInput(), ("speech input unavailable (set OPENSKYDIVE_STT_CMD "
                                "to your STT command, e.g. whisper-cli); text input still works")

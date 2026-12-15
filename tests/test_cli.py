@@ -36,6 +36,28 @@ class TestCli(unittest.TestCase):
             if saved is not None:
                 os.environ["DISPLAY"] = saved
 
+    def test_voice_flag_uses_real_stt_subprocess(self):
+        import os
+        import sys
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            script = os.path.join(d, "stt.py")
+            with open(script, "w") as fh:
+                fh.write("print('click at 42,77')\n")
+            saved = os.environ.get("OPENSKYDIVE_STT_CMD")
+            os.environ["OPENSKYDIVE_STT_CMD"] = f"{sys.executable} {script}"
+            try:
+                code, out, _ = run(["--voice", "--display-backend", "synthetic",
+                                    "--backend", "mock"])
+            finally:
+                if saved is None:
+                    os.environ.pop("OPENSKYDIVE_STT_CMD", None)
+                else:
+                    os.environ["OPENSKYDIVE_STT_CMD"] = saved
+        self.assertEqual(code, 0)
+        self.assertIn("[voice] click at 42,77", out)
+        self.assertIn("executed click", out)
+
     def test_openai_backend_without_key_is_clear_error(self):
         import os
         saved = os.environ.pop("OPENAI_API_KEY", None)
