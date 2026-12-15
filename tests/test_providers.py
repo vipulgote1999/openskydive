@@ -3,7 +3,8 @@ import unittest
 from openskydive.actions import Action
 from openskydive.frames import SyntheticFrameSource
 from openskydive.providers import (
-    DexterProvider, MockProvider, OpenAICompatibleProvider, ProviderError,
+    DexterProvider, FallbackProvider, MockProvider, OpenAICompatibleProvider,
+    ProviderError,
     gestures_to_actions, resolve_provider,
 )
 
@@ -157,6 +158,45 @@ class TestDexterProvider(unittest.TestCase):
         except ImportError:
             with self.assertRaises(ProviderError):
                 p.plan("click", FRAME, [])
+
+
+class TestFallbackProvider(unittest.TestCase):
+    def test_first_success_after_failure(self):
+        class Boom:
+            name = "boom"
+
+            def plan(self, instruction, frame, history):
+                raise ProviderError("boom")
+
+        acts = FallbackProvider([Boom(), MockProvider()]).plan(
+            "click at 5,6", FRAME, [])
+        self.assertEqual(acts[0].kind, "move")
+
+    def test_all_fail_collects_errors(self):
+        class Boom:
+            name = "boom"
+
+            def plan(self, instruction, frame, history):
+                raise ProviderError("boom")
+
+        p = FallbackProvider([Boom(), Boom()])
+        with self.assertRaises(ProviderError):
+            p.plan("click", FRAME, [])
+        self.assertEqual(len(p.errors), 2)
+
+    def test_resolve_fallback_without_keys_is_mock_only(self):
+        import os
+        saved = {k: os.environ.pop(k, None) for k in
+                 ("OPENAI_API_KEY", "OPENSKYDIVE_DEXTER_WS_URL",
+                  "OPENSKYDIVE_DEXTER_CMD")}
+        try:
+            prov, _ = resolve_provider("fallback")
+            self.assertEqual(prov.name, "fallback")
+            self.assertEqual([p.name for p in prov.providers], ["mock"])
+        finally:
+            for k, v in saved.items():
+                if v is not None:
+                    os.environ[k] = v
 
 
 class TestResolve(unittest.TestCase):

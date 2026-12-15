@@ -280,6 +280,31 @@ class DexterProvider:
         return acts
 
 
+class FallbackProvider:
+    """Try providers in order; first success wins, failures collected.
+
+    A provider returning [] (planner-done) is a success, not a failure.
+    Every returned action still passes the session safety guard."""
+
+    name = "fallback"
+
+    def __init__(self, providers):
+        self.providers = list(providers)
+        self.errors: list[str] = []
+
+    def plan(self, instruction: str, frame: Frame, history: list[str]) -> list[Action]:
+        errors = []
+        for provider in self.providers:
+            try:
+                return provider.plan(instruction, frame, history)
+            except Exception as exc:
+                errors.append(
+                    f"{getattr(provider, 'name', type(provider).__name__)}: {exc}")
+        self.errors = errors
+        raise ProviderError(
+            "all fallback providers failed: " + "; ".join(errors))
+
+
 def resolve_provider(kind: str):
     """Return (provider, notice). 'auto' prefers a configured API provider."""
     kind = (kind or "auto").lower()
@@ -289,6 +314,16 @@ def resolve_provider(kind: str):
         return DexterProvider(), f"dexter provider ({os.environ.get('OPENSKYDIVE_DEXTER_WS_URL', 'ws://127.0.0.1:8765/ws')})"
     if kind == "openai-compatible":
         return OpenAICompatibleProvider.from_env(), "OpenAI-compatible provider (user-supplied key)"
+    if kind == "fallback":
+        chain = []
+        if os.environ.get("OPENAI_API_KEY"):
+            chain.append(OpenAICompatibleProvider.from_env())
+        if (os.environ.get("OPENSKYDIVE_DEXTER_WS_URL")
+                or os.environ.get("OPENSKYDIVE_DEXTER_CMD")):
+            chain.append(DexterProvider())
+        chain.append(MockProvider())
+        return (FallbackProvider(chain),
+                "fallback chain: " + " -> ".join(p.name for p in chain))
     if kind == "auto":
         if os.environ.get("OPENSKYDIVE_DEXTER_WS_URL"):
             return DexterProvider(), "dexter provider (OPENSKYDIVE_DEXTER_WS_URL set)"
