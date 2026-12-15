@@ -316,6 +316,14 @@ gst-launch per grab. Live-verified: two grabs from one pipeline
 under headless sway (second frame after induced damage, since
 screencopy delivery is damage-driven). Recorded in BENCHMARKS.
 
+## Loop 33 — portal perceive→act→perceive agent loop (done, ongoing cycle)
+
+End-to-end on the portal path under headless sway: PortalFrameSource
+grabs a PNG, wlvirtual types an echo proof into foot (file created),
+and the next portal frame differs — perception, action, and
+re-perception all through the direct-impl portal + pure-Python
+Wayland input stack. Recorded in BENCHMARKS.
+
 ## Permanently out of scope (unchanged)
 
 macOS/Windows, proprietary OpenAI code/models/benchmark claims,

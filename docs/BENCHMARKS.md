@@ -367,3 +367,21 @@ Ran 1 test in 3.835s
 
 OK
 ```
+
+## Loop 33 portal agent loop (recorded)
+
+Gated live test under headless sway (portal perceive -> wlvirtual type into foot -> portal re-perceive):
+
+```
+test_portal_perceive_type_perceive_loop (tests.test_live_wayland.TestLivePortalAgentLoop.test_portal_perceive_type_perceive_loop) ... warn: wayland.c:1854: compositor does not implement the xdg-toplevel-icon protocol
+warn: terminal.c:2034: slave exited with signal 1 (Hangup)
+/data/data/com.termux/files/usr/lib/python3.13/subprocess.py:1140: ResourceWarning: subprocess 18454 is still running
+  _warn("subprocess %s is still running" % self.pid,
+ResourceWarning: Enable tracemalloc to get the object allocation traceback
+ok
+
+----------------------------------------------------------------------
+Ran 1 test in 9.616s
+
+OK
+```
