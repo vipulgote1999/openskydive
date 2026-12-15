@@ -75,7 +75,7 @@ or retained by OpenSkydive.
   explicit opt-in.
 - **Blocked always**: destructive shell patterns (`rm -rf /`, `curl|sh`,
   `sudo shutdown`, credential strings…) can never execute.
-- Every executed action records a deterministic risk score (0–100) in
+- Every executed action records a deterministic risk score (0–100; IP-literal transfers and credential+transfer score 70, command substitution 60) in
   its event record / `--events-json` export.
 - **No retention**: screen frames and mic audio are never written by
   default (latest frame only, in memory). `--retain-frames` is opt-in.

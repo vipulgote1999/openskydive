@@ -290,6 +290,15 @@ pipewiresrc frame capture to transient PNG, in-memory Frame)
 behind `--display-backend portal`, with Wayland input backends
 for control and portal as grim fallback in auto mode.
 
+## Loop 30 — risk scorer v2 tiers (done, ongoing cycle)
+
+`SafetyGuard.score()` gains tiers: IP-literal transfers and
+credential+transfer combinations score 70, command substitution
+in typed text scores 60 and is now also denied pending review by
+`check()`. Drag gained a sixth failed strategy (relative motion
+while held, after absolute approach + dwell) and remains gated
+behind OPENSKYDIVE_LIVE_WLPOINTER_DRAG=1.
+
 ## Permanently out of scope (unchanged)
 
 macOS/Windows, proprietary OpenAI code/models/benchmark claims,
