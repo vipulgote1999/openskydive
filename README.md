@@ -122,7 +122,7 @@ or retained by OpenSkydive.
 ## Benchmarks
 
 ```bash
-make benchmark   # local task+latency suite (synthetic/mock; recorded in docs/BENCHMARKS.md)
+make benchmark   # local task+latency suite (synthetic/mock + fixture-server HTTP latency; recorded in docs/BENCHMARKS.md)
 python3 scripts/benchmark.py --live   # real X11 desktop tasks (DISPLAY + xdotool/scrot/xterm)
 python3 scripts/benchmark.py --live-wayland   # real Wayland tasks (sway + grim/wtype/foot)
 ```

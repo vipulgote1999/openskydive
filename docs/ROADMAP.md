@@ -184,6 +184,13 @@ something after the last acted partial.
 (text-only events without a TTS tool), for hands-free operation;
 off by default, speak-actions themselves are not double-announced.
 
+## Loop 20 — fixture-server HTTP latency in benchmark (done, ongoing cycle)
+
+Local benchmark now measures median OpenAI-compatible `plan()`
+latency over a real localhost socket against the shipped
+mock_openai_server fixture (frame PNG encode + HTTP + mock planning),
+recorded in docs/BENCHMARKS.md.
+
 ## Permanently out of scope (unchanged)
 
 macOS/Windows, proprietary OpenAI code/models/benchmark claims,
