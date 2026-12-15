@@ -310,5 +310,41 @@ class TestLivePortalCapture(unittest.TestCase):
             src.close()
 
 
+@unittest.skipUnless(
+    os.environ.get("OPENSKYDIVE_LIVE_PORTAL") == "1"
+    and os.environ.get("WAYLAND_DISPLAY")
+    and shutil.which("foot"),
+    "needs portal live wrapper (dbus+sway+pipewire+wireplumber+portal-wlr backend)")
+class TestLivePortalAgentLoop(unittest.TestCase):
+    def test_portal_perceive_type_perceive_loop(self):
+        import tempfile
+        from openskydive.portal import PortalFrameSource
+        from openskydive.wlvirtual import WlVirtualKeyboardClient
+
+        with tempfile.TemporaryDirectory() as d:
+            proof = os.path.join(d, "proof.txt")
+            foot = subprocess.Popen(["foot"])
+            src = PortalFrameSource(capture_timeout=25)
+            kb = WlVirtualKeyboardClient()
+            try:
+                time.sleep(3.0)
+                frame0 = src.grab(0)
+                self.assertTrue(frame0.encoded.startswith(b"\x89PNG\r\n\x1a\n"))
+                kb.type_text(f"echo portal-loop > {proof}\n")
+                deadline = time.time() + 8
+                while time.time() < deadline and not os.path.exists(proof):
+                    time.sleep(0.25)
+                self.assertTrue(os.path.exists(proof),
+                                "foot shell received no typed command via wlvirtual")
+                time.sleep(1.0)
+                frame1 = src.grab(1)
+                self.assertTrue(frame1.encoded.startswith(b"\x89PNG\r\n\x1a\n"))
+                self.assertNotEqual(frame0.encoded, frame1.encoded)
+            finally:
+                src.close()
+                kb.close()
+                foot.terminate()
+
+
 if __name__ == "__main__":
     unittest.main()
