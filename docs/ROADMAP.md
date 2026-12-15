@@ -333,6 +333,14 @@ foot, next portal frame shows the result. Supporting fixes:
 configurable first-frame timeout for slow sources, mock type
 actions capture dotted paths and terminate with newline.
 
+## Loop 35 — seed-trained naive-Bayes risk signal (done, ongoing cycle)
+
+`SafetyGuard.ml_risk()` scores typed text with a tiny embedded-
+corpus naive-Bayes classifier (Laplace smoothing, stdlib only);
+executed type/key events record `ml=<probability>` alongside the
+deterministic risk score. Honest scope: seed-trained toy model,
+not production ML (F11 remains partial).
+
 ## Permanently out of scope (unchanged)
 
 macOS/Windows, proprietary OpenAI code/models/benchmark claims,
