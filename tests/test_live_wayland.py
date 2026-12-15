@@ -115,5 +115,36 @@ class TestLiveWaylandNamedOutput(unittest.TestCase):
         self.assertGreater(len(frame.encoded), 100)
 
 
+@unittest.skipUnless(
+    os.environ.get("OPENSKYDIVE_LIVE_WLVIRTUAL") == "1"
+    and os.environ.get("WAYLAND_DISPLAY")
+    and shutil.which("foot"),
+    "needs wlvirtual live wrapper (sway + foot, WAYLAND_DISPLAY set)")
+class TestLiveWlVirtualTyping(unittest.TestCase):
+    def test_wlvirtual_types_into_foot(self):
+        from openskydive.wlvirtual import WlVirtualKeyboardClient
+
+        with TemporaryDirectory() as d:
+            proof = os.path.join(d, "proof.txt")
+            foot = subprocess.Popen(["foot"])
+            client = WlVirtualKeyboardClient()
+            try:
+                time.sleep(5.0)
+                client.type_text(f"echo wlvirtual-live > {proof}\n")
+                deadline = time.time() + 8
+                ok = False
+                while time.time() < deadline:
+                    if (os.path.exists(proof)
+                            and open(proof).read().strip() == "wlvirtual-live"):
+                        ok = True
+                        break
+                    time.sleep(0.25)
+                self.assertTrue(
+                    ok, "foot shell received no typed command via wlvirtual")
+            finally:
+                client.close()
+                foot.terminate()
+
+
 if __name__ == "__main__":
     unittest.main()
