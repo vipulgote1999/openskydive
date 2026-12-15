@@ -74,5 +74,33 @@ class TestLiveWaylandOverlay(unittest.TestCase):
                             if e["kind"] == "overlay_text"))
 
 
+@unittest.skipUnless(LIVE, "live layer-shell test needs WAYLAND_DISPLAY + grim/wtype/foot")
+class TestLiveLayerShellOverlay(unittest.TestCase):
+    def test_layer_shell_changes_screenshot(self):
+        import ctypes
+        try:
+            ctypes.CDLL("libgtk-layer-shell.so.0")
+        except OSError:
+            try:
+                ctypes.CDLL("libgtk-layer-shell.so")
+            except OSError:
+                self.skipTest("libgtk-layer-shell not installed")
+        from openskydive.frames import resolve_frame_source
+        from openskydive.overlay import LayerShellOverlay
+
+        src, _ = resolve_frame_source("wayland")
+        before = src.grab(0).encoded
+        ov = LayerShellOverlay()
+        try:
+            ov.show_text("OpenSkydive layer-shell overlay proof")
+            ov.pump()
+            time.sleep(0.5)
+            ov.pump()
+            after = src.grab(1).encoded
+        finally:
+            ov.close()
+        self.assertNotEqual(before, after)
+
+
 if __name__ == "__main__":
     unittest.main()
