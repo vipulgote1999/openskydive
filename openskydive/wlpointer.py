@@ -227,7 +227,16 @@ class WlVirtualPointerClient:
              button: int = BTN_LEFT) -> None:
         with self._lock:
             self._ensure_connected()
-            self._motion_to_locked(x1, y1)
+            # Approach the grab point in steps and settle: a direct
+            # jump may not generate pointer-enter/focus on the target
+            # surface before the press on some compositors.
+            cx, cy = self._pos
+            approach = max(1, max(abs(x1 - cx), abs(y1 - cy)) // 40)
+            for i in range(1, approach + 1):
+                self._motion_to_locked(cx + (x1 - cx) * i // approach,
+                                       cy + (y1 - cy) * i // approach)
+                time.sleep(0.02)
+            time.sleep(0.2)
             self._button_locked(button, True)
             time.sleep(0.05)
             # Stream intermediate motions: compositors' drag grabs
