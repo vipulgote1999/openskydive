@@ -22,5 +22,11 @@ class TestPortalProbeParsing(unittest.TestCase):
         self.assertIsNone(portal_probe.extract_handle(""))
 
 
+    def test_parse_response_code(self):
+        self.assertEqual(portal_probe.parse_response_code("(uint32 0, @a{sv} {})"), 0)
+        self.assertEqual(portal_probe.parse_response_code("(uint32 1, @a{sv} {})"), 1)
+        self.assertIsNone(portal_probe.parse_response_code("Error: something"))
+
+
 if __name__ == "__main__":
     unittest.main()

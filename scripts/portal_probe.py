@@ -8,7 +8,7 @@ back to calling the wlr impl backend directly
 (org.freedesktop.impl.portal.desktop.wlr), which bypasses frontend
 permission checks such as Android's /proc/<pid>/root restrictions.
 
-Exit codes: 0 = session handle created (frontend or impl),
+Exit codes: 0 = session created (+sources/start via impl when available),
 2 = ScreenCast interface absent everywhere, 1 = other failure.
 """
 import re
@@ -29,6 +29,11 @@ _SELECT_OPTS = ("@a{sv} {'types': <uint32 3>, 'multiple': <false>, "
 def extract_handle(text: str) -> str | None:
     m = re.search(r"/org/freedesktop/portal/desktop/request/[A-Za-z0-9_]+", text or "")
     return m.group(0) if m else None
+
+
+def parse_response_code(text: str) -> int | None:
+    m = re.search(r"uint32 (\d+)", text or "")
+    return int(m.group(1)) if m else None
 
 
 def call(method: str, *args: str, dest: str = DEST, path: str = PATH,
@@ -67,11 +72,23 @@ def main() -> int:
     if rc2 == 0:
         print(f"impl session created: request={request_handle} "
               f"session={session_handle} -> {out2}", flush=True)
-        call("SelectSources", request_handle, session_handle,
-             "openskydive", _SELECT_OPTS,
-             dest=IMPL_DEST, path=IMPL_PATH, iface=IMPL_IFACE)
-        print("result: impl session created (frontend bypassed)", flush=True)
-        return 0
+        sel_out, sel_rc = call("SelectSources", request_handle, session_handle,
+                               "openskydive", _SELECT_OPTS,
+                               dest=IMPL_DEST, path=IMPL_PATH, iface=IMPL_IFACE)
+        if sel_rc != 0 or parse_response_code(sel_out) != 0:
+            print("result: impl SelectSources did not succeed (see above)",
+                  flush=True)
+            return 1
+        start_request = "/org/freedesktop/portal/desktop/request/openskydive_start"
+        out3, rc3 = call("Start", start_request, session_handle,
+                         "openskydive", "", "@a{sv} {}",
+                         dest=IMPL_DEST, path=IMPL_PATH, iface=IMPL_IFACE)
+        if rc3 == 0 and parse_response_code(out3) == 0:
+            print(f"result: impl session started (frontend bypassed) "
+                  f"-> {out3}", flush=True)
+            return 0
+        print("result: impl Start did not succeed (see above)", flush=True)
+        return 1
 
     combined = out + out2
     if "UnknownMethod" in combined or "No such interface" in combined:
