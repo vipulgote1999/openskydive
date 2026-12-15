@@ -16,6 +16,21 @@ class TestFrames(unittest.TestCase):
         self.assertTrue(png.startswith(b"\x89PNG\r\n\x1a\n"))
         self.assertEqual(frame_png(frame), png)
 
+    def test_synthetic_pixels_unchanged_after_optimisation(self):
+        src = SyntheticFrameSource(320, 200)
+        px = src.grab(0).pixels
+
+        def pix(x, y):
+            i = (y * 320 + x) * 3
+            return tuple(px[i:i + 3])
+
+        self.assertEqual(pix(0, 0), (0, 0, 128))
+        self.assertEqual(pix(319, 199), ((319 * 255) // 320, (199 * 255) // 200, 128))
+        self.assertEqual(pix(0, 15), (255, 255, 255))    # moving box at seq 0
+        self.assertEqual(pix(39, 29), (255, 255, 255))
+        self.assertNotEqual(pix(100, 15), (255, 255, 255))
+        self.assertEqual(len(px), 320 * 200 * 3)
+
     def test_latest_buffer_skips_stale_frames(self):
         buf = LatestFrameBuffer()
         prod = FrameProducer(SyntheticFrameSource(32, 20), buf, fps=200)

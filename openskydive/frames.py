@@ -115,22 +115,35 @@ class SyntheticFrameSource:
 
     def __init__(self, width: int = 320, height: int = 200) -> None:
         self.width, self.height = width, height
+        self._bg = self._render_background()
+
+    def _render_background(self) -> bytes:
+        """Gradient cached once; grab() copies it and stamps only the box.
+        (Was a full per-pixel Python loop per frame: ~19 ms/frame at
+        320x200; pixel-identical output, measured in benchmark loop.)"""
+        w, h = self.width, self.height
+        rows = []
+        for y in range(h):
+            row = bytearray(w * 3)
+            g = (y * 255) // h
+            for x in range(w):
+                i = x * 3
+                row[i] = (x * 255) // w
+                row[i + 1] = g
+                row[i + 2] = 128
+            rows.append(bytes(row))
+        return b"".join(rows)
 
     def grab(self, seq: int) -> Frame:
         w, h = self.width, self.height
-        px = bytearray(w * h * 3)
+        px = bytearray(self._bg)
         box_x = (seq * 7) % max(1, w - 41)
-        for y in range(h):
-            row = y * w * 3
-            for x in range(w):
-                i = row + x * 3
-                px[i] = (x * 255) // w
-                px[i + 1] = (y * 255) // h
-                px[i + 2] = 128
-        for y in range(10, 30):
-            for x in range(box_x, box_x + 40):
-                i = (y * w + x) * 3
-                px[i:i + 3] = b"\xff\xff\xff"
+        box_w = max(0, min(40, w - box_x))
+        if box_w and h > 10:
+            band = b"\xff" * (box_w * 3)
+            for y in range(10, min(30, h)):
+                start = (y * w + box_x) * 3
+                px[start:start + len(band)] = band
         return Frame(seq=seq, timestamp=time.monotonic(), width=w, height=h,
                      source=self.name, pixels=bytes(px))
 
