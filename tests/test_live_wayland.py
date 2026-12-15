@@ -1,0 +1,58 @@
+"""Live Wayland tests — opt-in only.
+
+Run under a wlroots compositor (e.g. headless sway) with grim + wtype
+(built from source on Termux, see docs/BUILDING-TOOLS.md) on PATH:
+
+    WLR_BACKENDS=headless sway &
+    WAYLAND_DISPLAY=wayland-1 OPENSKYDIVE_LIVE_WAYLAND=1 \\
+        python3 -m unittest tests.test_live_wayland -v
+
+Skipped unless OPENSKYDIVE_LIVE_WAYLAND=1, WAYLAND_DISPLAY is set, and
+grim, wtype and foot are on PATH — so headless CI skips.
+"""
+import os
+import shutil
+import subprocess
+import time
+import unittest
+from tempfile import TemporaryDirectory
+
+LIVE = (os.environ.get("OPENSKYDIVE_LIVE_WAYLAND") == "1"
+        and bool(os.environ.get("WAYLAND_DISPLAY"))
+        and all(shutil.which(t) for t in ("grim", "wtype", "foot")))
+
+
+@unittest.skipUnless(LIVE, "live Wayland test: OPENSKYDIVE_LIVE_WAYLAND=1 + WAYLAND_DISPLAY + grim/wtype/foot")
+class TestLiveWayland(unittest.TestCase):
+    def test_capture_returns_real_png(self):
+        from openskydive.frames import resolve_frame_source
+
+        src, _ = resolve_frame_source("wayland")
+        frame = src.grab(0)
+        self.assertTrue(frame.encoded.startswith(b"\x89PNG\r\n\x1a\n"))
+        self.assertGreater(len(frame.encoded), 100)
+
+    def test_typing_into_foot_writes_proof_file(self):
+        from openskydive.input_backends import WaylandInputBackend
+
+        backend = WaylandInputBackend()
+        self.assertEqual(backend.tool, "wtype")  # ydotool is /dev/uinput-blocked here
+        with TemporaryDirectory() as d:
+            proof = os.path.join(d, "proof.txt")
+            foot = subprocess.Popen(["foot"])
+            try:
+                time.sleep(3.0)
+                backend.type_text(f"echo wayland-live > {proof}")
+                backend.press_key(("Return",))
+                deadline = time.time() + 8
+                while time.time() < deadline and not os.path.exists(proof):
+                    time.sleep(0.25)
+                self.assertTrue(os.path.exists(proof),
+                                "foot shell received no typed command via wtype")
+                self.assertEqual(open(proof).read().strip(), "wayland-live")
+            finally:
+                foot.terminate()
+
+
+if __name__ == "__main__":
+    unittest.main()
