@@ -27,6 +27,19 @@ class TestFrames(unittest.TestCase):
         self.assertGreaterEqual(buf.produced, 5)
         self.assertGreater(buf.skipped, 0)  # continuous feed: planner takes newest
 
+    def test_get_newer_than_waits_for_stream_to_advance(self):
+        buf = LatestFrameBuffer()
+        prod = FrameProducer(SyntheticFrameSource(32, 20), buf, fps=200)
+        prod.start()
+        try:
+            first = buf.get_latest(timeout=1.0)
+            self.assertIsNotNone(first)
+            newer = buf.get_newer_than(first.seq, timeout=1.0)
+            self.assertIsNotNone(newer)
+            self.assertGreater(newer.seq, first.seq)
+        finally:
+            prod.stop(); prod.join(timeout=2)
+
     def test_auto_backend_without_display_is_synthetic(self):
         import os
         saved = {k: os.environ.pop(k, None) for k in ("DISPLAY", "WAYLAND_DISPLAY")}

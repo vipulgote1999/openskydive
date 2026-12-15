@@ -85,6 +85,24 @@ class LatestFrameBuffer:
                 return self._frame
             return None
 
+    def get_newer_than(self, seq: int, timeout: float = 0.5) -> Frame | None:
+        """Wait for a frame newer than `seq` (the live feed advancing).
+
+        Returns the newest frame once one arrives, or None on timeout —
+        callers then typically fall back to get_latest().
+        """
+        deadline = time.monotonic() + timeout
+        with self._cond:
+            while self._frame is not None and self._frame.seq <= seq:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return None
+                self._cond.wait(remaining)
+            if self._frame is not None and self._frame.seq > seq:
+                self.consumed += 1
+                return self._frame
+            return None
+
     @property
     def skipped(self) -> int:
         return max(0, self.produced - self.consumed)
