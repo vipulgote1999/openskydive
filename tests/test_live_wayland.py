@@ -346,5 +346,44 @@ class TestLivePortalAgentLoop(unittest.TestCase):
                 foot.terminate()
 
 
+@unittest.skipUnless(
+    os.environ.get("OPENSKYDIVE_LIVE_PORTAL") == "1"
+    and os.environ.get("WAYLAND_DISPLAY")
+    and shutil.which("foot"),
+    "needs portal live wrapper (dbus+sway+pipewire+wireplumber+portal-wlr backend)")
+class TestLivePortalSessionLoop(unittest.TestCase):
+    def test_session_driven_portal_loop(self):
+        import tempfile
+        from openskydive.input_backends import WaylandInputBackend
+        from openskydive.portal import PortalFrameSource
+        from openskydive.providers import MockProvider
+        from openskydive.safety import SafetyGuard
+        from openskydive.session import AgentSession, SessionConfig
+
+        with tempfile.TemporaryDirectory() as d:
+            proof = os.path.join(d, "proof.txt")
+            foot = subprocess.Popen(["foot"])
+            src = PortalFrameSource(capture_timeout=25)
+            session = AgentSession(
+                src, WaylandInputBackend(), MockProvider(),
+                guard=SafetyGuard(), overlay=None,
+                config=SessionConfig(fps=1, frame_wait_timeout=25.0,
+                                     first_frame_timeout=30.0))
+            try:
+                time.sleep(3.0)
+                result = session.run_instruction(
+                    f"type echo portal-session > {proof}")
+                self.assertTrue(result.executed, result.events)
+                deadline = time.time() + 8
+                while time.time() < deadline and not os.path.exists(proof):
+                    time.sleep(0.25)
+                self.assertTrue(os.path.exists(proof),
+                                "foot shell received no typed command via wlvirtual")
+                self.assertEqual(open(proof).read().strip(), "portal-session")
+            finally:
+                src.close()
+                foot.terminate()
+
+
 if __name__ == "__main__":
     unittest.main()
