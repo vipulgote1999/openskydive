@@ -3,7 +3,7 @@ import sys
 import unittest
 
 from openskydive.frames import BackendUnavailable
-from openskydive.overlay import HeadlessOverlay, resolve_overlay
+from openskydive.overlay import HeadlessOverlay, WaylandOverlay, resolve_overlay
 from openskydive.voice import (
     CommandSpeechInput, MicSpeechInput, NullSpeechInput, NullSpeechOutput,
     resolve_speech_input,
@@ -24,6 +24,52 @@ class TestOverlay(unittest.TestCase):
         self.assertEqual(ov.events[-1]["kind"], "overlay_style")
         with self.assertRaises(ValueError):
             ov.set_style(bg="not-a-color")
+
+    def test_wayland_overlay_uses_notify_send(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            record = os.path.join(d, "record.txt")
+            bin_dir = os.path.join(d, "bin")
+            os.makedirs(bin_dir)
+            script = os.path.join(bin_dir, "notify-send")
+            with open(script, "w") as fh:
+                fh.write("#!/usr/bin/env python3\n"
+                         "import sys\n"
+                         f"open({record!r}, 'a').write(' '.join(sys.argv[1:]) + chr(10))\n")
+            os.chmod(script, 0o755)
+            saved = (os.environ.get("PATH"), os.environ.get("WAYLAND_DISPLAY"))
+            os.environ["PATH"] = bin_dir + os.pathsep + (saved[0] or "")
+            os.environ["WAYLAND_DISPLAY"] = "wayland-test"
+            try:
+                ov = WaylandOverlay()
+                ov.show_text("hello wayland")
+                ov.annotate(10, 20, 5, "here")
+                ov.set_style(bg="red", font_size=20)
+            finally:
+                if saved[0] is None:
+                    os.environ.pop("PATH", None)
+                else:
+                    os.environ["PATH"] = saved[0]
+                if saved[1] is None:
+                    os.environ.pop("WAYLAND_DISPLAY", None)
+                else:
+                    os.environ["WAYLAND_DISPLAY"] = saved[1]
+            content = open(record).read()
+            self.assertIn("hello wayland", content)
+            self.assertIn("here (10, 20)", content)
+            self.assertEqual(ov.style, {"bg": "red", "font_size": 20})
+            self.assertTrue(all(e.get("delivered")
+                                for e in ov.events
+                                if e["kind"] in ("overlay_text", "annotate")))
+
+    def test_wayland_overlay_requires_display(self):
+        saved = os.environ.pop("WAYLAND_DISPLAY", None)
+        try:
+            with self.assertRaises(BackendUnavailable):
+                WaylandOverlay()
+        finally:
+            if saved is not None:
+                os.environ["WAYLAND_DISPLAY"] = saved
 
     def test_auto_without_display_is_headless(self):
         saved = os.environ.pop("DISPLAY", None)

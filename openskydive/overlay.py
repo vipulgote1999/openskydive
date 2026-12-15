@@ -5,6 +5,8 @@ from __future__ import annotations
 
 import os
 import re
+import shutil
+import subprocess
 import threading
 
 from .frames import BackendUnavailable
@@ -56,6 +58,71 @@ class HeadlessOverlay:
         if font_size is not None:
             self.style["font_size"] = _validate_font_size(font_size)
         self._emit("overlay_style", **self.style)
+
+    def close(self) -> None:
+        pass
+
+
+class WaylandOverlay:
+    """Wayland overlay via desktop notifications (daemon-agnostic).
+
+    Uses `notify-send` (libnotify) -> whatever notification daemon the
+    session runs (mako/swaync/dunst...). Text/annotations appear as
+    notifications; set_style is validated+stored (daemon-specific
+    visual styling is not applied here). Delivery failure is recorded
+    (delivered=False), never crashes the session.
+    On Termux there is no Wayland notification daemon available
+    (dunst is X11-only there; mako needs xproto/sd-bus-provider
+    packages that Termux does not ship) — the notify path is proven
+    against X11 dunst under Xvfb; on normal distros any daemon works.
+    """
+
+    name = "wayland"
+
+    def __init__(self, notify_send: str = "notify-send"):
+        if not os.environ.get("WAYLAND_DISPLAY"):
+            raise BackendUnavailable(
+                "Wayland overlay requires WAYLAND_DISPLAY (not set).")
+        path = shutil.which(notify_send)
+        if not path:
+            raise BackendUnavailable(
+                "notify-send not found: install libnotify and run a "
+                "notification daemon (mako/swaync/dunst).")
+        self._notify_send = path
+        self.events: list[dict] = []
+        self.style: dict = {}
+
+    def _notify(self, summary: str, body: str = "") -> bool:
+        argv = [self._notify_send, "-a", "OpenSkydive", summary]
+        if body:
+            argv.append(body)
+        try:
+            r = subprocess.run(argv, capture_output=True, timeout=10,
+                               stdin=subprocess.DEVNULL)
+            return r.returncode == 0
+        except Exception:
+            return False
+
+    def show_text(self, text: str) -> None:
+        delivered = self._notify(text[:120])
+        self.events.append({"kind": "overlay_text", "text": text,
+                            "delivered": delivered})
+
+    def annotate(self, x: int, y: int, radius: int = 28, label: str = "") -> None:
+        delivered = self._notify(f"◎ {label or 'here'} ({x}, {y})",
+                                 f"radius {radius}")
+        self.events.append({"kind": "annotate", "x": x, "y": y,
+                            "radius": radius, "label": label,
+                            "delivered": delivered})
+
+    def set_style(self, bg=None, fg=None, font_size=None) -> None:
+        if bg is not None:
+            self.style["bg"] = _validate_color(bg)
+        if fg is not None:
+            self.style["fg"] = _validate_color(fg)
+        if font_size is not None:
+            self.style["font_size"] = _validate_font_size(font_size)
+        self.events.append({"kind": "overlay_style", **self.style})
 
     def close(self) -> None:
         pass
@@ -152,7 +219,14 @@ def resolve_overlay(kind: str, on_stop=None):
         return HeadlessOverlay(), "headless overlay (events only)"
     if kind == "tk":
         return TkOverlay(on_stop=on_stop), "tk overlay window"
+    if kind == "wayland":
+        return WaylandOverlay(), "wayland overlay (notify-send)"
     if kind == "auto":
+        if os.environ.get("WAYLAND_DISPLAY"):
+            try:
+                return WaylandOverlay(), "wayland overlay (notify-send)"
+            except BackendUnavailable:
+                pass
         if os.environ.get("DISPLAY"):
             try:
                 return TkOverlay(on_stop=on_stop), "tk overlay window"
