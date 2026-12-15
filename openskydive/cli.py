@@ -67,7 +67,8 @@ def build_session(args):
     return session, speech_input, notices
 
 
-def _print_result(result, out=sys.stdout) -> None:
+def _print_result(result, out=None) -> None:
+    out = out or sys.stdout
     print(f"[{result.input_mode}] {result.instruction}", file=out)
     for ev in result.events:
         line = f"  {ev.kind}"
