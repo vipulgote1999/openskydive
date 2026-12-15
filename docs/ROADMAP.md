@@ -82,6 +82,12 @@ the text bigger”), session dispatch to Tk/headless `set_style`, REPL
 Dexter) tried in order per step, mock last; failures collected and
 surfaced, first success wins. Commit efd7759 + this docs update.
 
+## Loop 6 — packaging completeness (done, ongoing cycle)
+
+`MANIFEST.in` now includes scripts/tests/docs/Makefile in the sdist;
+verified by building sdist+wheel with `python -m build` (wheel built
+from the sdist) and inspecting contents.
+
 ## Permanently out of scope (unchanged)
 
 macOS/Windows, proprietary OpenAI code/models/benchmark claims,
