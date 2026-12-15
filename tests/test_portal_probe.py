@@ -28,5 +28,22 @@ class TestPortalProbeParsing(unittest.TestCase):
         self.assertIsNone(portal_probe.parse_response_code("Error: something"))
 
 
+    def test_extract_stream_node(self):
+        out = ("(uint32 0, {'streams': <[(uint32 31, "
+               "{'position': <(0, 0)>, 'size': <(1280, 720)>})]>, "
+               "'persist_mode': <uint32 0>})")
+        self.assertEqual(portal_probe.extract_stream_node(out), 31)
+        self.assertIsNone(
+            portal_probe.extract_stream_node("(uint32 1, @a{sv} {})"))
+
+    def test_gst_capture_argv(self):
+        argv = portal_probe.gst_capture_argv(31, "/tmp/frame.png", timeout=9)
+        self.assertIn("pipewiresrc", argv)
+        self.assertIn("path=31", argv)
+        self.assertIn("pngenc", argv)
+        self.assertIn("location=/tmp/frame.png", argv)
+        self.assertEqual(argv[:4], ["timeout", "-s", "INT", "9"])
+
+
 if __name__ == "__main__":
     unittest.main()
