@@ -89,10 +89,11 @@ or retained by OpenSkydive.
   observed under Termux Xvfb (widget-invoke verified instead), and a
   global X11 keyboard grab (XRecord) is not implemented — Esc-Esc works
   in the focused terminal via the key watcher.
-- Wayland portal consent flows: probed and reported clearly; full
-  interactive portal sessions are partial. X11 is live-verified (real
-  xterm typed into via our backend under Xvfb; see
-  `tests/test_live_x11.py`, opt-in with `OPENSKYDIVE_LIVE_X11=1`).
+- Wayland is live-verified under headless sway (grim capture + wtype
+  typing into foot; tools built from source — `docs/BUILDING-TOOLS.md`,
+  gated tests `tests/test_live_wayland.py`). Interactive portal consent
+  dialogs remain partial; the `ydotool` path is unproven (`/dev/uinput`
+  denied in Termux). X11 is likewise live-verified (`tests/test_live_x11.py`).
 - No speed/accuracy benchmark claims are made (OpenAI's 17–26× and
   OSWorld numbers are *their* model's, per `SPEC.md` E6).
 
