@@ -54,5 +54,25 @@ class TestLiveWayland(unittest.TestCase):
                 foot.terminate()
 
 
+@unittest.skipUnless(
+    LIVE and shutil.which("notify-send")
+    and os.environ.get("DBUS_SESSION_BUS_ADDRESS"),
+    "needs notify-send + session bus + running notification daemon (mako/swaync/dunst)")
+class TestLiveWaylandOverlay(unittest.TestCase):
+    def test_notification_changes_screenshot(self):
+        from openskydive.frames import resolve_frame_source
+        from openskydive.overlay import WaylandOverlay
+
+        src, _ = resolve_frame_source("wayland")
+        before = src.grab(0).encoded
+        ov = WaylandOverlay()
+        ov.show_text("OpenSkydive Wayland overlay proof")
+        time.sleep(1.5)
+        after = src.grab(1).encoded
+        self.assertNotEqual(before, after)
+        self.assertTrue(any(e.get("delivered") for e in ov.events
+                            if e["kind"] == "overlay_text"))
+
+
 if __name__ == "__main__":
     unittest.main()
