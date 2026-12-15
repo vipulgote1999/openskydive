@@ -1,0 +1,76 @@
+# OpenSkydive continuous-improvement ROADMAP
+
+Loop discipline (per the active goal): parallel research tracks → this
+plan → build something BIG → verify (tests + live proof) → small atomic
+commits pushed to the public repo → SPEC.md updated → next loop. The
+loop has no end and no stopping criteria except the user's explicit stop.
+
+## Loop 0 — parallel audit (done, this commit)
+
+Tracks dispatched in parallel and integrated here:
+
+- **A. SPEC audit:** remaining partial/not-done = F2 voice partial
+  (realtime audio-tokens not-done), F3 early action not-done, F4 Wayland
+  partial, F6 voice restyling not-done, F7 global X11 grab not-done,
+  F11 ML safety classifiers not-done, F13 tiers not-done, F14 benchmarks
+  not-done, E8 live Dexter serve partial.
+- **B. Upstream:** `saadkamal/opensky` (MIT, actively pushed) remains the
+  prior-art GUI; `Steelman-Labs/dexter` (Apache-2.0) client/server/MCP is
+  the integration surface for Dexter-1 (our bridge targets it).
+- **C. Host feasibility (this machine):** `weston` present but no
+  wlroots tools; **sway 1.10.1 + foot 1.27 are installable** from the
+  Termux x11 repo (aarch64) → headless wlroots capture/input is
+  attemptable. `/dev/uinput` → Permission denied → `ydotool` input is
+  evidence-blocked here; `wtype` (virtual-keyboard protocol) is the
+  candidate path. `libX11.so`/`libXtst.so`/`libXi.so` present → an
+  XRecord-based global key watcher via ctypes is attemptable.
+- **D. Benchmark baseline:** synthetic 320×200 frame grab ≈ 19 ms median
+  (pure-Python pixel loops) — optimisation target ≤5 ms. Session has no
+  per-step timing metrics today — add them before optimising performers.
+
+## Loop 1 — BIG: global stop + Wayland live (next)
+
+1. **Global Esc-Esc (F7 upgrade):** XRecord ctypes watcher (passive,
+   unfocused) with graceful fallback; live proof = xdotool Escape×2
+   stops a session while another window has focus under Xvfb.
+2. **Wayland live (F4 upgrade):** install sway+foot(+grim/wtype if
+   packaged); headless sway (`WLR_BACKENDS=headless`), capture via grim
+   or the screencopy path, input via wtype into foot; gated live tests
+   mirroring the X11 xterm proof. ydotool closed with /dev/uinput
+   evidence if it fails.
+3. SPEC F4/F7 re-labelled from these proofs.
+
+## Loop 2 — BIG: streaming voice + early action (F2/F3)
+
+- Streaming STT transport: external command emitting partial
+  transcripts line-by-line on stdout; session starts the first step on
+  a stable partial (heuristic prefix) before the final transcript.
+- Overlay restyle commands (F6): `/overlay bg … fg …` + voice phrase
+  mapping to concrete settings.
+- Tests: fake streaming STT subprocess; partial-trigger timing test.
+
+## Loop 3 — BIG: backends you can actually run + benchmarks (F14/E8)
+
+- `scripts/dexter_bridge.py`: preset bridge driving a locally installed
+  Steelman dexter client (env `OPENSKYDIVE_DEXTER_CMD`), documented
+  setup; live GPU inference stays partial (hardware-blocked, evidenced).
+- `scripts/mock_openai_server.py`: local OpenAI-compatible fixture
+  server; end-to-end CLI run against it with a real HTTP socket.
+- Benchmark/task suite (`scripts/benchmark.py` + tasks): scripted
+  synthetic and Xvfb-xterm tasks with pass scoring, per-step latency
+  percentiles (perceive/plan/act), synthetic-frame optimisation
+  (row-template caching) measured before/after.
+- Packaging: wheel+sdist build verification from a clean clone.
+
+## Loop 4+ — repeat forever
+
+Re-audit SPEC after every loop; pick the next-biggest gap; dispatch
+parallel tracks (upstream changes, compositor/protocol probes,
+benchmark regressions, packaging); always land something big; never
+stop except on the user's explicit stop instruction.
+
+## Permanently out of scope (unchanged)
+
+macOS/Windows, proprietary OpenAI code/models/benchmark claims,
+bundling weights/prebuilt binaries, bypassing Wayland security,
+committing secrets, retaining frames/audio by default.
