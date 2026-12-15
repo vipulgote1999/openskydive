@@ -86,7 +86,9 @@ def run_demo(args) -> int:
     print("OpenSkydive demo — headless synthetic desktop, mock provider, no API key.")
     demo_args = argparse.Namespace(**{**vars(args),
                                       "display_backend": "synthetic",
-                                      "backend": "mock", "overlay": "headless"})
+                                      "backend": "mock", "overlay": "headless",
+                                      "takeover_timeout": (0.15 if args.takeover_timeout is None
+                                                           else args.takeover_timeout)})
     session, _, notices = build_session(demo_args)
     for n in notices:
         print(f"  ({n})")
