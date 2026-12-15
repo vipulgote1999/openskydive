@@ -324,6 +324,15 @@ and the next portal frame differs — perception, action, and
 re-perception all through the direct-impl portal + pure-Python
 Wayland input stack. Recorded in BENCHMARKS.
 
+## Loop 34 — session-driven portal loop (done, ongoing cycle)
+
+A full AgentSession perceive→act→perceive loop over
+PortalFrameSource is live-verified under headless sway: portal
+frame in, wlvirtual typing executes the mock-planned command in
+foot, next portal frame shows the result. Supporting fixes:
+configurable first-frame timeout for slow sources, mock type
+actions capture dotted paths and terminate with newline.
+
 ## Permanently out of scope (unchanged)
 
 macOS/Windows, proprietary OpenAI code/models/benchmark claims,
