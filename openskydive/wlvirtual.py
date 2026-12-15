@@ -311,6 +311,31 @@ class WlVirtualKeyboardClient:
                     self._mods(0)
                 time.sleep(0.01)
 
+    def _roundtrip(self) -> None:
+        """wl_display.sync roundtrip: guarantees prior requests on this
+        connection are processed before returning (cross-connection
+        ordering for e.g. modifier-held pointer drags)."""
+        self._cb_id = self._alloc()
+        self._sync_done = False
+        self._send(1, 0, _u32(self._cb_id))
+        self._pump_until(lambda: self._sync_done, timeout=3)
+
+    def key_down(self, evdev_code: int, modifiers: int = 0) -> None:
+        """Hold a key (raw evdev code) down until key_up(). Syncs after
+        the press so other connections can rely on the modifier state."""
+        with self._lock:
+            self._ensure_connected()
+            if modifiers:
+                self._mods(modifiers)
+            self._key(int(evdev_code), True)
+            self._roundtrip()
+
+    def key_up(self, evdev_code: int) -> None:
+        with self._lock:
+            self._ensure_connected()
+            self._key(int(evdev_code), False)
+            self._mods(0)
+
     @staticmethod
     def _key_plan(keys) -> tuple[list[tuple[int, int]], int, bool]:
         """Parse (mods[(evdev,mask)...], main_code, needs_shift). Pure."""
