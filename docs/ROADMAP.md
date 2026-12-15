@@ -263,6 +263,16 @@ frontend still denies on Android (`AccessDenied` opening
 `scripts/portal_probe.py` are the proven path here; `Start`
 (actual capture) remains the next portal step.
 
+## Loop 27 — portal screencast Start proven (done, ongoing cycle)
+
+Direct-impl `Start` now succeeds against the source-built
+portal-wlr v0.8.5 backend (shm-only patch): response 0 with a
+PipeWire stream (node 31, 1280x720, source_type 1) created under
+headless sway, after CreateSession+SelectSources also succeed.
+The frontend still denies on Android (`/proc/<pid>/root`
+AccessDenied), and consuming frames from the PipeWire node is the
+next step. Recorded in BENCHMARKS.
+
 ## Permanently out of scope (unchanged)
 
 macOS/Windows, proprietary OpenAI code/models/benchmark claims,
