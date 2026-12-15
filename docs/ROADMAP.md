@@ -122,6 +122,15 @@ PNG-encoded; depth 24/32, tool fallback preserved): grab median
 in the earlier live benchmark; live suite ALL PASS. Recorded in
 docs/BENCHMARKS.md.
 
+## Loop 12 — Wayland notification overlay (done, ongoing cycle)
+
+`WaylandOverlay` via `notify-send` (daemon-agnostic: mako/swaync/
+dunst); text/annotations delivered as notifications, style
+validated+stored. Termux mako build is blocked (no xproto or
+sd-bus-provider packages; dunst in Termux is X11-only), so the notify
+path was live-proven against X11 dunst under Xvfb (delivered=True,
+screenshot 1491B -> 4928B). Recorded in docs/BENCHMARKS.md.
+
 ## Permanently out of scope (unchanged)
 
 macOS/Windows, proprietary OpenAI code/models/benchmark claims,

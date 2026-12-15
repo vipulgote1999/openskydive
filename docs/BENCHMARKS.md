@@ -52,3 +52,12 @@ PASS type-second-task: elapsed=1.416s detail=second-task-ok
 PASS capture-after-typing: elapsed=0.061s detail=5399 bytes differs=True
 ALL PASS: True
 ```
+
+## Loop 12 Wayland overlay notify path (recorded)
+
+Manual proof against X11 dunst under Xvfb (notify-send path is daemon-agnostic; on Wayland the daemon is mako/swaync/dunst):
+
+```
+notify events=[{'kind': 'overlay_text', 'text': 'OpenSkydive overlay proof (notify-send path)', 'delivered': True}]
+before=1491B after=4928B differ=True
+```
