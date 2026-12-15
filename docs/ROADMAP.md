@@ -299,6 +299,14 @@ in typed text scores 60 and is now also denied pending review by
 while held, after absolute approach + dwell) and remains gated
 behind OPENSKYDIVE_LIVE_WLPOINTER_DRAG=1.
 
+## Loop 31 — events-json replay tool (done, ongoing cycle)
+
+`scripts/replay_events.py` deterministically re-runs recorded
+instructions on the synthetic+mock backend and diffs executed/
+overlay actions (exit 0 iff all match). Events records now carry
+`result_index` so multi-instruction files (REPL/voice-stream)
+group correctly.
+
 ## Permanently out of scope (unchanged)
 
 macOS/Windows, proprietary OpenAI code/models/benchmark claims,
