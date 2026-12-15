@@ -24,8 +24,12 @@ from .frames import BackendUnavailable
 
 def _run(argv: list[str], stdin_text: str | None = None) -> None:
     try:
-        subprocess.run(argv, input=stdin_text, text=True, check=True,
-                       capture_output=True, timeout=10)
+        if stdin_text is None:
+            subprocess.run(argv, text=True, check=True, stdin=subprocess.DEVNULL,
+                           capture_output=True, timeout=10)
+        else:
+            subprocess.run(argv, input=stdin_text, text=True, check=True,
+                           capture_output=True, timeout=10)
     except FileNotFoundError as exc:
         raise BackendUnavailable(f"required tool not found: {argv[0]}") from exc
     except subprocess.CalledProcessError as exc:
@@ -170,12 +174,28 @@ class WaylandInputBackend:
             self._ydotool("type", stdin_text=text)  # text via stdin, never shell
         else:
             _run(["wtype", "-"], stdin_text=text)
+    @staticmethod
+    def _wtype_key_argv(keys) -> list[str]:
+        """atx/wtype syntax (live-proven under sway):
+        ``wtype -P Return -p Return`` for a plain key,
+        ``wtype -M ctrl c -m ctrl`` for a modifier chord."""
+        keys = [str(k) for k in keys]
+        if len(keys) == 1:
+            return ["wtype", "-P", keys[0], "-p", keys[0]]
+        mods, key = keys[:-1], keys[-1]
+        argv = ["wtype"]
+        for m in mods:
+            argv += ["-M", m]
+        argv.append(key)
+        for m in reversed(mods):
+            argv += ["-m", m]
+        return argv
+
     def press_key(self, keys):
-        chord = "+".join(str(k) for k in keys)
         if self.tool == "ydotool":
-            self._ydotool("key", chord)
+            self._ydotool("key", "+".join(str(k) for k in keys))
         else:
-            _run(["wtype", "-M", str(keys[0]), str(keys[-1]), "-m", str(keys[0])])
+            _run(self._wtype_key_argv(keys))
     def open_app(self, app):
         if not shutil.which("gtk-launch"):
             raise BackendUnavailable("gtk-launch not found; cannot launch apps on Wayland.")

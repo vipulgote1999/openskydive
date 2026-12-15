@@ -4,7 +4,8 @@ import unittest
 from openskydive.actions import Action
 from openskydive.frames import BackendUnavailable
 from openskydive.input_backends import (
-    ActionExecutor, SyntheticInputBackend, resolve_input_backend,
+    ActionExecutor, SyntheticInputBackend, WaylandInputBackend,
+    resolve_input_backend,
 )
 
 
@@ -60,6 +61,52 @@ class TestInputBackends(unittest.TestCase):
             for k, v in saved.items():
                 if v is not None:
                     os.environ[k] = v
+
+
+class TestWtypeArgv(unittest.TestCase):
+    def test_plain_key_uses_press_release(self):
+        self.assertEqual(WaylandInputBackend._wtype_key_argv(("Return",)),
+                         ["wtype", "-P", "Return", "-p", "Return"])
+
+    def test_chord_uses_modifier_press_release(self):
+        self.assertEqual(WaylandInputBackend._wtype_key_argv(("ctrl", "c")),
+                         ["wtype", "-M", "ctrl", "c", "-m", "ctrl"])
+
+    def test_wtype_backend_invocation_via_fake_tool(self):
+        # Real subprocess against a fake wtype in PATH: stdin text mode
+        # and key argv must match the live-proven atx/wtype interface.
+        import json as _json
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            bin_dir = os.path.join(d, "bin")
+            os.makedirs(bin_dir)
+            record = os.path.join(d, "record.json")
+            script = os.path.join(bin_dir, "wtype")
+            with open(script, "w") as fh:
+                fh.write("#!/bin/sh\n"
+                         f"echo \"ARGV:$@\" >> {record}\n"
+                         f"cat >> {record}\n")
+            os.chmod(script, 0o755)
+            saved_env = (os.environ.get("PATH"), os.environ.get("WAYLAND_DISPLAY"))
+            os.environ["PATH"] = bin_dir + os.pathsep + (saved_env[0] or "")
+            os.environ["WAYLAND_DISPLAY"] = "wayland-test"
+            try:
+                backend = WaylandInputBackend()
+                self.assertEqual(backend.tool, "wtype")
+                backend.type_text("hello wayland")
+                backend.press_key(("Return",))
+            finally:
+                if saved_env[0] is None:
+                    os.environ.pop("PATH", None)
+                else:
+                    os.environ["PATH"] = saved_env[0]
+                if saved_env[1] is None:
+                    os.environ.pop("WAYLAND_DISPLAY", None)
+                else:
+                    os.environ["WAYLAND_DISPLAY"] = saved_env[1]
+            content = open(record).read()
+            self.assertIn("hello wayland", content)          # stdin type mode
+            self.assertIn("ARGV:-P Return -p Return", content)  # key press mode
 
 
 if __name__ == "__main__":
