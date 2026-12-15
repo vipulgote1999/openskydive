@@ -38,6 +38,10 @@ class TkOverlay:
 
     Requires tkinter and an X11/Wayland-XWayland display; construction
     fails with BackendUnavailable otherwise so callers can fall back.
+    Tk objects must live in the thread that created them (Tcl apartment
+    rule — a worker-thread mainloop raises RuntimeError, found by live
+    Xvfb test), so this overlay draws synchronously and `pump()`s via
+    ``update_idletasks``; the session calls it once per step.
     """
 
     name = "tk"
@@ -65,33 +69,32 @@ class TkOverlay:
         stop = tk.Button(self.root, text="■ Stop OpenSkydive (Esc Esc)",
                          command=self.on_stop, bg="#b91c1c", fg="white")
         stop.pack(fill="x")
-        self._thread = threading.Thread(target=self.root.mainloop, daemon=True)
-        self._thread.start()
+        self._stop_button = stop
+        self.pump()
 
-    def _draw(self, fn) -> None:
+    def pump(self) -> None:
         try:
-            self.root.after(0, fn)
+            self.root.update_idletasks()
+            self.root.update()
         except Exception:
             pass
 
     def show_text(self, text: str) -> None:
-        def draw():
-            self.canvas.delete("all")
-            self.canvas.create_text(12, 24, anchor="nw", fill=self.fg,
-                                    text=text[:120], font=("TkDefaultFont", 13))
-        self._draw(draw)
+        self.canvas.delete("all")
+        self.canvas.create_text(12, 24, anchor="nw", fill=self.fg,
+                                text=text[:120], font=("TkDefaultFont", 13))
+        self.pump()
 
     def annotate(self, x: int, y: int, radius: int = 28, label: str = "") -> None:
-        def draw():
-            self.canvas.create_oval(x - radius, y - radius, x + radius, y + radius,
-                                    outline="#facc15", width=4)
-            if label:
-                self.canvas.create_text(x, y - radius - 10, fill="#facc15", text=label)
-        self._draw(draw)
+        self.canvas.create_oval(x - radius, y - radius, x + radius, y + radius,
+                                outline="#facc15", width=4)
+        if label:
+            self.canvas.create_text(x, y - radius - 10, fill="#facc15", text=label)
+        self.pump()
 
     def close(self) -> None:
         try:
-            self.root.after(0, self.root.destroy)
+            self.root.destroy()
         except Exception:
             pass
 

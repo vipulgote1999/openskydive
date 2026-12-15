@@ -254,6 +254,12 @@ class AgentSession:
                     result.executed.append(action.describe())
                     self.history.append(action.describe())
                     seen.append(action.describe())
+                pump = getattr(self.overlay, "pump", None)
+                if pump is not None:
+                    try:
+                        pump()
+                    except Exception:
+                        pass
                 steps += 1
                 if steps >= self.config.max_steps:
                     self._event(result, "max-steps", f"stopped after {steps} steps")
