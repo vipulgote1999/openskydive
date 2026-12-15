@@ -3,7 +3,9 @@ import sys
 import unittest
 
 from openskydive.frames import BackendUnavailable
-from openskydive.overlay import HeadlessOverlay, WaylandOverlay, resolve_overlay
+from openskydive.overlay import (
+    HeadlessOverlay, LayerShellOverlay, WaylandOverlay, resolve_overlay,
+)
 from openskydive.voice import (
     CommandSpeechInput, MicSpeechInput, NullSpeechInput, NullSpeechOutput,
     resolve_speech_input,
@@ -70,6 +72,25 @@ class TestOverlay(unittest.TestCase):
         finally:
             if saved is not None:
                 os.environ["WAYLAND_DISPLAY"] = saved
+
+    def test_layer_shell_requires_real_socket_without_crashing(self):
+        # gtk_init is fatal without a display: the socket pre-check must
+        # turn a bogus WAYLAND_DISPLAY into BackendUnavailable instead.
+        import tempfile
+        saved = (os.environ.get("WAYLAND_DISPLAY"),
+                 os.environ.get("XDG_RUNTIME_DIR"))
+        with tempfile.TemporaryDirectory() as d:
+            os.environ["WAYLAND_DISPLAY"] = "wayland-openskydive-nonexistent"
+            os.environ["XDG_RUNTIME_DIR"] = d
+            try:
+                with self.assertRaises(BackendUnavailable):
+                    LayerShellOverlay()
+            finally:
+                for key, val in zip(("WAYLAND_DISPLAY", "XDG_RUNTIME_DIR"), saved):
+                    if val is None:
+                        os.environ.pop(key, None)
+                    else:
+                        os.environ[key] = val
 
     def test_auto_without_display_is_headless(self):
         saved = os.environ.pop("DISPLAY", None)

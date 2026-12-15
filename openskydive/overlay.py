@@ -128,6 +128,144 @@ class WaylandOverlay:
         pass
 
 
+class LayerShellOverlay:
+    """Native Wayland overlay via gtk-layer-shell (ctypes).
+
+    A top-layer surface with a label; text/annotations set the label,
+    set_style re-applies Gtk CSS (bg/fg/font-size). Must be created on
+    the main thread (GTK apartment rule) and only when the Wayland
+    socket really exists — gtk_init() is fatal without a display, so
+    the socket path is checked first and init runs once per process.
+    Live-verified under headless sway (screenshot changes on show).
+    """
+
+    name = "layer-shell"
+    _gtk_initialized = False
+
+    def __init__(self, on_stop=None):
+        if threading.current_thread() is not threading.main_thread():
+            raise BackendUnavailable(
+                "layer-shell overlay must be created on the main thread "
+                "(GTK apartment rule)")
+        wd = os.environ.get("WAYLAND_DISPLAY")
+        if not wd:
+            raise BackendUnavailable(
+                "layer-shell overlay requires WAYLAND_DISPLAY (not set).")
+        sock = wd if "/" in wd else os.path.join(
+            os.environ.get("XDG_RUNTIME_DIR", "/run/user/1000"), wd)
+        if not os.path.exists(sock):
+            raise BackendUnavailable(f"Wayland socket not found: {sock}")
+        import ctypes
+        self._ctypes = ctypes
+        try:
+            self._gtk = ctypes.CDLL("libgtk-3.so.0")
+        except OSError:
+            self._gtk = ctypes.CDLL("libgtk-3.so")
+        try:
+            self._ls = ctypes.CDLL("libgtk-layer-shell.so.0")
+        except OSError:
+            try:
+                self._ls = ctypes.CDLL("libgtk-layer-shell.so")
+            except OSError as exc:
+                raise BackendUnavailable(
+                    "libgtk-layer-shell unavailable: install gtk-layer-shell "
+                    "(Termux: pkg install gtk-layer-shell)") from exc
+        self.on_stop = on_stop  # keyboard focus is none; stop via Esc/global grab
+        self.events: list[dict] = []
+        self.style: dict = {"bg": "#111827", "fg": "#f9fafb", "font_size": 13}
+        self._last_text = ""
+        self._provider_added = False
+        self._setup()
+
+    def _setup(self):
+        c = self._ctypes
+        gtk, ls = self._gtk, self._ls
+        gtk.gtk_init.argtypes = [c.c_void_p, c.c_void_p]
+        if not LayerShellOverlay._gtk_initialized:
+            gtk.gtk_init(None, None)
+            LayerShellOverlay._gtk_initialized = True
+        for fn in ("gtk_window_new", "gtk_label_new", "gtk_css_provider_new",
+                   "gdk_screen_get_default"):
+            getattr(gtk, fn).restype = c.c_void_p
+        gtk.gtk_window_new.argtypes = [c.c_int]
+        ls.gtk_layer_init_for_window.argtypes = [c.c_void_p, c.c_int]
+        ls.gtk_layer_set_anchor.argtypes = [c.c_void_p, c.c_int, c.c_int]
+        gtk.gtk_container_add.argtypes = [c.c_void_p, c.c_void_p]
+        gtk.gtk_widget_show_all.argtypes = [c.c_void_p]
+        gtk.gtk_widget_destroy.argtypes = [c.c_void_p]
+        gtk.gtk_label_set_text.argtypes = [c.c_void_p, c.c_char_p]
+        gtk.gtk_events_pending.restype = c.c_int
+        gtk.gtk_main_iteration_do.argtypes = [c.c_int]
+        gtk.gtk_css_provider_load_from_data.argtypes = [
+            c.c_void_p, c.c_char_p, c.c_long]
+        gtk.gtk_style_context_add_provider_for_screen.argtypes = [
+            c.c_void_p, c.c_void_p, c.c_uint]
+        win = gtk.gtk_window_new(0)
+        ls.gtk_layer_init_for_window(win, 2)  # TOP layer
+        for edge in (0, 1, 2):  # LEFT, RIGHT, TOP anchors
+            ls.gtk_layer_set_anchor(win, edge, 1)
+        self._win = win
+        self._label = gtk.gtk_label_new(b"")
+        gtk.gtk_container_add(win, self._label)
+        self._provider = gtk.gtk_css_provider_new()
+        self._apply_css()
+        gtk.gtk_widget_show_all(win)
+        self.pump()
+
+    def _apply_css(self):
+        css = (f"window {{ background-color: {self.style['bg']}; }} "
+               f"label {{ color: {self.style['fg']}; "
+               f"font-size: {self.style['font_size']}px; }}").encode()
+        self._gtk.gtk_css_provider_load_from_data(self._provider, css, -1)
+        if not self._provider_added:
+            self._gtk.gtk_style_context_add_provider_for_screen(
+                self._gtk.gdk_screen_get_default(), self._provider, 800)
+            self._provider_added = True
+
+    def pump(self) -> None:
+        gtk = self._gtk
+        for _ in range(100):
+            if not gtk.gtk_events_pending():
+                break
+            gtk.gtk_main_iteration_do(False)
+
+    def _set_label(self, text: str) -> None:
+        self._last_text = text[:120]
+        self._gtk.gtk_label_set_text(self._label,
+                                     self._last_text.encode())
+        self.pump()
+
+    def show_text(self, text: str) -> None:
+        self._set_label(text)
+        self.events.append({"kind": "overlay_text", "text": text,
+                            "delivered": True})
+
+    def annotate(self, x: int, y: int, radius: int = 28, label: str = "") -> None:
+        text = f"◎ {label or 'here'} ({x}, {y}) r={radius}"
+        self._set_label(text)
+        self.events.append({"kind": "annotate", "x": x, "y": y,
+                            "radius": radius, "label": label,
+                            "delivered": True})
+
+    def set_style(self, bg=None, fg=None, font_size=None) -> None:
+        if bg is not None:
+            self.style["bg"] = _validate_color(bg)
+        if fg is not None:
+            self.style["fg"] = _validate_color(fg)
+        if font_size is not None:
+            self.style["font_size"] = _validate_font_size(font_size)
+        self._apply_css()
+        self.pump()
+        self.events.append({"kind": "overlay_style", **self.style})
+
+    def close(self) -> None:
+        try:
+            self._gtk.gtk_widget_destroy(self._win)
+            self.pump()
+        except Exception:
+            pass
+
+
 class TkOverlay:
     """Transparent-ish always-on-top Tk window with canvas + STOP button.
 
@@ -221,8 +359,15 @@ def resolve_overlay(kind: str, on_stop=None):
         return TkOverlay(on_stop=on_stop), "tk overlay window"
     if kind == "wayland":
         return WaylandOverlay(), "wayland overlay (notify-send)"
+    if kind == "layer-shell":
+        return LayerShellOverlay(on_stop=on_stop), "wayland layer-shell overlay"
     if kind == "auto":
         if os.environ.get("WAYLAND_DISPLAY"):
+            try:
+                return (LayerShellOverlay(on_stop=on_stop),
+                        "wayland layer-shell overlay (gtk-layer-shell)")
+            except BackendUnavailable:
+                pass
             try:
                 return WaylandOverlay(), "wayland overlay (notify-send)"
             except BackendUnavailable:
