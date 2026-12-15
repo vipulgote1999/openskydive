@@ -88,6 +88,13 @@ surfaced, first success wins. Commit efd7759 + this docs update.
 verified by building sdist+wheel with `python -m build` (wheel built
 from the sdist) and inspecting contents.
 
+## Loop 7 — safety heuristics (done, ongoing cycle)
+
+Guard now also flags (risky = confirm-or-deny): typed shell verbs
+(rm/mv/dd/kill/chmod/nc/…), credential-word mentions, and URL/IP +
+transfer-verb combinations. Plain URL typing stays allowed; blocked
+patterns still take precedence. Commit af09276 + this docs update.
+
 ## Permanently out of scope (unchanged)
 
 macOS/Windows, proprietary OpenAI code/models/benchmark claims,
