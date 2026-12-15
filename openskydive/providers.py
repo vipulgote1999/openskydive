@@ -1,0 +1,239 @@
+"""Planner providers: turn (instruction, latest frame) into Actions.
+
+Providers never execute anything and never retain frames. Three backends:
+
+- ``MockProvider`` — deterministic, offline, no key (default/demo/CI).
+- ``OpenAICompatibleProvider`` — any OpenAI-compatible chat endpoint the
+  user configures with *their own* key (env ``OPENAI_API_KEY`` etc.).
+- ``DexterProvider`` — optional Steelman Labs Dexter-1 0.8B VLA server
+  (``ws://127.0.0.1:8765/ws``); gestures are mapped to Actions and still
+  pass the safety guard. See ``docs/DEXTER.md``.
+"""
+from __future__ import annotations
+
+import base64
+import json
+import os
+import re
+import urllib.request
+
+from .actions import Action
+from .frames import Frame, frame_png
+
+
+class ProviderError(RuntimeError):
+    pass
+
+
+def _centre(frame: Frame) -> tuple[int, int]:
+    return (max(0, frame.width // 2), max(0, frame.height // 2)) if frame.width else (640, 400)
+
+
+class MockProvider:
+    """Deterministic keyword planner for demos/tests (no vision, no network)."""
+
+    name = "mock"
+
+    def plan(self, instruction: str, frame: Frame, history: list[str]) -> list[Action]:
+        text = instruction.strip()
+        low = text.lower()
+        cx, cy = _centre(frame)
+        acts: list[Action] = []
+
+        m = re.search(r"delete (?:the )?file (\S+)", low)
+        if m:
+            return [Action("delete_file", {"target": m.group(1)}, self.name)]
+        m = re.search(r"send (?:a )?(?:message|email)(?: to \S+)?: (.+)", text, re.I)
+        if m:
+            return [Action("send_message", {"text": m.group(1)}, self.name)]
+
+        m = re.search(r"open ([a-z0-9 ._-]+?)(?: and |$)", low)
+        if m:
+            acts.append(Action("open_app", {"app": m.group(1).strip()}, self.name))
+
+        m = re.search(r"(?:circle|highlight|annotate).{0,40}?(?:at (\d+)[ ,](\d+)|save button|button)", low)
+        if m:
+            x = int(m.group(1)) if m.group(1) else cx
+            y = int(m.group(2)) if m.group(2) else cy
+            acts.append(Action("annotate", {"x": x, "y": y, "radius": 28,
+                                            "label": "here"}, self.name))
+
+        m = re.search(r"click(?: at (\d+)[ ,](\d+))?", low)
+        if m:
+            x = int(m.group(1)) if m.group(1) else cx
+            y = int(m.group(2)) if m.group(2) else cy
+            acts.append(Action("move", {"x": x, "y": y}, self.name))
+            acts.append(Action("click", {"x": x, "y": y}, self.name))
+
+        m = re.search(r"(?:type|write|say) ([^.—]+?)(?: and circle|$)", text, re.I)
+        if m and not re.search(r"\bclick\b", low.split("type")[0]):
+            acts.append(Action("type", {"text": m.group(1).strip()}, self.name))
+
+        if not acts:
+            acts.append(Action("move", {"x": cx, "y": cy}, self.name))
+            acts.append(Action("overlay_text",
+                               {"text": f"Working on: {text[:80]}"}, self.name))
+        return acts
+
+
+_SYSTEM = (
+    "You are the planner of a desktop computer-use agent. Reply with ONLY "
+    "JSON: {\"actions\":[{\"kind\":..., ...args}]}. Allowed kinds: move, "
+    "click, double_click, right_click, drag, scroll, type, key, wait, "
+    "open_app, annotate, overlay_text. Coordinates are integer pixels. "
+    "Never ask for passwords or credentials."
+)
+
+
+class OpenAICompatibleProvider:
+    name = "openai-compatible"
+
+    def __init__(self, api_key: str, base_url: str = "https://api.openai.com/v1",
+                 model: str = "gpt-4o-mini", timeout: float = 30.0, transport=None):
+        self.api_key, self.base_url = api_key, base_url.rstrip("/")
+        self.model, self.timeout, self.transport = model, timeout, transport
+
+    @classmethod
+    def from_env(cls) -> "OpenAICompatibleProvider":
+        key = os.environ.get("OPENAI_API_KEY", "")
+        if not key:
+            raise ProviderError(
+                "OPENAI_API_KEY is not set. Set it (your own key) or use "
+                "--backend mock for offline/demo mode.")
+        return cls(key,
+                   os.environ.get("OPENAI_BASE_URL", "https://api.openai.com/v1"),
+                   os.environ.get("OPENAI_MODEL", "gpt-4o-mini"))
+
+    def _http(self, payload: dict) -> dict:
+        if self.transport is not None:
+            return self.transport(payload)
+        req = urllib.request.Request(
+            f"{self.base_url}/chat/completions",
+            data=json.dumps(payload).encode(),
+            headers={"Content-Type": "application/json",
+                     "Authorization": f"Bearer {self.api_key}"})
+        with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+            return json.loads(resp.read().decode())
+
+    def plan(self, instruction: str, frame: Frame, history: list[str]) -> list[Action]:
+        image = base64.b64encode(frame_png(frame)).decode()
+        payload = {
+            "model": self.model,
+            "messages": [
+                {"role": "system", "content": _SYSTEM},
+                {"role": "user", "content": [
+                    {"type": "text", "text": instruction},
+                    {"type": "image_url",
+                     "image_url": {"url": f"data:image/png;base64,{image}"}},
+                ]},
+            ],
+            "response_format": {"type": "json_object"},
+        }
+        try:
+            data = self._http(payload)
+            content = data["choices"][0]["message"]["content"]
+            parsed = json.loads(content)
+        except ProviderError:
+            raise
+        except Exception as exc:
+            raise ProviderError(f"provider request/parse failed: {exc}") from exc
+        return [Action.from_dict(a, self.name) for a in parsed.get("actions", [])]
+
+
+_GESTURE_KIND = {
+    "move": "move", "hold": "wait", "click": "click",
+    "double_click": "double_click", "doubleclick": "double_click",
+    "right_click": "right_click", "scroll_up": "scroll", "scroll_down": "scroll",
+}
+
+
+def gestures_to_actions(gestures: list[dict], source: str = "dexter") -> list[Action]:
+    acts: list[Action] = []
+    for g in gestures:
+        kind = _GESTURE_KIND.get(str(g.get("gesture", "")).lower())
+        if kind is None:
+            continue  # unknown gesture: drop, never guess-execute
+        args: dict = {}
+        for axis in ("x", "y"):
+            if axis in g:
+                args[axis] = int(g[axis])  # raises on non-numeric — caller wraps
+        if kind == "scroll":
+            args["direction"] = "up" if "up" in str(g.get("gesture", "")).lower() else "down"
+            args.setdefault("amount", 3)
+        acts.append(Action(kind, args, source))
+    return acts
+
+
+class DexterProvider:
+    """Dexter-1 VLA server client (optional; see docs/DEXTER.md).
+
+    ``transport(instruction, png_bytes) -> dict`` is injectable for tests.
+    The default transport uses the third-party ``websockets`` package
+    against ``OPENSKYDIVE_DEXTER_WS_URL`` and says so plainly if absent.
+    """
+
+    name = "dexter"
+
+    def __init__(self, url: str | None = None, transport=None):
+        self.url = url or os.environ.get("OPENSKYDIVE_DEXTER_WS_URL",
+                                         "ws://127.0.0.1:8765/ws")
+        self.transport = transport
+        self._prev_png: bytes | None = None  # in-memory only (200 ms-earlier frame)
+
+    def _ws_transport(self, instruction: str, png: bytes) -> dict:
+        try:
+            import asyncio
+            import websockets.sync.client as ws_client
+        except ImportError as exc:
+            raise ProviderError(
+                "Dexter backend needs the 'websockets' package and a running "
+                "Dexter server (Steelman-Labs/dexter, ws://127.0.0.1:8765/ws). "
+                "See docs/DEXTER.md.") from exc
+
+        async def _call():
+            with ws_client.connect(self.url, timeout=10) as ws:
+                ws.send(json.dumps({
+                    "instruction": instruction,
+                    "frame_png_b64": base64.b64encode(png).decode(),
+                    "prev_frame_png_b64": (base64.b64encode(self._prev_png).decode()
+                                           if self._prev_png else None),
+                }))
+                return json.loads(ws.recv(timeout=30))
+
+        return asyncio.run(_call())
+
+    def plan(self, instruction: str, frame: Frame, history: list[str]) -> list[Action]:
+        png = frame_png(frame)
+        try:
+            resp = (self.transport or self._ws_transport)(instruction, png)
+            gestures = resp.get("gestures") or resp.get("actions") or []
+            acts = gestures_to_actions(gestures, self.name)
+        except ProviderError:
+            raise
+        except Exception as exc:
+            raise ProviderError(f"dexter request failed: {exc}") from exc
+        self._prev_png = png
+        status = str(resp.get("status", "")).lower()
+        if status == "impossible":
+            acts.append(Action("overlay_text",
+                               {"text": "Dexter reports this task is impossible"},
+                               self.name))
+        return acts
+
+
+def resolve_provider(kind: str):
+    """Return (provider, notice). 'auto' prefers a configured API provider."""
+    kind = (kind or "auto").lower()
+    if kind == "mock":
+        return MockProvider(), "mock provider (offline, deterministic)"
+    if kind == "dexter":
+        return DexterProvider(), f"dexter provider ({os.environ.get('OPENSKYDIVE_DEXTER_WS_URL', 'ws://127.0.0.1:8765/ws')})"
+    if kind == "openai-compatible":
+        return OpenAICompatibleProvider.from_env(), "OpenAI-compatible provider (user-supplied key)"
+    if kind == "auto":
+        if os.environ.get("OPENSKYDIVE_DEXTER_WS_URL"):
+            return DexterProvider(), "dexter provider (OPENSKYDIVE_DEXTER_WS_URL set)"
+        if os.environ.get("OPENAI_API_KEY"):
+            return OpenAICompatibleProvider.from_env(), "OpenAI-compatible provider (OPENAI_API_KEY set)"
+        return MockProvider(), "mock provider (no OPENAI_API_KEY / Dexter URL set; offline demo mode)"
+    raise ProviderError(f"unknown backend: {kind!r}")

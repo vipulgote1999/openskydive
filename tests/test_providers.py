@@ -1,0 +1,105 @@
+import unittest
+
+from openskydive.actions import Action
+from openskydive.frames import SyntheticFrameSource
+from openskydive.providers import (
+    DexterProvider, MockProvider, OpenAICompatibleProvider, ProviderError,
+    gestures_to_actions, resolve_provider,
+)
+
+FRAME = SyntheticFrameSource(320, 200).grab(0)
+
+
+class TestMockProvider(unittest.TestCase):
+    def test_open_circle_type_instruction(self):
+        acts = MockProvider().plan("open editor, circle the save button and type hello", FRAME, [])
+        kinds = [a.kind for a in acts]
+        self.assertIn("open_app", kinds)
+        self.assertIn("annotate", kinds)
+        self.assertIn("type", kinds)
+
+    def test_risky_instructions(self):
+        self.assertEqual(MockProvider().plan("delete the file notes.txt", FRAME, [])[0].kind,
+                         "delete_file")
+        a = MockProvider().plan("send message: ship it", FRAME, [])
+        self.assertEqual(a[0].kind, "send_message")
+
+    def test_click_coordinates(self):
+        acts = MockProvider().plan("click at 42,77", FRAME, [])
+        self.assertEqual(acts[-1].args, {"x": 42, "y": 77})
+
+
+class TestOpenAICompatibleProvider(unittest.TestCase):
+    def test_fake_transport_parses_actions(self):
+        seen = {}
+
+        def transport(payload):
+            seen["payload"] = payload
+            return {"choices": [{"message": {"content":
+                    '{"actions":[{"kind":"click","x":10,"y":20}]}'}}]}
+
+        p = OpenAICompatibleProvider("test-key", transport=transport)
+        acts = p.plan("click it", FRAME, [])
+        self.assertEqual(acts[0].kind, "click")
+        self.assertEqual(seen["payload"]["messages"][1]["content"][1]["type"], "image_url")
+
+    def test_missing_key_is_clear_error(self):
+        import os
+        saved = os.environ.pop("OPENAI_API_KEY", None)
+        try:
+            with self.assertRaises(ProviderError):
+                OpenAICompatibleProvider.from_env()
+        finally:
+            if saved is not None:
+                os.environ["OPENAI_API_KEY"] = saved
+
+
+class TestDexterProvider(unittest.TestCase):
+    def test_gesture_mapping(self):
+        acts = gestures_to_actions([
+            {"gesture": "move", "x": 100, "y": 50},
+            {"gesture": "click", "x": 100, "y": 50},
+            {"gesture": "scroll_down"},
+            {"gesture": "bogus", "x": 1, "y": 1},
+        ])
+        self.assertEqual([a.kind for a in acts], ["move", "click", "scroll"])
+        self.assertEqual(acts[2].args["direction"], "down")
+
+    def test_fake_transport_and_impossible_status(self):
+        p = DexterProvider(transport=lambda i, png: {
+            "status": "impossible", "gestures": [{"gesture": "click", "x": 5, "y": 6}]})
+        acts = p.plan("do the thing", FRAME, [])
+        self.assertEqual(acts[0].kind, "click")
+        self.assertEqual(acts[-1].kind, "overlay_text")
+
+    def test_no_websockets_is_clear_error(self):
+        p = DexterProvider()  # default transport; websockets usually absent in CI
+        try:
+            import websockets  # noqa: F401
+            self.skipTest("websockets installed; server absence tested elsewhere")
+        except ImportError:
+            with self.assertRaises(ProviderError):
+                p.plan("click", FRAME, [])
+
+
+class TestResolve(unittest.TestCase):
+    def test_auto_is_mock_without_keys(self):
+        import os
+        saved = {k: os.environ.pop(k, None) for k in ("OPENAI_API_KEY", "OPENSKYDIVE_DEXTER_WS_URL")}
+        try:
+            prov, _ = resolve_provider("auto")
+            self.assertEqual(prov.name, "mock")
+        finally:
+            for k, v in saved.items():
+                if v is not None:
+                    os.environ[k] = v
+
+    def test_action_validation(self):
+        with self.assertRaises(ValueError):
+            Action("explode")
+        with self.assertRaises(TypeError):
+            Action("click", {"x": 1.5, "y": 2})
+
+
+if __name__ == "__main__":
+    unittest.main()
