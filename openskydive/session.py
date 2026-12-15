@@ -50,6 +50,7 @@ class SessionConfig:
     takeover_pause_timeout: float | None = None  # None = wait until resumed
     max_steps: int = 25                 # planner steps per instruction
     frame_wait_timeout: float = 0.5     # max wait for the feed to advance per step
+    max_seconds: float | None = None    # per-instruction wall-clock budget
 
 
 class EscEscDetector:
@@ -180,6 +181,7 @@ class AgentSession:
     # -- main loop ---------------------------------------------------------
     def run_instruction(self, instruction: str, input_mode: str = "text") -> SessionResult:
         result = SessionResult(instruction=instruction, input_mode=input_mode)
+        start_t = time.monotonic()
         self.state = "running"
         self._expected_pointer = self._safe_pointer()
         self._event(result, "instruction", instruction)
@@ -213,6 +215,12 @@ class AgentSession:
                 if self._stop.is_set():
                     result.stopped_by = "stop"
                     self._event(result, "stopped", "stop requested")
+                    break
+                if (self.config.max_seconds is not None
+                        and time.monotonic() - start_t > self.config.max_seconds):
+                    result.stopped_by = "deadline"
+                    self._event(result, "deadline",
+                                f"exceeded {self.config.max_seconds}s budget")
                     break
                 if self._takeover_detected():
                     abort = self._wait_out_takeover(result)

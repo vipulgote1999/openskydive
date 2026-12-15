@@ -77,6 +77,22 @@ class TestSession(unittest.TestCase):
         self.assertEqual(s.overlay.style,
                          {"bg": "red", "fg": "white", "font_size": 18})
 
+    def test_deadline_stops_instruction(self):
+        import time as _time
+
+        class SlowProvider:
+            name = "slow"
+
+            def plan(self, instruction, frame, history):
+                _time.sleep(0.05)
+                return [Action("click", {"x": 10, "y": 10}, "slow")]
+
+        s, _ = make_session(provider=SlowProvider(), max_seconds=0.25)
+        r = s.run_instruction("click forever")
+        self.assertEqual(r.stopped_by, "deadline")
+        self.assertGreaterEqual(len(r.executed), 1)
+        self.assertLess(len(r.executed), 25)  # stopped well before max_steps
+
     def test_voice_mode_recorded(self):
         s, _ = make_session()
         r = s.run_instruction("click at 42,77", input_mode="voice")
