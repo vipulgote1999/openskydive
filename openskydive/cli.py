@@ -10,6 +10,7 @@ Examples (Linux, built from source — stdlib only)::
 from __future__ import annotations
 
 import argparse
+import json
 import sys
 from pathlib import Path
 
@@ -64,6 +65,7 @@ def build_session(args):
         retain_frames=args.retain_frames,
         output_dir=Path(args.output_dir),
         takeover_pause_timeout=args.takeover_timeout,
+        max_seconds=args.max_seconds,
     )
     session = AgentSession(frame_source, input_backend, provider,
                            guard=SafetyGuard(confirmer), overlay=overlay,
@@ -108,6 +110,22 @@ def _run_instruction(session, instruction: str, mode: str, global_esc: bool = Tr
             watcher.stop_watching()
         if grabber is not None:
             grabber.stop_watching()
+
+
+def _write_events_json(path, results) -> None:
+    """Opt-in events export: text/timing/action records only — never
+    frame pixels or audio (privacy-by-default preserved)."""
+    p = Path(path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    with p.open("w") as fh:
+        for result in results:
+            if result is None:
+                continue
+            for ev in result.events:
+                fh.write(json.dumps({
+                    "kind": ev.kind, "text": ev.text, "action": ev.action,
+                    "ts": ev.ts, "instruction": result.instruction,
+                    "input_mode": result.input_mode}) + "\n")
 
 
 def _run_voice_stream(session, stream, global_esc: bool = True):
@@ -286,6 +304,10 @@ def main(argv=None) -> int:
     p.add_argument("--output-dir", default="frames")
     p.add_argument("--takeover-timeout", type=float, default=None,
                    help="seconds to wait after user takeover before aborting (default: wait for resume)")
+    p.add_argument("--max-seconds", type=float, default=None,
+                   help="per-instruction wall-clock budget; stops with reason 'deadline'")
+    p.add_argument("--events-json", default=None,
+                   help="opt-in: write text/timing event records (JSONL, no frames) to this file")
     args = p.parse_args(argv)
 
     if args.demo:
@@ -306,6 +328,8 @@ def main(argv=None) -> int:
             return 2
         partial_result, final_result = _run_voice_stream(
             session, stream, args.global_esc)
+        if args.events_json:
+            _write_events_json(args.events_json, [partial_result, final_result])
         return 0 if any(r and r.executed for r in (partial_result, final_result)) else 1
 
     if args.instruction or args.voice:
@@ -320,7 +344,10 @@ def main(argv=None) -> int:
             print("openskydive: no instruction (use --instruction, --voice, or run interactively)",
                   file=sys.stderr)
             return 2
-        _print_result(_run_instruction(session, instruction, mode, args.global_esc))
+        result = _run_instruction(session, instruction, mode, args.global_esc)
+        _print_result(result)
+        if args.events_json:
+            _write_events_json(args.events_json, [result])
         return 0
 
     if not sys.stdin.isatty():

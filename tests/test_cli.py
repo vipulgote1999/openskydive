@@ -58,6 +58,22 @@ class TestCli(unittest.TestCase):
         self.assertIn("[voice] click at 42,77", out)
         self.assertIn("executed click", out)
 
+    def test_events_json_opt_in_writes_text_records_only(self):
+        import json
+        import os
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "events.jsonl")
+            code, out, _ = run(["--display-backend", "synthetic",
+                                "--backend", "mock", "--events-json", path,
+                                "--instruction", "click at 42,77"])
+            self.assertEqual(code, 0)
+            text = open(path).read()
+            records = [json.loads(line) for line in text.splitlines() if line]
+            self.assertTrue(any(r["kind"] == "executed" for r in records))
+            self.assertNotIn("pixels", text)
+            self.assertNotIn("/9j/", text)  # no base64 image data
+
     def test_openai_backend_without_key_is_clear_error(self):
         import os
         saved = os.environ.pop("OPENAI_API_KEY", None)
