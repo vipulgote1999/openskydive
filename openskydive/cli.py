@@ -132,41 +132,41 @@ def _write_events_json(path, results) -> None:
 
 
 def _run_voice_stream(session, stream, global_esc: bool = True):
-    """Early action (F3): as soon as a partial transcript is actionable,
-    execute ONE step (max_steps=1 lookahead); when the stream ends,
-    continue with the final transcript via the normal closed loop.
-    Returns (partial_result, final_result); either may be None."""
-    partial_result = None
+    """Early action (F3): each NEW actionable partial executes one
+    further lookahead step (max_steps=1 per new partial) while the
+    stream continues; when it ends, continue with the final
+    transcript via the normal closed loop if it adds anything new.
+    Returns (partial_results, final_result)."""
+    partial_results = []
     final_result = None
-    acted = False
-    used_partial = ""
+    last_acted = ""
     stream.start()
     try:
         while True:
             partial = stream.next_partial(timeout=30)
             if partial is None:
                 break
-            if not acted and is_actionable_partial(partial):
-                acted = True
-                used_partial = partial
+            if partial != last_acted and is_actionable_partial(partial):
+                last_acted = partial
                 saved = session.config.max_steps
                 session.config.max_steps = 1
                 try:
-                    partial_result = _run_instruction(
+                    result = _run_instruction(
                         session, partial, "voice-partial", global_esc)
                 finally:
                     session.config.max_steps = saved
-                _print_result(partial_result)
+                partial_results.append(result)
+                _print_result(result)
     finally:
         stream.close()
-    final = stream.last_partial or used_partial
-    if final and final != used_partial:
+    final = stream.last_partial or last_acted
+    if final and final != last_acted:
         final_result = _run_instruction(session, final, "voice", global_esc)
         _print_result(final_result)
-    elif final and not acted:
+    elif final and not partial_results:
         final_result = _run_instruction(session, final, "voice", global_esc)
         _print_result(final_result)
-    return partial_result, final_result
+    return partial_results, final_result
 
 
 def run_demo(args) -> int:
@@ -341,11 +341,13 @@ def main(argv=None) -> int:
         print(f"(voice stream: {note})")
         if stream is None:
             return 2
-        partial_result, final_result = _run_voice_stream(
+        partial_results, final_result = _run_voice_stream(
             session, stream, args.global_esc)
         if args.events_json:
-            _write_events_json(args.events_json, [partial_result, final_result])
-        return 0 if any(r and r.executed for r in (partial_result, final_result)) else 1
+            _write_events_json(args.events_json,
+                               [*partial_results, final_result])
+        return 0 if any(r and r.executed
+                        for r in (*partial_results, final_result)) else 1
 
     if args.instruction or args.voice:
         instruction, mode = args.instruction or "", "text"

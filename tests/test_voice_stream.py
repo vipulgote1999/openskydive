@@ -26,12 +26,13 @@ class TestActionablePartial(unittest.TestCase):
 
 class TestStreamingEarlyAction(unittest.TestCase):
     def test_partial_acts_before_final_transcript(self):
-        # Real subprocess streaming partials, then final. The first
-        # actionable partial ("open editor") must execute exactly one
-        # step BEFORE the final transcript is consumed; the final run
-        # then continues from history (types, does not re-open).
+        # Real subprocess streaming partials, then final. Each NEW
+        # actionable partial must execute one lookahead step BEFORE
+        # the stream ends (duplicate partial de-duped); steps continue
+        # from history (types, does not re-open).
         script = (
             "import sys,time\n"
+            "print('open editor', flush=True); time.sleep(0.05)\n"
             "print('open editor', flush=True); time.sleep(0.05)\n"
             "print('open editor and type hello', flush=True)\n"
         )
@@ -42,17 +43,16 @@ class TestStreamingEarlyAction(unittest.TestCase):
         stream = StreamingSpeechInput([sys.executable, "-c", script])
         out = io.StringIO()
         with redirect_stdout(out):
-            partial_result, final_result = _run_voice_stream(
+            partial_results, final_result = _run_voice_stream(
                 session, stream, global_esc=False)
-        self.assertIsNotNone(partial_result)
-        self.assertEqual(len(partial_result.executed), 1)
-        self.assertIn("open_app", partial_result.executed[0])
-        self.assertIsNotNone(final_result)
-        self.assertEqual(final_result.instruction, "open editor and type hello")
-        self.assertTrue(any("type" in e for e in final_result.executed),
-                        final_result.executed)
-        self.assertFalse(any("open_app" in e for e in final_result.executed),
-                         "final run must continue from history, not redo step 1")
+        # Duplicate partial de-duped; each new actionable partial ran
+        # one lookahead step before the stream ended (open, then type).
+        self.assertEqual(len(partial_results), 2)
+        self.assertIn("open_app", partial_results[0].executed[0])
+        self.assertTrue(any("type" in e for e in partial_results[1].executed),
+                        partial_results[1].executed)
+        # Final text was already acted on as the last partial.
+        self.assertIsNone(final_result)
         self.assertEqual(stream.last_partial, "open editor and type hello")
 
 
