@@ -112,6 +112,14 @@ or retained by OpenSkydive.
   (Apache-2.0) and the `dexter` server/client; optional backend only,
   no weights or code included.
 
+## Benchmarks
+
+```bash
+make benchmark   # local task+latency suite (synthetic/mock; recorded in docs/BENCHMARKS.md)
+```
+
+Local regression harness only — not an OSWorld/GPT-class claim (see SPEC F14).
+
 ## Development
 
 ```bash
