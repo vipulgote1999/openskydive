@@ -207,8 +207,16 @@ class XlibFrameSource:
 
     name = "xlib-xgetimage"
 
-    def __init__(self):
+    def __init__(self, screen_index: int | None = None):
         import ctypes
+        if screen_index is None:
+            raw = os.environ.get("OPENSKYDIVE_X11_SCREEN", "0")
+            try:
+                screen_index = int(raw)
+            except ValueError as exc:
+                raise BackendUnavailable(
+                    f"invalid OPENSKYDIVE_X11_SCREEN: {raw!r}") from exc
+        self._screen_index = screen_index
         self._ctypes = ctypes
         self._x11 = ctypes.CDLL("libX11.so")
         self._dpy = None
@@ -249,9 +257,16 @@ class XlibFrameSource:
         h = ctypes.c_uint()
         border = ctypes.c_uint()
         depth = ctypes.c_uint()
-        x11.XDefaultRootWindow.restype = ctypes.c_ulong
-        x11.XDefaultRootWindow.argtypes = [ctypes.c_void_p]
-        root = x11.XDefaultRootWindow(dpy)
+        x11.XRootWindow.restype = ctypes.c_ulong
+        x11.XRootWindow.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        x11.XScreenCount.restype = ctypes.c_int
+        x11.XScreenCount.argtypes = [ctypes.c_void_p]
+        count = x11.XScreenCount(dpy)
+        if not 0 <= self._screen_index < count:
+            raise BackendUnavailable(
+                f"X11 screen {self._screen_index} not available "
+                f"({count} screen(s) present)")
+        root = x11.XRootWindow(dpy, self._screen_index)
         if not x11.XGetGeometry(dpy, root, ctypes.byref(root_ret),
                                 ctypes.byref(x), ctypes.byref(y),
                                 ctypes.byref(w), ctypes.byref(h),

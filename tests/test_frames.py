@@ -25,6 +25,20 @@ class TestFrames(unittest.TestCase):
         with self.assertRaises(ValueError):
             bgra_to_rgb(b"\x00" * 4, 2, 1)
 
+    def test_xlib_screen_env_parse_error(self):
+        import os
+        from openskydive.frames import BackendUnavailable, XlibFrameSource
+        saved = os.environ.get("OPENSKYDIVE_X11_SCREEN")
+        os.environ["OPENSKYDIVE_X11_SCREEN"] = "abc"
+        try:
+            with self.assertRaises(BackendUnavailable):
+                XlibFrameSource()
+        finally:
+            if saved is None:
+                os.environ.pop("OPENSKYDIVE_X11_SCREEN", None)
+            else:
+                os.environ["OPENSKYDIVE_X11_SCREEN"] = saved
+
     def test_synthetic_pixels_unchanged_after_optimisation(self):
         src = SyntheticFrameSource(320, 200)
         px = src.grab(0).pixels
