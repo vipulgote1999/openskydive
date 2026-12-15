@@ -3,13 +3,13 @@
 
 Attempts CreateSession (and SelectSources if a session handle is
 returned) against the session-bus portal frontend, printing each
-step's result. Exit codes: 0 = session handle created, 2 = ScreenCast
-interface absent (no backend), 1 = other failure/timeout.
+step's result. If the frontend denies/absents the interface, falls
+back to calling the wlr impl backend directly
+(org.freedesktop.impl.portal.desktop.wlr), which bypasses frontend
+permission checks such as Android's /proc/<pid>/root restrictions.
 
-Useful for diagnosing portal availability on a given compositor:
-the frontend only exposes ScreenCast when a backend (portal-wlr,
-portal-kde, ...) is installed, registered in portals.conf, and
-successfully initialized.
+Exit codes: 0 = session handle created (frontend or impl),
+2 = ScreenCast interface absent everywhere, 1 = other failure.
 """
 import re
 import subprocess
@@ -18,6 +18,12 @@ import sys
 DEST = "org.freedesktop.portal.Desktop"
 PATH = "/org/freedesktop/portal/desktop"
 IFACE = "org.freedesktop.portal.ScreenCast"
+IMPL_DEST = "org.freedesktop.impl.portal.desktop.wlr"
+IMPL_PATH = "/org/freedesktop/portal/desktop"
+IMPL_IFACE = "org.freedesktop.impl.portal.ScreenCast"
+
+_SELECT_OPTS = ("@a{sv} {'types': <uint32 3>, 'multiple': <false>, "
+                "'cursor-mode': <uint32 2>}")
 
 
 def extract_handle(text: str) -> str | None:
@@ -25,32 +31,50 @@ def extract_handle(text: str) -> str | None:
     return m.group(0) if m else None
 
 
-def call(method: str, *args: str, timeout: int = 25) -> str:
-    cmd = ["gdbus", "call", "--session", "--dest", DEST,
-           "--object-path", PATH, "--method", f"{IFACE}.{method}", *args]
-    print(f"CALL {method} {args}", flush=True)
+def call(method: str, *args: str, dest: str = DEST, path: str = PATH,
+         iface: str = IFACE, timeout: int = 25) -> tuple[str, int]:
+    cmd = ["gdbus", "call", "--session", "--dest", dest,
+           "--object-path", path, "--method", f"{iface}.{method}", *args]
+    print(f"CALL {dest} {method} {args}", flush=True)
     try:
         r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
     except subprocess.TimeoutExpired:
         print(f"{method}: TIMEOUT after {timeout}s", flush=True)
-        return ""
+        return "", 124
     out = (r.stdout or "").strip()
     err = (r.stderr or "").strip()
     print(f"{method}: rc={r.returncode} out={out} err={err}", flush=True)
-    return out + err
+    return out + err, r.returncode
 
 
 def main() -> int:
-    out = call("CreateSession",
-               "@a{sv} {'handle_token': <'openskydive_probe'>}")
+    out, _rc = call("CreateSession",
+                    "@a{sv} {'handle_token': <'openskydive_probe'>}")
     handle = extract_handle(out)
     print(f"handle: {handle}", flush=True)
     if handle:
-        call("SelectSources", f"'{handle}'",
-             "'@a{sv} {'types': <uint32 3>, 'multiple': <false>, "
-             "'cursor-mode': <uint32 2>}'")
+        call("SelectSources", handle, _SELECT_OPTS)
         return 0
-    if "UnknownMethod" in out or "No such interface" in out:
+
+    print("trying direct impl backend...", flush=True)
+    # Impl API (portal-wlr): CreateSession(request_handle o,
+    # session_handle o, app_id s, options a{sv}) -> (u response, a{sv} results)
+    request_handle = "/org/freedesktop/portal/desktop/request/openskydive_probe"
+    session_handle = "/org/freedesktop/portal/desktop/request/openskydive_session1"
+    out2, rc2 = call("CreateSession", request_handle, session_handle,
+                     "openskydive", "@a{sv} {}",
+                     dest=IMPL_DEST, path=IMPL_PATH, iface=IMPL_IFACE)
+    if rc2 == 0:
+        print(f"impl session created: request={request_handle} "
+              f"session={session_handle} -> {out2}", flush=True)
+        call("SelectSources", request_handle, session_handle,
+             "openskydive", _SELECT_OPTS,
+             dest=IMPL_DEST, path=IMPL_PATH, iface=IMPL_IFACE)
+        print("result: impl session created (frontend bypassed)", flush=True)
+        return 0
+
+    combined = out + out2
+    if "UnknownMethod" in combined or "No such interface" in combined:
         print("result: ScreenCast interface absent (no backend registered)",
               flush=True)
         return 2
