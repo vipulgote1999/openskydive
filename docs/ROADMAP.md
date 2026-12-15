@@ -273,6 +273,15 @@ The frontend still denies on Android (`/proc/<pid>/root`
 AccessDenied), and consuming frames from the PipeWire node is the
 next step. Recorded in BENCHMARKS.
 
+## Loop 28 — portal frame capture via gst pipewiresrc (done, ongoing cycle)
+
+Frame consumption proven end-to-end: direct-impl session Start
+creates a PipeWire stream; with WirePlumber running as session
+manager (it creates the link), `gst-launch pipewiresrc path=<node>`
+captures a valid PNG frame (5395B, 1280x720). The probe gained
+`--capture` (gst argv as separate tokens); the GStreamer plugin
+itself is built from PipeWire source (see BUILDING-TOOLS).
+
 ## Permanently out of scope (unchanged)
 
 macOS/Windows, proprietary OpenAI code/models/benchmark claims,

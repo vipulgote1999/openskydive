@@ -112,3 +112,25 @@ With that, direct impl `CreateSession`+`SelectSources` succeed
 (response 0) against the source-built v0.8.5 backend under sway;
 the frontend still denies on Android (`AccessDenied` opening
 `/proc/<pid>/root`). Probe with `scripts/portal_probe.py`.
+
+## GStreamer pipewire plugin from source (Termux)
+
+`gst-inspect-1.0 pipewiresrc` is unavailable in Termux repos
+(no gst-plugin-pipewire package). Build just the plugin from the
+PipeWire source tree:
+
+```bash
+pkg install -y gst-plugins-base gst-plugins-good ninja
+python3 -m pip install --no-deps meson   # meson not in Termux repos
+git clone --depth 1 https://gitlab.freedesktop.org/pipewire/pipewire.git ~/pipewire-src
+cd ~/pipewire-src
+meson setup build -Dgstreamer=enabled -Dexamples=disabled -Dtests=disabled -Ddocs=disabled
+ninja -C build src/gst/libgstpipewire.so
+```
+
+Local patches applied to the build copy: `data-loop.c` takes the
+signal path on Android (bionic has no `pthread_cancel` symbol) with a
+never-called stub declaration to satisfy the compiler. Runtime:
+`GST_PLUGIN_PATH=~/pipewire-src/build/src/gst` and a session manager
+(WirePlumber) must be running so streams actually link — bare
+`pipewire` leaves portal/gst nodes suspended and frameless.

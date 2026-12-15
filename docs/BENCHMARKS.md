@@ -320,3 +320,24 @@ CALL org.freedesktop.impl.portal.desktop.wlr Start ('/org/freedesktop/portal/des
 Start: rc=0 out=(uint32 0, {'streams': <[(uint32 31, {'position': <(0, 0)>, 'size': <(1280, 720)>, 'source_type': <uint32 1>})]>, 'persist_mode': <uint32 0>}) err=
 result: impl session started (frontend bypassed) -> (uint32 0, {'streams': <[(uint32 31, {'position': <(0, 0)>, 'size': <(1280, 720)>, 'source_type': <uint32 1>})]>, 'persist_mode': <uint32 0>})
 ```
+
+## Loop 28 portal frame capture (recorded)
+
+Direct impl Start + WirePlumber linking + gst pipewiresrc capture under headless sway (PNG sig OK):
+
+```
+CALL org.freedesktop.portal.Desktop CreateSession ("@a{sv} {'handle_token': <'openskydive_probe'>}",)
+CreateSession: rc=1 out= err=Error: GDBus.Error:org.freedesktop.DBus.Error.AccessDenied: Portal operation not allowed: Unable to open /proc/8364/root
+handle: None
+trying direct impl backend...
+CALL org.freedesktop.impl.portal.desktop.wlr CreateSession ('/org/freedesktop/portal/desktop/request/openskydive_probe', '/org/freedesktop/portal/desktop/request/openskydive_session1', 'openskydive', '@a{sv} {}')
+CreateSession: rc=0 out=(uint32 0, @a{sv} {}) err=
+impl session created: request=/org/freedesktop/portal/desktop/request/openskydive_probe session=/org/freedesktop/portal/desktop/request/openskydive_session1 -> (uint32 0, @a{sv} {})
+CALL org.freedesktop.impl.portal.desktop.wlr SelectSources ('/org/freedesktop/portal/desktop/request/openskydive_probe', '/org/freedesktop/portal/desktop/request/openskydive_session1', 'openskydive', "@a{sv} {'types': <uint32 3>, 'multiple': <false>, 'cursor-mode': <uint32 2>}")
+SelectSources: rc=0 out=(uint32 0, @a{sv} {}) err=
+CALL org.freedesktop.impl.portal.desktop.wlr Start ('/org/freedesktop/portal/desktop/request/openskydive_start', '/org/freedesktop/portal/desktop/request/openskydive_session1', 'openskydive', '', '@a{sv} {}')
+Start: rc=0 out=(uint32 0, {'streams': <[(uint32 40, {'position': <(0, 0)>, 'size': <(1280, 720)>, 'source_type': <uint32 1>})]>, 'persist_mode': <uint32 0>}) err=
+impl session started (frontend bypassed) -> (uint32 0, {'streams': <[(uint32 40, {'position': <(0, 0)>, 'size': <(1280, 720)>, 'source_type': <uint32 1>})]>, 'persist_mode': <uint32 0>})
+capture: timeout -s INT 30 gst-launch-1.0 -q pipewiresrc path=40 ! videoconvert ! pngenc ! filesink location=/data/data/com.termux/files/home/portal-frame.png
+capture: rc=124 png_ok=True size=5395 err=
+```
