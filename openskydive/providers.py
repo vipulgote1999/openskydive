@@ -133,9 +133,16 @@ class OpenAICompatibleProvider:
             raise ProviderError(
                 "OPENAI_API_KEY is not set. Set it (your own key) or use "
                 "--backend mock for offline/demo mode.")
+        raw_timeout = os.environ.get("OPENSKYDIVE_PROVIDER_TIMEOUT", "30")
+        try:
+            timeout = float(raw_timeout)
+        except ValueError as exc:
+            raise ProviderError(
+                f"invalid OPENSKYDIVE_PROVIDER_TIMEOUT: {raw_timeout!r}") from exc
         return cls(key,
                    os.environ.get("OPENAI_BASE_URL", "https://api.openai.com/v1"),
-                   os.environ.get("OPENAI_MODEL", "gpt-4o-mini"))
+                   os.environ.get("OPENAI_MODEL", "gpt-4o-mini"),
+                   timeout=timeout)
 
     def _http(self, payload: dict) -> dict:
         if self.transport is not None:
@@ -210,6 +217,11 @@ class DexterProvider:
     def __init__(self, url: str | None = None, transport=None):
         self.url = url or os.environ.get("OPENSKYDIVE_DEXTER_WS_URL",
                                          "ws://127.0.0.1:8765/ws")
+        try:
+            self.timeout = float(
+                os.environ.get("OPENSKYDIVE_PROVIDER_TIMEOUT", "30"))
+        except ValueError:
+            self.timeout = 30.0
         self.transport = transport
         if self.transport is None and os.environ.get("OPENSKYDIVE_DEXTER_CMD"):
             self.transport = self._command_transport
@@ -250,14 +262,14 @@ class DexterProvider:
                 "See docs/DEXTER.md.") from exc
 
         async def _call():
-            with ws_client.connect(self.url, timeout=10) as ws:
+            with ws_client.connect(self.url, timeout=self.timeout) as ws:
                 ws.send(json.dumps({
                     "instruction": instruction,
                     "frame_png_b64": base64.b64encode(png).decode(),
                     "prev_frame_png_b64": (base64.b64encode(self._prev_png).decode()
                                            if self._prev_png else None),
                 }))
-                return json.loads(ws.recv(timeout=30))
+                return json.loads(ws.recv(timeout=self.timeout))
 
         return asyncio.run(_call())
 

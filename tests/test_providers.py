@@ -59,6 +59,26 @@ class TestOpenAICompatibleProvider(unittest.TestCase):
         self.assertEqual(acts[0].kind, "click")
         self.assertEqual(seen["payload"]["messages"][1]["content"][1]["type"], "image_url")
 
+    def test_provider_timeout_from_env(self):
+        import os
+        saved = (os.environ.get("OPENSKYDIVE_PROVIDER_TIMEOUT"),
+                 os.environ.get("OPENAI_API_KEY"))
+        os.environ["OPENSKYDIVE_PROVIDER_TIMEOUT"] = "7.5"
+        os.environ["OPENAI_API_KEY"] = "test-key"
+        try:
+            p = OpenAICompatibleProvider.from_env()
+            self.assertEqual(p.timeout, 7.5)
+            os.environ["OPENSKYDIVE_PROVIDER_TIMEOUT"] = "bogus"
+            with self.assertRaises(ProviderError):
+                OpenAICompatibleProvider.from_env()
+        finally:
+            for key, val in zip(("OPENSKYDIVE_PROVIDER_TIMEOUT",
+                                 "OPENAI_API_KEY"), saved):
+                if val is None:
+                    os.environ.pop(key, None)
+                else:
+                    os.environ[key] = val
+
     def test_missing_key_is_clear_error(self):
         import os
         saved = os.environ.pop("OPENAI_API_KEY", None)
