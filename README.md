@@ -84,6 +84,8 @@ or retained by OpenSkydive.
   blue and the text bigger”) or with REPL `/overlay bg=... fg=... size=...`.
 - On Wayland, overlay uses a native layer-shell surface (gtk-layer-shell)
   when available, else desktop notifications via `notify-send`.
+- `--announce` speaks each executed action (hands-free operation; needs a
+  TTS tool such as espeak, otherwise text-only events).
 
 ## Honest gaps (see SPEC.md for the full matrix)
 

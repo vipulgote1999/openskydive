@@ -178,6 +178,12 @@ partial (verb+object, de-duped) as the stream arrives, instead of a
 single first step; the final transcript continues only if it adds
 something after the last acted partial.
 
+## Loop 19 — spoken action announcements (done, ongoing cycle)
+
+`--announce` speaks each executed action via the TTS backend
+(text-only events without a TTS tool), for hands-free operation;
+off by default, speak-actions themselves are not double-announced.
+
 ## Permanently out of scope (unchanged)
 
 macOS/Windows, proprietary OpenAI code/models/benchmark claims,
