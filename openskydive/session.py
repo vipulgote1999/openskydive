@@ -24,6 +24,7 @@ class Event:
     kind: str
     text: str = ""
     action: str = ""
+    ts: float = field(default_factory=time.monotonic)
 
 
 @dataclass
