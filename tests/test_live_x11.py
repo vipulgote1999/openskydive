@@ -1,0 +1,90 @@
+"""Live X11/Tk tests — opt-in only.
+
+Run with a real (or virtual) X display, e.g.:
+
+    Xvfb :99 -ac -screen 0 800x600x24 &
+    DISPLAY=:99 OPENSKYDIVE_LIVE_X11=1 python3 -m unittest tests.test_live_x11 -v
+
+Skipped unless OPENSKYDIVE_LIVE_X11=1, DISPLAY is set, and the tools
+(xdotool, scrot, xterm, tkinter) are present — so headless CI skips.
+"""
+import os
+import shutil
+import subprocess
+import time
+import unittest
+from tempfile import TemporaryDirectory
+
+LIVE = (os.environ.get("OPENSKYDIVE_LIVE_X11") == "1"
+        and bool(os.environ.get("DISPLAY"))
+        and all(shutil.which(t) for t in ("xdotool", "scrot", "xterm")))
+
+try:
+    import tkinter  # noqa: F401
+    HAVE_TK = True
+except Exception:
+    HAVE_TK = False
+
+
+def _shot(path):
+    subprocess.run(["scrot", path], check=True, timeout=15)
+    return os.path.getsize(path)
+
+
+@unittest.skipUnless(LIVE, "live X11 test: set OPENSKYDIVE_LIVE_X11=1 and DISPLAY")
+class TestLiveX11(unittest.TestCase):
+    def test_x11_backend_types_into_real_xterm(self):
+        from openskydive.actions import Action
+        from openskydive.input_backends import ActionExecutor, resolve_input_backend
+
+        backend, _ = resolve_input_backend("x11")
+        ex = ActionExecutor(backend, cursor_speed=4.0)
+        with TemporaryDirectory() as d:
+            proof = os.path.join(d, "proof.txt")
+            term = subprocess.Popen(["xterm", "-geometry", "80x24+50+50"])
+            try:
+                time.sleep(2.5)
+                ex.execute(Action("click", {"x": 200, "y": 150}))
+                ex.execute(Action("type",
+                                  {"text": f"echo openskydive-live > {proof}"}))
+                ex.execute(Action("key", {"keys": ["Return"]}))
+                deadline = time.time() + 5
+                while time.time() < deadline and not os.path.exists(proof):
+                    time.sleep(0.25)
+                self.assertTrue(os.path.exists(proof), "xterm received no typed command")
+                self.assertEqual(open(proof).read().strip(), "openskydive-live")
+            finally:
+                term.terminate()
+
+    def test_x11_capture_returns_real_png(self):
+        from openskydive.frames import resolve_frame_source
+
+        src, _ = resolve_frame_source("x11")
+        frame = src.grab(0)
+        self.assertTrue(frame.encoded.startswith(b"\x89PNG\r\n\x1a\n"))
+        self.assertGreater(len(frame.encoded), 100)
+
+
+@unittest.skipUnless(LIVE and HAVE_TK, "live Tk test needs display + tkinter")
+class TestLiveTkOverlay(unittest.TestCase):
+    def test_overlay_draws_and_stop_button_fires(self):
+        from openskydive.overlay import TkOverlay
+
+        stopped = []
+        with TemporaryDirectory() as d:
+            before = _shot(os.path.join(d, "before.png"))
+            ov = TkOverlay(on_stop=lambda: stopped.append(True))
+            try:
+                ov.show_text("Live overlay test")
+                ov.annotate(100, 60, 30, "here")
+                time.sleep(0.8)
+                after = _shot(os.path.join(d, "after.png"))
+            finally:
+                ov._stop_button.invoke()
+                ov.close()
+            self.assertNotEqual(before, after)
+            self.assertEqual(stopped, [True])
+
+
+if __name__ == "__main__":
+    unittest.main()
