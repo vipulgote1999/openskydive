@@ -164,9 +164,16 @@ _ACTIONABLE_RE = re.compile(
 
 
 def is_actionable_partial(text: str) -> bool:
-    """True when a partial transcript already contains an action verb
-    strong enough to start the first step (F3 early action)."""
-    return bool(text and _ACTIONABLE_RE.search(text))
+    """True when a partial transcript has a verb AND something after it
+    (object/complement) — strong enough to start the first step
+    (F3 early action). A bare verb ("open", "click") waits for more."""
+    if not text:
+        return False
+    m = _ACTIONABLE_RE.search(text.lower())
+    if not m:
+        return False
+    rest = text[m.end():].strip(" ,.")
+    return len(rest) >= 2
 
 
 class StreamingSpeechInput:

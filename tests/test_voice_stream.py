@@ -20,7 +20,7 @@ class TestActionablePartial(unittest.TestCase):
             self.assertTrue(is_actionable_partial(text), text)
 
     def test_non_actionable(self):
-        for text in ("", "the", "hmm, let me think about"):
+        for text in ("", "the", "hmm, let me think about", "open", "click"):
             self.assertFalse(is_actionable_partial(text), text)
 
 
