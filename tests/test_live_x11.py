@@ -86,5 +86,47 @@ class TestLiveTkOverlay(unittest.TestCase):
             self.assertEqual(stopped, [True])
 
 
+@unittest.skipUnless(LIVE, "live global-grab test needs X11 + xdotool + xterm")
+class TestLiveGlobalGrab(unittest.TestCase):
+    def test_global_escape_captured_while_xterm_focused(self):
+        from openskydive.globalkey import start_global_watcher
+        from openskydive.session import EscEscDetector
+
+        class StubSession:
+            def __init__(self):
+                self.detector = EscEscDetector(window=2.0)
+                self.stopped = False
+
+            def handle_key(self, key):
+                if self.detector.feed(key):
+                    self.stopped = True
+                    return True
+                return False
+
+            def stop(self):
+                self.stopped = True
+
+        stub = StubSession()
+        watcher = start_global_watcher(stub)
+        self.assertIsNotNone(watcher, "global grab watcher failed to start")
+        term = subprocess.Popen(["xterm", "-geometry", "80x24+50+50"])
+        try:
+            time.sleep(2.0)
+            subprocess.run(["xdotool", "mousemove", "200", "150", "click", "1"],
+                           timeout=10)
+            time.sleep(0.3)
+            subprocess.run(["xdotool", "key", "Escape"], timeout=10)
+            time.sleep(0.3)
+            self.assertFalse(stub.stopped)  # single Esc must not stop
+            subprocess.run(["xdotool", "key", "Escape"], timeout=10)
+            deadline = time.time() + 5
+            while time.time() < deadline and not stub.stopped:
+                time.sleep(0.1)
+            self.assertTrue(stub.stopped, "global Esc-Esc was not captured")
+        finally:
+            watcher.stop_watching()
+            term.terminate()
+
+
 if __name__ == "__main__":
     unittest.main()

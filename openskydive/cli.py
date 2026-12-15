@@ -16,6 +16,7 @@ from pathlib import Path
 from .frames import BackendUnavailable, resolve_frame_source
 from .input_backends import resolve_input_backend
 from .overlay import resolve_overlay
+from .globalkey import start_global_watcher
 from .keywatch import KeyWatcher
 from .providers import ProviderError, resolve_provider
 from .safety import (
@@ -84,7 +85,7 @@ def _print_result(result, out=None) -> None:
           f"frames={result.frames_consumed}/{result.frames_produced}", file=out)
 
 
-def _run_instruction(session, instruction: str, mode: str):
+def _run_instruction(session, instruction: str, mode: str, global_esc: bool = True):
     """Run one instruction with the Esc-Esc key watcher live on a TTY.
 
     The watcher thread owns stdin only for the duration of the run
@@ -94,6 +95,7 @@ def _run_instruction(session, instruction: str, mode: str):
     """
     watcher = KeyWatcher(session, fd=0)
     started = False
+    grabber = start_global_watcher(session) if global_esc else None
     try:
         if sys.stdin.isatty():
             started = watcher.start_watching()
@@ -101,6 +103,8 @@ def _run_instruction(session, instruction: str, mode: str):
     finally:
         if started:
             watcher.stop_watching()
+        if grabber is not None:
+            grabber.stop_watching()
 
 
 def run_demo(args) -> int:
@@ -183,7 +187,7 @@ def run_repl(args, session, speech_input) -> int:
                 continue
             line, mode = transcript, "voice"
         session.resume()
-        _print_result(_run_instruction(session, line, mode))
+        _print_result(_run_instruction(session, line, mode, args.global_esc))
 
 
 def main(argv=None) -> int:
@@ -203,6 +207,9 @@ def main(argv=None) -> int:
     p.add_argument("--cursor-speed", type=float, default=1.0)
     p.add_argument("--model", help="override provider model (OpenAI-compatible)")
     p.add_argument("--base-url", help="override provider base URL")
+    p.add_argument("--global-esc", action=argparse.BooleanOptionalAction, default=True,
+                   help="global unfocused Esc-Esc stop via X11 root grab (default on; "
+                        "best-effort, needs DISPLAY)")
     p.add_argument("--voice", action="store_true",
                    help="take the instruction from speech input (OPENSKYDIVE_STT_CMD)")
     p.add_argument("--auto-confirm-risky", action="store_true",
@@ -237,7 +244,7 @@ def main(argv=None) -> int:
             print("openskydive: no instruction (use --instruction, --voice, or run interactively)",
                   file=sys.stderr)
             return 2
-        _print_result(_run_instruction(session, instruction, mode))
+        _print_result(_run_instruction(session, instruction, mode, args.global_esc))
         return 0
 
     if not sys.stdin.isatty():
