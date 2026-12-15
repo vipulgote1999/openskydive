@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import queue
 import sys
 from pathlib import Path
 
@@ -90,7 +91,8 @@ def _print_result(result, out=None) -> None:
           f"frames={result.frames_consumed}/{result.frames_produced}", file=out)
 
 
-def _run_instruction(session, instruction: str, mode: str, global_esc: bool = True):
+def _run_instruction(session, instruction: str, mode: str, global_esc: bool = True,
+                       inbox=None):
     """Run one instruction with the Esc-Esc key watcher live on a TTY.
 
     The watcher thread owns stdin only for the duration of the run
@@ -98,7 +100,7 @@ def _run_instruction(session, instruction: str, mode: str, global_esc: bool = Tr
     thread is busy in the session loop meanwhile. Non-TTY stdin runs
     unwatched (stop still works via overlay button / session API).
     """
-    watcher = KeyWatcher(session, fd=0)
+    watcher = KeyWatcher(session, fd=0, inbox=inbox)
     started = False
     grabber = start_global_watcher(session) if global_esc else None
     try:
@@ -214,9 +216,15 @@ def run_demo(args) -> int:
 def run_repl(args, session, speech_input) -> int:
     print("OpenSkydive REPL. Type an instruction, or: /voice /stop /resume "
           "/speed <0.1-10> /demo /quit (Esc Esc also stops).")
+    inbox: queue.Queue = queue.Queue()
+    repl_results = []
     while True:
         try:
-            line = input("openskydive> ").strip()
+            if not inbox.empty():
+                line = inbox.get_nowait()
+                print(f"(queued) {line}")
+            else:
+                line = input("openskydive> ").strip()
         except (EOFError, KeyboardInterrupt):
             print()
             return 0
@@ -269,7 +277,11 @@ def run_repl(args, session, speech_input) -> int:
                 continue
             line, mode = transcript, "voice"
         session.resume()
-        _print_result(_run_instruction(session, line, mode, args.global_esc))
+        result = _run_instruction(session, line, mode, args.global_esc, inbox=inbox)
+        _print_result(result)
+        repl_results.append(result)
+        if getattr(args, "events_json", None):
+            _write_events_json(args.events_json, repl_results)
 
 
 def main(argv=None) -> int:

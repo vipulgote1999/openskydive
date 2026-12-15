@@ -15,9 +15,11 @@ import threading
 
 
 class KeyWatcher(threading.Thread):
-    def __init__(self, session, fd: int = 0):
+    def __init__(self, session, fd: int = 0, inbox=None):
         super().__init__(daemon=True, name="openskydive-keywatcher")
         self.session, self.fd = session, fd
+        self.inbox = inbox  # optional queue.Queue[str] for typed-ahead lines
+        self._buffer = ""
         self._halt = threading.Event()
         self._termios_saved = None
         self.keys_seen: list[str] = []
@@ -69,6 +71,15 @@ class KeyWatcher(threading.Thread):
             elif byte in (0x03,):  # Ctrl-C in raw mode
                 self.keys_seen.append("Ctrl-C")
                 self.session.stop()
-            # all other keys are left to the terminal/REPL; watcher is
-            # only active during run_instruction in raw-capable mode or
-            # in pipe/test mode where stdin is not the user's REPL input.
+            elif byte in (10, 13):  # Enter: queue typed-ahead line if asked
+                if self.inbox is not None:
+                    line = self._buffer.strip()
+                    if line:
+                        self.inbox.put(line)
+                self._buffer = ""
+            elif byte == 127:  # Backspace
+                self._buffer = self._buffer[:-1]
+            elif 32 <= byte < 127 and len(self._buffer) < 500:
+                self._buffer += chr(byte)
+            # Watcher is only active during run_instruction (raw TTY) or
+            # in pipe/test mode; between instructions the REPL owns stdin.

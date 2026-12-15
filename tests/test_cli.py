@@ -74,6 +74,34 @@ class TestCli(unittest.TestCase):
             self.assertNotIn("pixels", text)
             self.assertNotIn("/9j/", text)  # no base64 image data
 
+    def test_repl_processes_instruction_and_writes_events(self):
+        import json
+        import os
+        import tempfile
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        import openskydive.cli as cli
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "events.jsonl")
+            args = SimpleNamespace(
+                display_backend="synthetic", backend="mock", overlay="headless",
+                model=None, base_url=None, auto_confirm_risky=False,
+                fps=50, cursor_speed=4.0, retain_frames=False,
+                output_dir="frames", takeover_timeout=0.15, max_seconds=None,
+                global_esc=False, events_json=path)
+            session, speech_input, _ = cli.build_session(args)
+            out = io.StringIO()
+            with patch("builtins.input",
+                       side_effect=["click at 42,77", "/quit"]), \
+                    redirect_stdout(out):
+                rc = cli.run_repl(args, session, speech_input)
+            self.assertEqual(rc, 0)
+            with open(path) as fh:
+                text = fh.read()
+            records = [json.loads(x) for x in text.splitlines() if x]
+            self.assertTrue(any(r["kind"] == "executed" for r in records))
+            self.assertNotIn("pixels", text)
+
     def test_openai_backend_without_key_is_clear_error(self):
         import os
         saved = os.environ.pop("OPENAI_API_KEY", None)

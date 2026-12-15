@@ -24,6 +24,23 @@ class StubSession:
 
 
 class TestKeyWatcher(unittest.TestCase):
+    def test_typed_lines_go_to_inbox(self):
+        import queue
+        stub = StubSession()
+        inbox = queue.Queue()
+        r_fd, w_fd = os.pipe()
+        watcher = KeyWatcher(stub, fd=r_fd, inbox=inbox)
+        watcher.start_watching()
+        try:
+            os.write(w_fd, b"click at 42,77\n")
+            os.write(w_fd, b"abc\x7fd\n")  # backspace edits abc -> abd
+            self.assertEqual(inbox.get(timeout=3), "click at 42,77")
+            self.assertEqual(inbox.get(timeout=3), "abd")
+        finally:
+            watcher.stop_watching()
+            os.close(r_fd)
+            os.close(w_fd)
+
     def test_esc_esc_through_pipe_stops_session(self):
         stub = StubSession()
         r_fd, w_fd = os.pipe()
