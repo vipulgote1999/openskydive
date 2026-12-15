@@ -4,9 +4,27 @@ recorded as events headless."""
 from __future__ import annotations
 
 import os
+import re
 import threading
 
 from .frames import BackendUnavailable
+
+_COLOR_NAMES = {"black", "white", "red", "green", "blue", "yellow",
+               "purple", "orange", "pink", "cyan", "magenta", "gray", "grey"}
+
+
+def _validate_color(value) -> str:
+    if not isinstance(value, str):
+        raise ValueError(f"unsupported colour: {value!r}")
+    v = value.strip().lower()
+    if v in _COLOR_NAMES or re.fullmatch(r"#[0-9a-f]{6}", v):
+        return v
+    raise ValueError(
+        f"unsupported colour: {value!r} (use a colour name or #rrggbb)")
+
+
+def _validate_font_size(value) -> int:
+    return max(8, min(48, int(value)))
 
 
 class HeadlessOverlay:
@@ -16,6 +34,7 @@ class HeadlessOverlay:
         self.events: list[dict] = []
         self.echo = echo
         self._lock = threading.Lock()
+        self.style: dict = {}
 
     def _emit(self, kind: str, **data) -> None:
         with self._lock:
@@ -28,6 +47,15 @@ class HeadlessOverlay:
 
     def annotate(self, x: int, y: int, radius: int = 28, label: str = "") -> None:
         self._emit("annotate", x=x, y=y, radius=radius, label=label)
+
+    def set_style(self, bg=None, fg=None, font_size=None) -> None:
+        if bg is not None:
+            self.style["bg"] = _validate_color(bg)
+        if fg is not None:
+            self.style["fg"] = _validate_color(fg)
+        if font_size is not None:
+            self.style["font_size"] = _validate_font_size(font_size)
+        self._emit("overlay_style", **self.style)
 
     def close(self) -> None:
         pass
@@ -56,6 +84,8 @@ class TkOverlay:
         self._tk = tk
         self.on_stop = on_stop or (lambda: None)
         self.bg, self.fg = bg, fg
+        self._font_size = 13
+        self._last_text = ""
         self.root = tk.Tk()
         self.root.title("OpenSkydive")
         self.root.attributes("-topmost", True)
@@ -80,9 +110,26 @@ class TkOverlay:
             pass
 
     def show_text(self, text: str) -> None:
+        self._last_text = text[:120]
         self.canvas.delete("all")
         self.canvas.create_text(12, 24, anchor="nw", fill=self.fg,
-                                text=text[:120], font=("TkDefaultFont", 13))
+                                text=self._last_text,
+                                font=("TkDefaultFont", self._font_size))
+        self.pump()
+
+    def set_style(self, bg=None, fg=None, font_size=None) -> None:
+        if bg is not None:
+            self.bg = _validate_color(bg)
+            self.canvas.config(bg=self.bg)
+        if fg is not None:
+            self.fg = _validate_color(fg)
+        if font_size is not None:
+            self._font_size = _validate_font_size(font_size)
+        if self._last_text:
+            self.canvas.delete("all")
+            self.canvas.create_text(12, 24, anchor="nw", fill=self.fg,
+                                    text=self._last_text,
+                                    font=("TkDefaultFont", self._font_size))
         self.pump()
 
     def annotate(self, x: int, y: int, radius: int = 28, label: str = "") -> None:

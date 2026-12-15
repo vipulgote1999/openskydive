@@ -17,6 +17,14 @@ class TestOverlay(unittest.TestCase):
         ov.annotate(10, 20, 5, "here")
         self.assertEqual([e["kind"] for e in ov.events], ["overlay_text", "annotate"])
 
+    def test_headless_set_style_validates_and_records(self):
+        ov = HeadlessOverlay()
+        ov.set_style(bg="RED", fg="#00FF00", font_size=99)
+        self.assertEqual(ov.style, {"bg": "red", "fg": "#00ff00", "font_size": 48})
+        self.assertEqual(ov.events[-1]["kind"], "overlay_style")
+        with self.assertRaises(ValueError):
+            ov.set_style(bg="not-a-color")
+
     def test_auto_without_display_is_headless(self):
         saved = os.environ.pop("DISPLAY", None)
         try:

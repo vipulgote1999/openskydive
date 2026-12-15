@@ -6,7 +6,7 @@ from dataclasses import dataclass, field
 KINDS = {
     "move", "click", "double_click", "right_click", "drag", "scroll",
     "type", "key", "wait", "open_app", "annotate", "overlay_text",
-    "speak", "delete_file", "send_message",
+    "overlay_style", "speak", "delete_file", "send_message",
 }
 
 
