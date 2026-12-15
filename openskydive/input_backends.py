@@ -1,0 +1,244 @@
+"""Linux input injection (Skydive parity F4/F8).
+
+Backends: synthetic (headless), X11 (``xdotool``), Wayland (``ydotool`` /
+``wtype`` where the compositor permits). Patterns adopted from the
+evaluated `saadkamal/opensky` prior art (see docs/UPSTREAM.md), written
+independently here:
+
+- argv-only subprocess execution — prompt text is never interpolated
+  into a shell;
+- typed text goes via stdin where the tool supports it;
+- coordinates are validated ints (see actions.Action);
+- Wayland never silently falls through to X11 input.
+"""
+from __future__ import annotations
+
+import os
+import shutil
+import subprocess
+import time
+
+from .actions import Action
+from .frames import BackendUnavailable
+
+
+def _run(argv: list[str], stdin_text: str | None = None) -> None:
+    try:
+        subprocess.run(argv, input=stdin_text, text=True, check=True,
+                       capture_output=True, timeout=10)
+    except FileNotFoundError as exc:
+        raise BackendUnavailable(f"required tool not found: {argv[0]}") from exc
+    except subprocess.CalledProcessError as exc:
+        raise BackendUnavailable(
+            f"{argv[0]} failed ({exc.returncode}): {(exc.stderr or '').strip()[:200]}"
+        ) from exc
+
+
+class SyntheticInputBackend:
+    """Simulated desktop: records actions, tracks a pointer, can be 'taken over'."""
+
+    name = "synthetic"
+
+    def __init__(self, width: int = 320, height: int = 200):
+        self.width, self.height = width, height
+        self.pointer = (width // 2, height // 2)
+        self.executed: list[Action] = []
+        self.user_moved = False
+
+    def _record(self, action: Action) -> None:
+        self.executed.append(action)
+        if action.kind in ("move", "click", "double_click", "right_click", "drag"):
+            if "x" in action.args and "y" in action.args:
+                self.pointer = (action.args["x"], action.args["y"])
+
+    def move(self, x, y): self._record(Action("move", {"x": x, "y": y}, self.name))
+    def click(self, x, y): self._record(Action("click", {"x": x, "y": y}, self.name))
+    def double_click(self, x, y): self._record(Action("double_click", {"x": x, "y": y}, self.name))
+    def right_click(self, x, y): self._record(Action("right_click", {"x": x, "y": y}, self.name))
+    def drag(self, x1, y1, x2, y2): self._record(Action("drag", {"x": x2, "y": y2}, self.name))
+    def scroll(self, direction, amount=3, x=None, y=None):
+        self._record(Action("scroll", {"direction": direction, "amount": amount}, self.name))
+    def type_text(self, text): self._record(Action("type", {"text": text}, self.name))
+    def press_key(self, keys): self._record(Action("key", {"keys": list(keys)}, self.name))
+    def open_app(self, app): self._record(Action("open_app", {"app": app}, self.name))
+    def send_message(self, text):
+        self._record(Action("send_message", {"text": text}, self.name))
+    def delete_file(self, target):
+        # Synthetic only: records intent, touches nothing on disk.
+        self._record(Action("delete_file", {"target": target}, self.name))
+
+    def get_pointer(self):
+        return self.pointer
+
+    def simulate_user_move(self, x: int, y: int) -> None:
+        """Test/demo hook: the human grabs the mouse."""
+        self.pointer = (x, y)
+        self.user_moved = True
+
+
+class X11InputBackend:
+    name = "x11"
+
+    def __init__(self):
+        if not os.environ.get("DISPLAY"):
+            raise BackendUnavailable("X11 input requires DISPLAY to be set.")
+        if not shutil.which("xdotool"):
+            raise BackendUnavailable(
+                "xdotool not found — install it for X11 input, or use "
+                "--display-backend synthetic.")
+
+    def move(self, x, y): _run(["xdotool", "mousemove", str(x), str(y)])
+    def click(self, x, y): _run(["xdotool", "mousemove", str(x), str(y), "click", "1"])
+    def double_click(self, x, y):
+        _run(["xdotool", "mousemove", str(x), str(y), "click", "--repeat", "2", "1"])
+    def right_click(self, x, y): _run(["xdotool", "mousemove", str(x), str(y), "click", "3"])
+    def drag(self, x1, y1, x2, y2):
+        _run(["xdotool", "mousemove", str(x1), str(y1), "mousedown", "1",
+              "mousemove", str(x2), str(y2), "mouseup", "1"])
+    def scroll(self, direction, amount=3, x=None, y=None):
+        btn = "4" if direction == "up" else "5"
+        _run(["xdotool", "click", "--repeat", str(int(amount)), btn])
+    def type_text(self, text):
+        _run(["xdotool", "type", "--clearmodifiers", "--", text])
+    def press_key(self, keys):
+        _run(["xdotool", "key", "+".join(str(k) for k in keys)])
+    def open_app(self, app):
+        if not shutil.which("gtk-launch"):
+            raise BackendUnavailable("gtk-launch not found; cannot launch apps over X11 input.")
+        _run(["gtk-launch", app])
+    def send_message(self, text):
+        self.type_text(text)
+        self.press_key(("Return",))
+    def delete_file(self, target):
+        raise BackendUnavailable(
+            "OpenSkydive never permanently deletes files automatically; "
+            "the user confirmed action must be performed by the user.")
+    def get_pointer(self):
+        try:
+            r = subprocess.run(["xdotool", "getmouselocation", "--shell"],
+                               capture_output=True, text=True, timeout=5, check=True)
+        except Exception:
+            return None
+        vals = dict(line.split("=", 1) for line in r.stdout.splitlines() if "=" in line)
+        try:
+            return (int(vals["X"]), int(vals["Y"]))
+        except (KeyError, ValueError):
+            return None
+
+
+class WaylandInputBackend:
+    """Wayland via ydotool/wtype where the compositor permits (no fallthrough)."""
+
+    name = "wayland"
+
+    def __init__(self):
+        if not os.environ.get("WAYLAND_DISPLAY"):
+            raise BackendUnavailable(
+                "Wayland input requires WAYLAND_DISPLAY (not set). Under "
+                "Wayland, global input needs xdg-desktop-portal RemoteDesktop "
+                "consent or compositor-permitted tools (ydotool/wtype); "
+                "OpenSkydive does not bypass compositor security.")
+        self.tool = next((t for t in ("ydotool", "wtype") if shutil.which(t)), None)
+        if self.tool is None:
+            raise BackendUnavailable(
+                "No Wayland input tool found (looked for ydotool, wtype). "
+                "Install ydotool (plus its daemon) or use the xdg portal.")
+
+    def _ydotool(self, *args, stdin_text=None):
+        _run(["ydotool", *args], stdin_text=stdin_text)
+
+    def move(self, x, y):
+        if self.tool == "ydotool":
+            self._ydotool("mousemove", "-x", str(x), "-y", str(y))
+        else:
+            raise BackendUnavailable("wtype cannot move the pointer; use ydotool.")
+    def click(self, x, y):
+        self.move(x, y); self._ydotool("click", "0xC0")
+    def double_click(self, x, y):
+        self.move(x, y); self._ydotool("click", "0xC0", "0xC0")
+    def right_click(self, x, y):
+        self.move(x, y); self._ydotool("click", "0xC1")
+    def drag(self, x1, y1, x2, y2):
+        self.move(x1, y1)
+        self._ydotool("mousedown", "0xC0"); self.move(x2, y2); self._ydotool("mouseup", "0xC0")
+    def scroll(self, direction, amount=3, x=None, y=None):
+        if self.tool != "ydotool":
+            raise BackendUnavailable("wtype cannot scroll; use ydotool.")
+        self._ydotool("click", "0xC4" if direction == "up" else "0xC5")
+    def type_text(self, text):
+        if self.tool == "ydotool":
+            self._ydotool("type", stdin_text=text)  # text via stdin, never shell
+        else:
+            _run(["wtype", "-"], stdin_text=text)
+    def press_key(self, keys):
+        chord = "+".join(str(k) for k in keys)
+        if self.tool == "ydotool":
+            self._ydotool("key", chord)
+        else:
+            _run(["wtype", "-M", str(keys[0]), str(keys[-1]), "-m", str(keys[0])])
+    def open_app(self, app):
+        if not shutil.which("gtk-launch"):
+            raise BackendUnavailable("gtk-launch not found; cannot launch apps on Wayland.")
+        _run(["gtk-launch", app])
+    def send_message(self, text):
+        self.type_text(text); self.press_key(("Return",))
+    def delete_file(self, target):
+        raise BackendUnavailable(
+            "OpenSkydive never permanently deletes files automatically; "
+            "the user must perform it.")
+    def get_pointer(self):
+        return None  # no portable Wayland pointer query; takeover via portal events
+
+
+def resolve_input_backend(kind: str):
+    kind = (kind or "auto").lower()
+    if kind == "synthetic":
+        return SyntheticInputBackend(), "synthetic"
+    if kind == "x11":
+        return X11InputBackend(), "x11 (xdotool)"
+    if kind == "wayland":
+        return WaylandInputBackend(), "wayland (ydotool/wtype)"
+    if kind == "auto":
+        if os.environ.get("WAYLAND_DISPLAY"):
+            return WaylandInputBackend(), "wayland (ydotool/wtype)"
+        if os.environ.get("DISPLAY"):
+            return X11InputBackend(), "x11 (xdotool)"
+        return SyntheticInputBackend(), "synthetic (no DISPLAY/WAYLAND_DISPLAY found)"
+    raise BackendUnavailable(f"unknown input backend: {kind!r}")
+
+
+_BASE_DELAY = {"move": 0.06, "click": 0.05, "double_click": 0.08,
+               "right_click": 0.05, "drag": 0.12, "scroll": 0.04,
+               "type": 0.03, "key": 0.04, "open_app": 0.25}
+
+
+class ActionExecutor:
+    """Executes safety-approved actions; cursor speed scales pacing (F8)."""
+
+    def __init__(self, backend, cursor_speed: float = 1.0, sleep=time.sleep):
+        if not 0.1 <= cursor_speed <= 10.0:
+            raise ValueError("cursor_speed must be within 0.1..10")
+        self.backend, self.cursor_speed, self._sleep = backend, float(cursor_speed), sleep
+
+    def execute(self, action: Action) -> float:
+        b, a = self.backend, action.args
+        kind = action.kind
+        if kind == "move": b.move(a["x"], a["y"])
+        elif kind == "click": b.click(a.get("x", 0), a.get("y", 0))
+        elif kind == "double_click": b.double_click(a.get("x", 0), a.get("y", 0))
+        elif kind == "right_click": b.right_click(a.get("x", 0), a.get("y", 0))
+        elif kind == "drag":
+            b.drag(a.get("x1", a.get("x", 0)), a.get("y1", a.get("y", 0)), a["x"], a["y"])
+        elif kind == "scroll": b.scroll(a.get("direction", "down"), int(a.get("amount", 3)))
+        elif kind == "type": b.type_text(str(a.get("text", "")))
+        elif kind == "key": b.press_key(tuple(a.get("keys", [])) or ("Return",))
+        elif kind == "open_app": b.open_app(str(a.get("app", "")))
+        elif kind == "send_message": b.send_message(str(a.get("text", "")))
+        elif kind == "delete_file": b.delete_file(str(a.get("target", "")))
+        elif kind in ("wait", "annotate", "overlay_text", "speak"):
+            pass  # handled by session/overlay, no desktop input
+        else:  # pragma: no cover - Action validates kinds
+            raise ValueError(f"cannot execute kind {kind!r}")
+        delay = _BASE_DELAY.get(kind, 0.02) / self.cursor_speed
+        self._sleep(delay)
+        return delay
