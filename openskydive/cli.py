@@ -35,7 +35,9 @@ def build_session(args):
     notices: list[str] = []
     frame_source, note = resolve_frame_source(args.display_backend)
     notices.append(f"frames: {note}")
-    input_backend, note = resolve_input_backend(args.display_backend)
+    input_kind = ("wayland" if args.display_backend == "portal"
+                  else args.display_backend)
+    input_backend, note = resolve_input_backend(input_kind)
     notices.append(f"input: {note}")
     provider, note = resolve_provider(args.backend)
     notices.append(f"provider: {note}")
@@ -297,7 +299,7 @@ def main(argv=None) -> int:
     p.add_argument("--backend", default="auto",
                    choices=["auto", "mock", "dexter", "openai-compatible", "fallback"])
     p.add_argument("--display-backend", default="auto",
-                   choices=["auto", "synthetic", "x11", "wayland"])
+                   choices=["auto", "synthetic", "x11", "wayland", "portal"])
     p.add_argument("--overlay", default="auto", choices=["auto", "headless", "tk"])
     p.add_argument("--fps", type=float, default=5.0)
     p.add_argument("--cursor-speed", type=float, default=1.0)

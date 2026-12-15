@@ -364,12 +364,22 @@ def resolve_frame_source(kind: str):
         return x11_frame_source(), "x11 tool capture"
     if kind == "wayland":
         return wayland_frame_source(), "wayland capture (grim/portal path)"
+    if kind == "portal":
+        from .portal import PortalFrameSource
+        return (PortalFrameSource(),
+                "portal screencast capture (direct impl + gst pipewiresrc)")
     if kind == "auto":
         if os.environ.get("WAYLAND_DISPLAY"):
             try:
                 return wayland_frame_source(), "wayland capture (grim/portal path)"
-            except BackendUnavailable as exc:
-                return SyntheticFrameSource(), f"synthetic fallback: {exc}"
+            except BackendUnavailable as grim_exc:
+                try:
+                    from .portal import PortalFrameSource
+                    return (PortalFrameSource(),
+                            "portal screencast capture (direct impl + gst pipewiresrc)")
+                except BackendUnavailable as portal_exc:
+                    return (SyntheticFrameSource(),
+                            f"synthetic fallback: grim: {grim_exc}; portal: {portal_exc}")
         if os.environ.get("DISPLAY"):
             try:
                 return x11_frame_source(), "x11 tool capture"
