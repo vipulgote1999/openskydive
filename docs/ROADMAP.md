@@ -216,6 +216,18 @@ whenever ydotool is absent. Live-verified by click focus-transfer
 between two foot windows under headless sway; recorded in
 BENCHMARKS.
 
+## Loop 24 — wlpointer drag/scroll live proof (scroll done, drag evidence-blocked)
+
+Scroll and click focus-transfer live-verified under headless sway.
+Drag was attempted four ways (titlebar single-jump, incremental +
+settle under default config, $mod+drag, sync-ordered $mod+drag);
+the floating window never moves and wlroots logs stray button
+release / keyboard_leave warnings — the grab does not engage for
+virtual devices in this headless setup. Absolute motion
+(motion_absolute via wl_output extent) and incremental drag steps
+landed regardless; the drag test is gated behind
+OPENSKYDIVE_LIVE_WLPOINTER_DRAG=1. Recorded in BENCHMARKS.
+
 ## Permanently out of scope (unchanged)
 
 macOS/Windows, proprietary OpenAI code/models/benchmark claims,

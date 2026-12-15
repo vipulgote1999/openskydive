@@ -227,3 +227,50 @@ Ran 1 test in 7.387s
 
 OK
 ```
+
+## Loop 24 wlpointer drag/scroll (recorded)
+
+Gated live tests under headless sway (default config): scroll PASS, focus-click PASS, drag FAIL (window unmoved; stray-release warnings) — drag gated behind OPENSKYDIVE_LIVE_WLPOINTER_DRAG=1:
+
+```
+test_drag_floating_window_moves_it (tests.test_live_wayland.TestLiveWlPointerDragScroll.test_drag_floating_window_moves_it) ... warn: wayland.c:1854: compositor does not implement the xdg-toplevel-icon protocol
+warn: input.c:3102: stray button release event (compositor bug?)
+warn: input.c:813: compositor sent keyboard_leave event without a keyboard_enter event: surface=0xb400007d2565f660
+FAIL
+/data/data/com.termux/files/usr/lib/python3.13/subprocess.py:1140: ResourceWarning: subprocess 23721 is still running
+  _warn("subprocess %s is still running" % self.pid,
+ResourceWarning: Enable tracemalloc to get the object allocation traceback
+test_scroll_changes_screenshot (tests.test_live_wayland.TestLiveWlPointerDragScroll.test_scroll_changes_screenshot) ... warn: terminal.c:2034: slave exited with signal 1 (Hangup)
+warn: wayland.c:1854: compositor does not implement the xdg-toplevel-icon protocol
+/data/data/com.termux/files/usr/lib/python3.13/subprocess.py:1140: ResourceWarning: subprocess 23945 is still running
+  _warn("subprocess %s is still running" % self.pid,
+ResourceWarning: Enable tracemalloc to get the object allocation traceback
+ok
+test_pointer_click_transfers_focus (tests.test_live_wayland.TestLiveWlPointerClickFocus.test_pointer_click_transfers_focus) ... warn: terminal.c:2034: slave exited with signal 1 (Hangup)
+warn: wayland.c:1854: compositor does not implement the xdg-toplevel-icon protocol
+warn: wayland.c:1854: compositor does not implement the xdg-toplevel-icon protocol
+/data/data/com.termux/files/usr/lib/python3.13/subprocess.py:1140: ResourceWarning: subprocess 24219 is still running
+  _warn("subprocess %s is still running" % self.pid,
+ResourceWarning: Enable tracemalloc to get the object allocation traceback
+/data/data/com.termux/files/usr/lib/python3.13/subprocess.py:1140: ResourceWarning: subprocess 24416 is still running
+  _warn("subprocess %s is still running" % self.pid,
+ResourceWarning: Enable tracemalloc to get the object allocation traceback
+ok
+
+======================================================================
+FAIL: test_drag_floating_window_moves_it (tests.test_live_wayland.TestLiveWlPointerDragScroll.test_drag_floating_window_moves_it)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/data/data/com.termux/files/home/openskydive/tests/test_live_wayland.py", line 257, in test_drag_floating_window_moves_it
+    self.assertTrue(moved, f"window did not move: {r} -> {after[0]}")
+    ~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: False is not true : window did not move: {'x': 290, 'y': 124, 'width': 700, 'height': 496} -> {'x': 290, 'y': 124, 'width': 700, 'height': 496}
+
+----------------------------------------------------------------------
+Ran 3 tests in 18.023s
+
+FAILED (failures=1)
+warn: input.c:2580: compositor sent pointer_leave event without a pointer_enter event: surface=0xb40000701754bb00
+warn: terminal.c:2034: slave exited with signal 1 (Hangup)
+warn: terminal.c:2034: slave exited with signal 1 (Hangup)
+```
