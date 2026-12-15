@@ -146,5 +146,57 @@ class TestLiveWlVirtualTyping(unittest.TestCase):
                 foot.terminate()
 
 
+@unittest.skipUnless(
+    os.environ.get("OPENSKYDIVE_LIVE_WLPOINTER") == "1"
+    and os.environ.get("WAYLAND_DISPLAY")
+    and os.environ.get("SWAYSOCK")
+    and shutil.which("foot"),
+    "needs wlpointer live wrapper (sway + SWAYSOCK + foot)")
+class TestLiveWlPointerClickFocus(unittest.TestCase):
+    def _foot_nodes(self):
+        import json as _json
+        out = subprocess.run(["swaymsg", "-t", "get_tree"],
+                             capture_output=True, text=True, timeout=15)
+        tree = _json.loads(out.stdout)
+        nodes = []
+
+        def walk(n):
+            if n.get("app_id") == "foot":
+                nodes.append((n["id"], n["rect"], bool(n.get("focused"))))
+            for c in n.get("nodes", []):
+                walk(c)
+            for c in n.get("floating_nodes", []):
+                walk(c)
+
+        walk(tree)
+        return nodes
+
+    def test_pointer_click_transfers_focus(self):
+        from openskydive.wlpointer import WlVirtualPointerClient
+
+        feet = [subprocess.Popen(["foot"])]
+        client = WlVirtualPointerClient()
+        try:
+            time.sleep(3.0)
+            feet.append(subprocess.Popen(["foot"]))
+            time.sleep(3.0)
+            before = self._foot_nodes()
+            focused_before = [i for i, _r, f in before if f]
+            target = next((r for _i, r, f in before if not f), None)
+            self.assertTrue(focused_before and target is not None, before)
+            cx = target["x"] + target["width"] // 2
+            cy = target["y"] + target["height"] // 2
+            client.click_at(cx, cy)
+            time.sleep(1.0)
+            after = self._foot_nodes()
+            focused_after = [i for i, _r, f in after if f]
+            self.assertTrue(focused_after, after)
+            self.assertNotEqual(focused_before, focused_after)
+        finally:
+            client.close()
+            for foot in feet:
+                foot.terminate()
+
+
 if __name__ == "__main__":
     unittest.main()
