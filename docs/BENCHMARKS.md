@@ -85,3 +85,29 @@ Ran 4 tests in 5.229s
 OK (skipped=1)
 warn: terminal.c:2034: slave exited with signal 1 (Hangup)
 ```
+
+## Loop 14 multi-screen X11 capture (recorded)
+
+Gated live X11 suite under 2-screen Xvfb (screen0 800x600, screen1 640x480):
+
+```
+test_global_escape_captured_while_xterm_focused (tests.test_live_x11.TestLiveGlobalGrab.test_global_escape_captured_while_xterm_focused) ... /data/data/com.termux/files/usr/lib/python3.13/subprocess.py:1140: ResourceWarning: subprocess 9324 is still running
+  _warn("subprocess %s is still running" % self.pid,
+ResourceWarning: Enable tracemalloc to get the object allocation traceback
+ok
+test_overlay_draws_and_stop_button_fires (tests.test_live_x11.TestLiveTkOverlay.test_overlay_draws_and_stop_button_fires) ... ok
+test_x11_backend_types_into_real_xterm (tests.test_live_x11.TestLiveX11.test_x11_backend_types_into_real_xterm) ... /data/data/com.termux/files/home/openskydive/tests/test_live_x11.py:55: ResourceWarning: unclosed file <_io.TextIOWrapper name='/data/data/com.termux/files/usr/tmp/tmpvi3ps2qo/proof.txt' mode='r' encoding='utf-8'>
+  self.assertEqual(open(proof).read().strip(), "openskydive-live")
+ResourceWarning: Enable tracemalloc to get the object allocation traceback
+/data/data/com.termux/files/usr/lib/python3.13/subprocess.py:1140: ResourceWarning: subprocess 10361 is still running
+  _warn("subprocess %s is still running" % self.pid,
+ResourceWarning: Enable tracemalloc to get the object allocation traceback
+ok
+test_x11_capture_returns_real_png (tests.test_live_x11.TestLiveX11.test_x11_capture_returns_real_png) ... ok
+test_capture_second_screen_geometry (tests.test_live_x11.TestLiveX11SecondScreen.test_capture_second_screen_geometry) ... ok
+
+----------------------------------------------------------------------
+Ran 5 tests in 13.902s
+
+OK
+```

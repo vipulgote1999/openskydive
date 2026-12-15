@@ -60,7 +60,7 @@ Status key: **done** = implemented and tested in OpenSkydive ·
 
 ## Linux feasibility (ADR-1)
 
-- **X11** permits global capture (in-process libX11 `XGetImage` preferred, `scrot`/`maim`/`import` fallback) and synthetic
+- **X11** permits global capture (in-process libX11 `XGetImage` preferred (`OPENSKYDIVE_X11_SCREEN` selects the output), `scrot`/`maim`/`import` fallback) and synthetic
   input (`xdotool`) for the session owner. OpenSkydive probes for these
   tools and fails with a precise message when `DISPLAY`/tools are absent.
 - **Wayland** intentionally blocks global input/capture. The lawful paths

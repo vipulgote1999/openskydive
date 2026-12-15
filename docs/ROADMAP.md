@@ -139,6 +139,13 @@ preferred in resolve auto under WAYLAND_DISPLAY with notify-send
 fallback. Live-verified under headless sway (prototype screenshot
 2759B -> 5639B; gated live test passes). Recorded in BENCHMARKS.
 
+## Loop 14 — selectable X11 screen (done, ongoing cycle)
+
+`OPENSKYDIVE_X11_SCREEN=N` / `XlibFrameSource(screen_index=N)` captures
+a chosen X11 output (XRootWindow + screen-count guard); invalid env
+is a clear BackendUnavailable. Live-verified 640x480 second-screen
+geometry under a 2-screen Xvfb. Recorded in docs/BENCHMARKS.md.
+
 ## Permanently out of scope (unchanged)
 
 macOS/Windows, proprietary OpenAI code/models/benchmark claims,
