@@ -76,6 +76,12 @@ mock phrase parsing (“make the background red, text color white and
 the text bigger”), session dispatch to Tk/headless `set_style`, REPL
 `/overlay`. Commits cf0960c, 1c627b0 + this docs update.
 
+## Loop 5 — provider fallback chain (done, ongoing cycle)
+
+`--backend fallback`: configured real providers (OpenAI-compatible,
+Dexter) tried in order per step, mock last; failures collected and
+surfaced, first success wins. Commit efd7759 + this docs update.
+
 ## Permanently out of scope (unchanged)
 
 macOS/Windows, proprietary OpenAI code/models/benchmark claims,
