@@ -1,0 +1,248 @@
+"""Agent session: continuous perception → guarded actions.
+
+Ties together the frame stream (F1), planner provider, safety guard
+(F10/F11), input executor with cursor speed (F8), overlay + speech
+(F5/F6), instant stop incl. Esc-Esc (F7), user takeover (F9) and the
+no-retention privacy default (F12: frames/audio are never written
+unless ``retain_frames`` is explicitly opted into).
+"""
+from __future__ import annotations
+
+import threading
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from .actions import Action
+from .frames import FrameProducer, LatestFrameBuffer, frame_png
+from .safety import ActionBlocked, SafetyGuard
+from .input_backends import ActionExecutor
+
+
+@dataclass
+class Event:
+    kind: str
+    text: str = ""
+    action: str = ""
+
+
+@dataclass
+class SessionResult:
+    instruction: str
+    input_mode: str = "text"
+    planned: int = 0
+    executed: list[str] = field(default_factory=list)
+    blocked: list[str] = field(default_factory=list)
+    denied: list[str] = field(default_factory=list)
+    stopped_by: str | None = None   # None | "stop" | "takeover" | "no-frame"
+    frames_produced: int = 0
+    frames_consumed: int = 0
+    events: list[Event] = field(default_factory=list)
+
+
+@dataclass
+class SessionConfig:
+    fps: float = 5.0
+    cursor_speed: float = 1.0
+    retain_frames: bool = False          # OFF by default (privacy, F12)
+    output_dir: Path = Path("frames")
+    takeover_pause_timeout: float | None = None  # None = wait until resumed
+
+
+class EscEscDetector:
+    """Two Escape presses within `window` seconds => stop (F7)."""
+
+    def __init__(self, window: float = 0.8):
+        self.window = window
+        self._last: float | None = None
+
+    def feed(self, key: str, now: float | None = None) -> bool:
+        if key.strip().lower() not in ("escape", "esc"):
+            self._last = None
+            return False
+        t = time.monotonic() if now is None else now
+        hit = self._last is not None and (t - self._last) <= self.window
+        self._last = None if hit else t
+        return hit
+
+
+class AgentSession:
+    def __init__(self, frame_source, input_backend, provider,
+                 guard: SafetyGuard | None = None, overlay=None,
+                 speech_output=None, config: SessionConfig | None = None):
+        self.frame_source = frame_source
+        self.input_backend = input_backend
+        self.provider = provider
+        self.guard = guard or SafetyGuard()
+        self.overlay = overlay
+        self.speech_output = speech_output
+        self.config = config or SessionConfig()
+        self.executor = ActionExecutor(input_backend, self.config.cursor_speed)
+        self.history: list[str] = []
+        self.events: list[Event] = []
+        self._stop = threading.Event()
+        self._resume = threading.Event()
+        self._resume.set()
+        self._esc = EscEscDetector()
+        self._expected_pointer = None
+        self.state = "idle"
+
+    # -- control surface (stop button / shortcut / Esc-Esc / REPL) -----
+    def stop(self) -> None:
+        self._stop.set()
+        self._resume.set()
+        self.state = "stopped"
+
+    def toggle(self) -> None:
+        if self._stop.is_set():
+            self._stop.clear()
+            self.state = "idle"
+        else:
+            self.stop()
+
+    def resume(self) -> None:
+        if hasattr(self.input_backend, "user_moved"):
+            self.input_backend.user_moved = False
+        self._expected_pointer = self._safe_pointer()
+        self._stop.clear()
+        self._resume.set()
+        if self.state == "paused-by-user":
+            self.state = "running"
+
+    def handle_key(self, key: str) -> bool:
+        if self._esc.feed(key):
+            self.stop()
+            return True
+        return False
+
+    def set_cursor_speed(self, speed: float) -> None:
+        self.config.cursor_speed = speed
+        self.executor = ActionExecutor(self.input_backend, speed)
+
+    # -- helpers ---------------------------------------------------------
+    def _event(self, result: SessionResult, kind: str, text: str = "", action: Action | None = None):
+        ev = Event(kind, text, action.describe() if action else "")
+        result.events.append(ev)
+        self.events.append(ev)
+        return ev
+
+    def _safe_pointer(self):
+        try:
+            return self.input_backend.get_pointer()
+        except Exception:
+            return None
+
+    def _takeover_detected(self) -> bool:
+        if getattr(self.input_backend, "user_moved", False):
+            return True
+        pos, exp = self._safe_pointer(), self._expected_pointer
+        if pos is None or exp is None:
+            return False
+        return abs(pos[0] - exp[0]) > 8 or abs(pos[1] - exp[1]) > 8
+
+    def _wait_out_takeover(self, result: SessionResult) -> str | None:
+        """Returns 'stop'/'takeover' if the instruction must abort, else None."""
+        self.state = "paused-by-user"
+        self._event(result, "takeover",
+                    "user took control of the pointer; agent paused (user input wins)")
+        self._resume.clear()
+        deadline = None if self.config.takeover_pause_timeout is None \
+            else time.monotonic() + self.config.takeover_pause_timeout
+        while not self._resume.is_set() and not self._stop.is_set():
+            if deadline is not None and time.monotonic() > deadline:
+                return "takeover"
+            time.sleep(0.02)
+        return "stop" if self._stop.is_set() else None
+
+    def _dispatch_overlay(self, result: SessionResult, action: Action) -> None:
+        ov = self.overlay
+        if ov is None:
+            return
+        a = action.args
+        if action.kind == "annotate":
+            ov.annotate(int(a.get("x", 0)), int(a.get("y", 0)),
+                        int(a.get("radius", 28)), str(a.get("label", "")))
+        elif action.kind == "overlay_text":
+            ov.show_text(str(a.get("text", "")))
+
+    def _speak(self, result: SessionResult, text: str) -> None:
+        audible = False
+        if self.speech_output is not None:
+            try:
+                audible = bool(self.speech_output.speak(text))
+            except Exception:
+                audible = False
+        self._event(result, "speak", text if audible else f"{text} (text only, no TTS)")
+
+    # -- main loop ---------------------------------------------------------
+    def run_instruction(self, instruction: str, input_mode: str = "text") -> SessionResult:
+        result = SessionResult(instruction=instruction, input_mode=input_mode)
+        self.state = "running"
+        self._expected_pointer = self._safe_pointer()
+        self._event(result, "instruction", instruction)
+        self._event(result, "input_mode", input_mode)
+
+        buffer = LatestFrameBuffer()
+        producer = FrameProducer(self.frame_source, buffer, self.config.fps)
+        producer.start()
+        try:
+            frame = buffer.get_latest(timeout=2.0)
+            if frame is None:
+                result.stopped_by = "no-frame"
+                self._event(result, "error", f"no frame received ({producer.error or 'timeout'})")
+                return result
+            if self.config.retain_frames:  # explicit opt-in only
+                out = self.config.output_dir
+                out.mkdir(parents=True, exist_ok=True)
+                (out / f"frame-{frame.seq:06d}.png").write_bytes(frame_png(frame))
+                self._event(result, "frame-retained(opt-in)", str(out / f"frame-{frame.seq:06d}.png"))
+
+            try:
+                actions = self.provider.plan(instruction, frame, list(self.history))
+            except Exception as exc:
+                result.stopped_by = "stop"
+                self._event(result, "provider-error", str(exc))
+                return result
+            result.planned = len(actions)
+
+            for action in actions:
+                if self._stop.is_set():
+                    result.stopped_by = "stop"
+                    self._event(result, "stopped", "stop requested")
+                    break
+                if self._takeover_detected():
+                    abort = self._wait_out_takeover(result)
+                    if abort:
+                        result.stopped_by = abort
+                        break
+                    self.state = "running"
+                try:
+                    self.guard.authorize(action)
+                except ActionBlocked as exc:
+                    result.blocked.append(action.describe())
+                    self._event(result, "blocked", exc.reason, action)
+                    continue
+                except PermissionError as exc:
+                    result.denied.append(action.describe())
+                    self._event(result, "denied-risky", str(exc), action)
+                    continue
+
+                if action.kind == "speak":
+                    self._speak(result, str(action.args.get("text", "")))
+                elif action.kind in ("annotate", "overlay_text"):
+                    self._dispatch_overlay(result, action)
+                    self._event(result, "overlay", action.describe(), action)
+                else:
+                    self.executor.execute(action)
+                    self._expected_pointer = self._safe_pointer()
+                    self._event(result, "executed", "", action)
+                result.executed.append(action.describe())
+                self.history.append(action.describe())
+            return result
+        finally:
+            producer.stop()
+            producer.join(timeout=2)
+            result.frames_produced = buffer.produced
+            result.frames_consumed = buffer.consumed
+            if self.state == "running":
+                self.state = "idle"

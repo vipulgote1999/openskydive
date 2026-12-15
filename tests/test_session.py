@@ -1,0 +1,108 @@
+import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+from openskydive.actions import Action
+from openskydive.frames import SyntheticFrameSource
+from openskydive.input_backends import SyntheticInputBackend
+from openskydive.overlay import HeadlessOverlay
+from openskydive.providers import MockProvider
+from openskydive.safety import SafetyGuard, allowing_confirmer
+from openskydive.session import AgentSession, EscEscDetector, SessionConfig
+
+
+def make_session(guard=None, provider=None, **cfg):
+    backend = SyntheticInputBackend()
+    session = AgentSession(
+        SyntheticFrameSource(320, 200), backend, provider or MockProvider(),
+        guard=guard or SafetyGuard(), overlay=HeadlessOverlay(),
+        config=SessionConfig(fps=50, takeover_pause_timeout=0.15, **cfg))
+    return session, backend
+
+
+class StubProvider:
+    name = "stub"
+
+    def __init__(self, actions):
+        self.actions = actions
+
+    def plan(self, instruction, frame, history):
+        return list(self.actions)
+
+
+class TestSession(unittest.TestCase):
+    def test_end_to_end_text_instruction(self):
+        s, backend = make_session()
+        r = s.run_instruction("open editor, circle the save button and type hello")
+        kinds = [a.kind for a in backend.executed]
+        self.assertIn("open_app", kinds)
+        self.assertIn("type", kinds)
+        self.assertTrue(any(e["kind"] == "annotate" for e in s.overlay.events))
+        self.assertGreater(r.frames_produced, 0)
+        self.assertIsNone(r.stopped_by)
+
+    def test_voice_mode_recorded(self):
+        s, _ = make_session()
+        r = s.run_instruction("click at 42,77", input_mode="voice")
+        self.assertEqual(r.input_mode, "voice")
+        self.assertTrue(r.executed)
+
+    def test_risky_denied_by_default(self):
+        s, backend = make_session()
+        r = s.run_instruction("send message: hello")
+        self.assertEqual(len(r.denied), 1)
+        self.assertEqual(backend.executed, [])
+
+    def test_risky_allowed_with_explicit_confirmer(self):
+        s, backend = make_session(guard=SafetyGuard(allowing_confirmer))
+        r = s.run_instruction("send message: hello")
+        self.assertEqual(len(r.executed), 1)
+
+    def test_blocked_action_never_executed(self):
+        s, backend = make_session(provider=StubProvider(
+            [Action("type", {"text": "rm -rf / "}, "stub")]))
+        r = s.run_instruction("anything")
+        self.assertEqual(len(r.blocked), 1)
+        self.assertEqual(backend.executed, [])
+
+    def test_stop_before_run_executes_nothing(self):
+        s, backend = make_session()
+        s.stop()
+        r = s.run_instruction("click at 1,1")
+        self.assertEqual(r.stopped_by, "stop")
+        self.assertEqual(backend.executed, [])
+
+    def test_user_takeover_pauses_and_aborts(self):
+        s, backend = make_session()
+        backend.simulate_user_move(5, 5)
+        r = s.run_instruction("click at 10,10")
+        self.assertEqual(r.stopped_by, "takeover")
+        self.assertEqual(backend.executed, [])
+        self.assertTrue(any(e.kind == "takeover" for e in r.events))
+
+    def test_no_frames_retained_by_default(self):
+        with TemporaryDirectory() as d:
+            s, _ = make_session(output_dir=Path(d) / "frames")
+            s.run_instruction("click at 1,1")
+            self.assertFalse((Path(d) / "frames").exists())
+
+    def test_retain_frames_only_when_opted_in(self):
+        with TemporaryDirectory() as d:
+            out = Path(d) / "frames"
+            s, _ = make_session(retain_frames=True, output_dir=out)
+            s.run_instruction("click at 1,1")
+            self.assertTrue(list(out.glob("*.png")))
+
+    def test_esc_esc_detector(self):
+        det = EscEscDetector(window=0.8)
+        self.assertFalse(det.feed("Escape", now=10.0))
+        self.assertTrue(det.feed("Escape", now=10.5))
+        self.assertFalse(det.feed("Escape", now=20.0))
+        self.assertFalse(det.feed("Escape", now=21.5))  # too slow: not a double-tap
+        s, _ = make_session()
+        self.assertFalse(s.handle_key("a"))
+        s.handle_key("Escape"); self.assertTrue(s.handle_key("Escape"))
+
+
+if __name__ == "__main__":
+    unittest.main()
