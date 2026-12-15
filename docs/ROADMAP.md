@@ -101,6 +101,13 @@ patterns still take precedence. Commit af09276 + this docs update.
 two typed echo proofs into xterm, capture-after-typing) — ALL PASS
 under Xvfb, recorded in docs/BENCHMARKS.md.
 
+## Loop 9 — deadline + events export (done, ongoing cycle)
+
+Per-instruction wall-clock budget (`--max-seconds`, stops with reason
+"deadline") and opt-in `--events-json` JSONL export of text/timing
+event records only (never frames/audio). Commits e32964a, 5e7073c +
+this docs update.
+
 ## Permanently out of scope (unchanged)
 
 macOS/Windows, proprietary OpenAI code/models/benchmark claims,
