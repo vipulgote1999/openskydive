@@ -25,6 +25,8 @@ _SHELL_VERB_RE = re.compile(
 _CREDENTIAL_WORD_RE = re.compile(r"\b(password|passwd|secret|api[_-]?key|access[_-]?token)\b", re.I)
 _TRANSFER_RE = re.compile(r"\b(curl|wget|upload|post|send|fetch|nc|ncat)\b", re.I)
 _URL_RE = re.compile(r"https?://|\b(?:\d{1,3}\.){3}\d{1,3}\b")
+_IP_RE = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
+_CMDSUB_RE = re.compile(r"\$\(|`")
 
 _BLOCK_PATTERNS = [
     re.compile(p, re.I) for p in (
@@ -73,6 +75,10 @@ class SafetyGuard:
             if _SHELL_VERB_RE.search(hay):
                 return Decision(
                     "risky", "typed text looks like a shell command; needs review")
+            if _CMDSUB_RE.search(hay):
+                return Decision(
+                    "risky",
+                    "typed text contains command substitution; needs review")
             if _CREDENTIAL_WORD_RE.search(hay):
                 return Decision(
                     "risky", "typed text mentions credentials; needs review")
@@ -103,12 +109,23 @@ class SafetyGuard:
             if _SHELL_VERB_RE.search(hay):
                 value = max(value, 50)
                 reasons.append("shell-verb typing")
-            if _CREDENTIAL_WORD_RE.search(hay):
+            cred = bool(_CREDENTIAL_WORD_RE.search(hay))
+            if cred:
                 value = max(value, 40)
                 reasons.append("credential mention")
+            if _CMDSUB_RE.search(hay):
+                value = max(value, 60)
+                reasons.append("command substitution")
             if _URL_RE.search(hay) and _TRANSFER_RE.search(hay):
-                value = max(value, 40)
-                reasons.append("URL transfer")
+                if _IP_RE.search(hay):
+                    value = max(value, 70)
+                    reasons.append("transfer to IP literal")
+                else:
+                    value = max(value, 40)
+                    reasons.append("URL transfer")
+                if cred:
+                    value = max(value, 70)
+                    reasons.append("credential + transfer")
         if action.kind == "key" and any(
                 str(k).lower() in ("delete", "backspace")
                 for k in action.args.get("keys", [])) and action.args.get("modifiers"):
