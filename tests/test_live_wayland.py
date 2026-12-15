@@ -198,5 +198,91 @@ class TestLiveWlPointerClickFocus(unittest.TestCase):
                 foot.terminate()
 
 
+@unittest.skipUnless(
+    os.environ.get("OPENSKYDIVE_LIVE_WLPOINTER") == "1"
+    and os.environ.get("WAYLAND_DISPLAY")
+    and os.environ.get("SWAYSOCK")
+    and shutil.which("foot"),
+    "needs wlpointer live wrapper (sway + SWAYSOCK + foot)")
+class TestLiveWlPointerDragScroll(unittest.TestCase):
+    def _foot_rects(self):
+        import json as _json
+        out = subprocess.run(["swaymsg", "-t", "get_tree"],
+                             capture_output=True, text=True, timeout=15)
+        tree = _json.loads(out.stdout)
+        rects = []
+
+        def walk(n):
+            if n.get("app_id") == "foot":
+                rects.append(n["rect"])
+            for c in n.get("nodes", []):
+                walk(c)
+            for c in n.get("floating_nodes", []):
+                walk(c)
+
+        walk(tree)
+        return rects
+
+    @unittest.skipUnless(
+        os.environ.get("OPENSKYDIVE_LIVE_WLPOINTER_DRAG") == "1",
+        "drag grab not observed under headless sway virtual devices "
+        "(titlebar + MOD-drag + sync-ordered attempts; see ROADMAP loop-24)")
+    def test_drag_floating_window_moves_it(self):
+        from openskydive.wlpointer import WlVirtualPointerClient
+        from openskydive.wlvirtual import WlVirtualKeyboardClient
+
+        foot = subprocess.Popen(["foot"])
+        client = WlVirtualPointerClient()
+        try:
+            time.sleep(3.0)
+            subprocess.run(["swaymsg", "floating", "enable"],
+                           capture_output=True, timeout=15)
+            time.sleep(1.0)
+            before = self._foot_rects()
+            self.assertTrue(before)
+            r = before[0]
+            cx, cy = r["x"] + r["width"] // 2, r["y"] + r["height"] // 2
+            # sway's default $mod+button1 move binding (needs default
+            # config, not an empty -c config) grabbed from client area
+            kb = WlVirtualKeyboardClient()
+            try:
+                kb.key_down(125)  # Super_L held
+                try:
+                    client.drag(cx, cy, cx + 120, cy + 80)
+                finally:
+                    kb.key_up(125)
+            finally:
+                kb.close()
+            time.sleep(1.0)
+            after = self._foot_rects()
+            self.assertTrue(after)
+            moved = (abs(after[0]["x"] - r["x"]) > 40
+                     or abs(after[0]["y"] - r["y"]) > 40)
+            self.assertTrue(moved, f"window did not move: {r} -> {after[0]}")
+        finally:
+            client.close()
+            foot.terminate()
+
+    def test_scroll_changes_screenshot(self):
+        from openskydive.frames import resolve_frame_source
+        from openskydive.wlpointer import WlVirtualPointerClient
+
+        foot = subprocess.Popen(
+            ["foot", "-e", "sh", "-c", "seq 1 200; sleep 30"])
+        client = WlVirtualPointerClient()
+        try:
+            time.sleep(4.0)
+            src, _ = resolve_frame_source("wayland")
+            before = src.grab(0).encoded
+            client.motion_to(640, 360)
+            client.scroll("up", amount=10)
+            time.sleep(1.0)
+            after = src.grab(1).encoded
+            self.assertNotEqual(before, after)
+        finally:
+            client.close()
+            foot.terminate()
+
+
 if __name__ == "__main__":
     unittest.main()
