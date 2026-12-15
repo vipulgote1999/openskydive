@@ -155,6 +155,14 @@ no backend .portal files shipped, pipewire dbus lib fails to load,
 CreateSession returns UnknownMethod (no ScreenCast interface).
 Recorded in docs/BENCHMARKS.md; grim capture remains the wlroots path.
 
+## Loop 16 — operator responsiveness (done, ongoing cycle)
+
+Stricter early action (verb+object before the first step),
+`OPENSKYDIVE_PROVIDER_TIMEOUT` wired into OpenAI-compatible and
+Dexter providers (invalid values are clear ProviderErrors), and
+REPL stdin type-ahead: lines typed while an instruction runs queue
+and execute next; `--events-json` now also accumulates in the REPL.
+
 ## Permanently out of scope (unchanged)
 
 macOS/Windows, proprietary OpenAI code/models/benchmark claims,
