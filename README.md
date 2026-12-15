@@ -84,12 +84,15 @@ or retained by OpenSkydive.
   still talking” behaviour: **not implemented** (provider-dependent).
 - Live Dexter-1 inference: verified via fake transport; serving the
   model needs GPU-class hardware (not this dev host).
-- Tk overlay window: implemented, but not live-tested where tkinter /
-  a display are unavailable (this repo's CI is headless by design).
+- Tk overlay: live-verified under Xvfb (draw changes the screenshot;
+  stop button fires). Physical xdotool click dispatch could not be
+  observed under Termux Xvfb (widget-invoke verified instead), and a
+  global X11 keyboard grab (XRecord) is not implemented — Esc-Esc works
+  in the focused terminal via the key watcher.
 - Wayland portal consent flows: probed and reported clearly; full
-  interactive portal sessions are partial. X11 pointer position was
-  not observable under Termux `Xvfb` during smoke tests (capture was:
-  valid PNG verified), so X11 input is smoke-tested at command level.
+  interactive portal sessions are partial. X11 is live-verified (real
+  xterm typed into via our backend under Xvfb; see
+  `tests/test_live_x11.py`, opt-in with `OPENSKYDIVE_LIVE_X11=1`).
 - No speed/accuracy benchmark claims are made (OpenAI's 17–26× and
   OSWorld numbers are *their* model's, per `SPEC.md` E6).
 
