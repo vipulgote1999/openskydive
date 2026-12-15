@@ -24,6 +24,7 @@ depends on a shipped binary/package or runtime evidence. Findings:
 | E4 | Does an `OpenSkydive` already exist? | Observed (GitHub API) | `nafisfaysal/OpenSkydive` exists (unrelated, no description). This project is published as `vipulgote1999/openskydive` to avoid confusion. | Answered |
 | E5 | Internal protocol, frame rate/resolution, latency, safety classifiers, exact shortcut keys | Unknown | Not published on the source page. Recorded as unknowns; OpenSkydive makes documented design choices instead of claiming parity here. | Unknown (explicit) |
 | E6 | Speed/accuracy claims | Observed (vendor claim, not independently measured) | Page: response time 17× (Default) / 26× (Fastest) vs existing ChatGPT computer use; OSWorld 2.1 ≈2 min/task vs 11 min (≈5×), accuracy similar to GPT-6.1 Terra. OpenSkydive does **not** claim these numbers. | Observed claim only |
+| E7 | Prior art: another open-source Skydive alternative already exists | Observed (repo + local test run) | `saadkamal/opensky` v0.7.0, MIT licence, Electron/JS, macOS/Windows/Linux; Linux input via xdotool (X11) / Hyprland tooling, text passed on stdin, argv-only process execution. Its linux/linux-controls/input-guard/control-guard node tests pass 28/28 here (Node 26, no install). See `docs/UPSTREAM.md`. OpenSkydive is an independent stdlib-Python implementation adopting the same *patterns* (no shell interpolation, stdin typing) with credit; the Electron tree is not vendored (97 MB, x64 AppImage build — cannot build on this ARM/Termux host). | Answered — evaluated, patterns adopted, credit given |
 
 If a lawful Skydive artifact is ever supplied, the REA route is:
 `open_binary` → inventory → focused decompilation, keeping observations,
@@ -81,6 +82,10 @@ Status key: **done** = implemented and tested in OpenSkydive ·
 - Frames are consumed latest-only and never retained by default (see F12).
 - Safety before execution, always: block → confirm-risky → execute.
 - Every behaviour above is covered by `unittest` tests runnable headless.
+
+## Prior art
+
+- **`saadkamal/opensky`** (MIT) — experimental open-source alternative to OpenAI Skydive for macOS/Windows/Linux, desktop control by voice or text. Evaluated as evidence E7; see `docs/UPSTREAM.md`. Users wanting a full Electron GUI today can build/download that project directly.
 
 ## Out of scope / non-goals
 
