@@ -125,8 +125,10 @@ class ToolFrameSource:
         self.name = name
 
     def grab(self, seq: int) -> Frame:
-        tmp = tempfile.NamedTemporaryFile(suffix=".png", delete=False)
-        tmp.close()
+        fd, path = tempfile.mkstemp(suffix=".png")
+        os.close(fd)
+        os.unlink(path)  # tools like scrot refuse to overwrite an existing file
+        tmp = type("T", (), {"name": path})()
         try:
             argv = [a.replace("{out}", tmp.name) for a in self.argv_template]
             subprocess.run(argv, check=True, capture_output=True, timeout=10)
