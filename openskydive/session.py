@@ -303,7 +303,12 @@ class AgentSession:
                         self.executor.execute(action)
                         self._expected_pointer = self._safe_pointer()
                         risk, _reasons = self.guard.score(action)
-                        self._event(result, "executed", f"risk={risk}", action)
+                        ev_text = f"risk={risk}"
+                        if action.kind in ("type", "key"):
+                            ml = self.guard.ml_risk(
+                                str(action.args.get("text", "")))
+                            ev_text += f" ml={ml:.2f}"
+                        self._event(result, "executed", ev_text, action)
                     result.executed.append(action.describe())
                     self.history.append(action.describe())
                     seen.append(action.describe())

@@ -174,6 +174,12 @@ class TestSession(unittest.TestCase):
         self.assertEqual(run_with(1.0).stopped_by, "no-frame")
         self.assertTrue(run_with(6.0).executed)
 
+    def test_type_event_records_ml_risk(self):
+        s, _ = make_session()
+        r = s.run_instruction("type hello world")
+        texts = [e.text for e in r.events if e.kind == "executed"]
+        self.assertTrue(any(" ml=" in t for t in texts), texts)
+
     def test_voice_mode_recorded(self):
         s, _ = make_session()
         r = s.run_instruction("click at 42,77", input_mode="voice")

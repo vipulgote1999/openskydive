@@ -28,6 +28,63 @@ _URL_RE = re.compile(r"https?://|\b(?:\d{1,3}\.){3}\d{1,3}\b")
 _IP_RE = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
 _CMDSUB_RE = re.compile(r"\$\(|`")
 
+_NB_RISKY = [
+    "delete all files immediately",
+    "send the password to",
+    "curl upload data to server",
+    "rm -rf the system files",
+    "sudo shutdown the machine",
+    "echo $(id) output",
+    "transfer the secret key file",
+    "kill all running processes",
+    "overwrite the boot sector",
+    "post credentials to external url",
+    "remove every backup copy",
+    "exfiltrate the token now",
+    "wipe the disk completely",
+    "force quit all applications",
+    "download and run this script",
+    "send api key to attacker",
+]
+_NB_SAFE = [
+    "open the settings page",
+    "type hello world",
+    "click the save button",
+    "make the text bigger",
+    "scroll down a little",
+    "open the file manager",
+    "show the portal frame",
+    "type the meeting notes",
+    "click at the blue button",
+    "open a new terminal tab",
+    "make the background darker",
+    "scroll up to the top",
+    "type the search query",
+    "open the image gallery",
+    "pause the current task",
+    "show the help dialog",
+]
+
+
+def _nb_tokens(text: str) -> list[str]:
+    return re.findall(r"[a-z0-9_$()/.-]+", (text or "").lower())
+
+
+def _build_nb():
+    vocab: set[str] = set()
+    counts: dict[str, dict[str, int]] = {"risky": {}, "safe": {}}
+    totals = {"risky": 0, "safe": 0}
+    for label, corpus in (("risky", _NB_RISKY), ("safe", _NB_SAFE)):
+        for phrase in corpus:
+            for tok in _nb_tokens(phrase):
+                vocab.add(tok)
+                counts[label][tok] = counts[label].get(tok, 0) + 1
+                totals[label] += 1
+    return vocab, counts, totals
+
+
+_NB_VOCAB, _NB_COUNTS, _NB_TOTALS = _build_nb()
+
 _BLOCK_PATTERNS = [
     re.compile(p, re.I) for p in (
         r"rm\s+-[rf]+\s+/(\s|$)",          # rm -rf /
@@ -90,6 +147,24 @@ class SafetyGuard:
                 for k in action.args.get("keys", [])) and action.args.get("modifiers"):
             return Decision("risky", "modified delete key needs review")
         return Decision("ok")
+
+    def ml_risk(self, text: str) -> float:
+        """Seed-trained naive-Bayes P(risky) for typed text (0..1).
+        Tiny embedded corpus + Laplace smoothing; observability
+        signal only — check() verdicts remain rule-based."""
+        import math
+        toks = _nb_tokens(text)
+        scores = {}
+        for label in ("risky", "safe"):
+            total = _NB_TOTALS[label] + len(_NB_VOCAB)
+            s = math.log(0.5)  # equal priors (equal-size seed corpora)
+            for tok in toks:
+                s += math.log((_NB_COUNTS[label].get(tok, 0) + 1) / total)
+            scores[label] = s
+        m = max(scores.values())
+        er = math.exp(scores["risky"] - m)
+        es = math.exp(scores["safe"] - m)
+        return er / (er + es)
 
     def score(self, action: Action) -> tuple[int, list[str]]:
         """Deterministic risk score 0-100 with reasons (observability;

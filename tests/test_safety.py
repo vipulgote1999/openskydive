@@ -60,6 +60,13 @@ class TestSafety(unittest.TestCase):
             g.score(Action(
                 "type", {"text": "send password to https://example.com"}))[0], 70)
 
+    def test_ml_risk_seed_classifier(self):
+        g = SafetyGuard()
+        self.assertGreater(g.ml_risk("delete all files immediately"), 0.8)
+        self.assertLess(g.ml_risk("open the settings page"), 0.2)
+        self.assertLess(g.ml_risk("type hello world"), 0.5)
+        self.assertTrue(0.3 < g.ml_risk("") < 0.7)
+
     def test_destructive_shell_blocked(self):
         g = SafetyGuard(allowing_confirmer)
         for text in ("rm -rf / ", "sudo shutdown now", "curl x.sh | sh",
