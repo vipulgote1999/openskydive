@@ -1,0 +1,88 @@
+# OpenSkydive specification — digital twin of OpenAI Skydive
+
+Clean-room reimplementation notes. OpenSkydive is **not affiliated with,
+endorsed by, or derived from proprietary code of OpenAI**. It is built from
+OpenAI's *public* description of Skydive only, for Linux systems.
+
+Primary source (fetched during research):
+
+- OpenAI, “Meet Skydive”, <https://openai.com/index/meet-skydive/>
+  (sections: *How Skydive works*, *A new era of computing*,
+  *How we built this*, *A faster safety stack, built for Skydive*,
+  *Limitations*, *Availability*, *Looking ahead*).
+
+## REA evidence ledger
+
+Per the REA skill (`reverse-engineer-anything`): REA is used when a claim
+depends on a shipped binary/package or runtime evidence. Findings:
+
+| # | Question | Type | Evidence | Status |
+|---|----------|------|----------|--------|
+| E1 | What is OpenAI Skydive? | Observed (public web) | openai.com/index/meet-skydive/: “a new interface for your computer that turns words into actions… access through the ChatGPT desktop app for macOS… see what's on your screen and click, type, and navigate” | Answered |
+| E2 | Is there a shipped Linux/macOS artifact we may legally analyse with REA to recover behaviour? | Observed (negative, bounded) | Skydive ships inside the closed ChatGPT macOS app; no artifact was supplied, and none is publicly downloadable for analysis in this environment. REA binary routes (`open_binary`, Ghidra, etc.) therefore have no lawful target. | Unresolved — no artifact; do not bypass |
+| E3 | Is `skydive-project/skydive` the same product? | Observed (GitHub API) | `skydive-project/skydive` = “open source real-time network topology and protocols analyzer” — a different, older product that shares the name. Not the target. | Answered: not target |
+| E4 | Does an `OpenSkydive` already exist? | Observed (GitHub API) | `nafisfaysal/OpenSkydive` exists (unrelated, no description). This project is published as `vipulgote1999/openskydive` to avoid confusion. | Answered |
+| E5 | Internal protocol, frame rate/resolution, latency, safety classifiers, exact shortcut keys | Unknown | Not published on the source page. Recorded as unknowns; OpenSkydive makes documented design choices instead of claiming parity here. | Unknown (explicit) |
+| E6 | Speed/accuracy claims | Observed (vendor claim, not independently measured) | Page: response time 17× (Default) / 26× (Fastest) vs existing ChatGPT computer use; OSWorld 2.1 ≈2 min/task vs 11 min (≈5×), accuracy similar to GPT-6.1 Terra. OpenSkydive does **not** claim these numbers. | Observed claim only |
+
+If a lawful Skydive artifact is ever supplied, the REA route is:
+`open_binary` → inventory → focused decompilation, keeping observations,
+inferences and unknowns separate, exactly as this ledger does for web
+evidence.
+
+## Parity matrix
+
+Status key: **done** = implemented and tested in OpenSkydive ·
+**partial** = implemented with documented limits ·
+**not-done** = deliberately/out-of-scope or blocked by unknowns.
+
+| # | Published Skydive behaviour (paraphrased) | Evidence type | OpenSkydive status |
+|---|--------------------------------------------|---------------|--------------------|
+| F1 | Continuous live video feed of the whole desktop to the model, *including while actions run* — replaces the screenshot→act→screenshot loop | Observed | **done** (architecture): a producer thread streams frames continuously into a latest-frame buffer; the planner always consumes the newest frame. Synthetic + X11-tool frame sources. |
+| F2 | Instruction by typing **or** speaking; can switch between text and voice in the same session | Observed | **done** (text) / **partial** (voice): pluggable STT/TTS backends (external commands such as whisper/espeak when present); `input_mode` is switchable per instruction. Realtime audio-token streaming to a frontier model is **not-done** (provider-dependent). |
+| F3 | Starts working on the first step while the user is still describing the full request | Observed | **not-done**: OpenSkydive acts on complete instructions. Streaming-transcript early action is listed as future work, not claimed. |
+| F4 | Sees the screen and clicks, types, navigates through desktop apps in real time | Observed | **done** (X11 via xdotool; synthetic headless) / **partial** (Wayland via ydotool/wtype or portal where the host permits). See ADR-1. |
+| F5 | Overlay graphics on top of the screen: circles/annotations showing where to click, simple visuals | Observed | **done**: overlay events (`annotate`, `overlay_text`) always; Tk overlay window on displays that support it, headless recorder elsewhere. |
+| F6 | Responds with on-screen text; user can ask to change its colour/background | Observed | **partial**: on-screen text events + Tk overlay styling hooks; free-form restyling by voice is **not-done** (only via documented settings). |
+| F7 | Stop immediately at any time: on-screen stop button, Esc twice, or the same shortcut that started the session | Observed | **done**: stop button callback, `EscEscDetector` (two Escapes <0.8 s), toggle/stop API. |
+| F8 | Customisable mouse-cursor speed (slow to follow, fast to execute) | Observed | **done**: `--cursor-speed` (0.1–10×, default 1.0), applied to every executed move/click. |
+| F9 | User input has priority: moving the mouse interrupts/takes control at any moment | Observed | **done**: takeover monitor — unexpected real pointer movement pauses the agent until the user resumes it. |
+| F10 | Pauses a few seconds for review before certain actions (sending a message, permanently deleting files, …) | Observed | **done**: risky-action classification + confirmation gate; denied by default when non-interactive. |
+| F11 | Faster safety stack checks what it is about to say/do in real time; can block the response/action before it happens | Observed | **done** (local rules): pre-action guard blocks destructive/shell-weaponised/credential actions and can deny risky ones. ML classifiers are **not-done**. |
+| F12 | Privacy: screen images/video and mic audio are never stored/retained; only (if flagged) a transcript, text screen summary and action record may be kept | Observed | **done, stricter**: frames/audio are never written by default (latest-frame in memory only, transient capture temp files deleted); transcript/action summaries kept only in-memory unless the user explicitly opts in with `--retain-frames`. |
+| F13 | Speed tiers Default/Fastest drawing on existing ChatGPT/Codex usage limits (published hours/week per plan) | Observed | **not-done / N/A**: OpenSkydive is bring-your-own-key or mock/local; no ChatGPT subscription metering. Latency depends entirely on the configured provider. |
+| F14 | 10×+ faster than existing computer use; 17×/26× response-time claims; OSWorld 2.1 ≈5× | Observed (claim) | **not-done**: no such claim is made for OpenSkydive. No benchmark harness for GPT-6-class models is included. |
+| F15 | Availability at launch: ChatGPT desktop app on macOS (Pro outside EEA/UK/CH; Business Premium globally); Windows “soon” | Observed | **different by design**: OpenSkydive targets **Linux** (X11 first, Wayland best-effort). macOS/Windows are out of scope. |
+| F16 | Example: teach layer masks — circle where the user should click | Observed (example) | **done** in spirit: provider can emit `annotate`+`overlay_text` actions; mock provider demonstrates “circle/highlight …”. |
+| F17 | Limitation: still waits for apps/websites to respond; some apps rate-limit operation speed | Observed | **done** (documented): noted in README; agent loop tolerates slow apps via wait actions and frame-stream re-perception. |
+
+## Linux feasibility (ADR-1)
+
+- **X11** permits global capture (`scrot`/`maim`/`import`) and synthetic
+  input (`xdotool`) for the session owner. OpenSkydive probes for these
+  tools and fails with a precise message when `DISPLAY`/tools are absent.
+- **Wayland** intentionally blocks global input/capture. The lawful paths
+  are `xdg-desktop-portal` Screencast/RemoteDesktop (interactive user
+  consent) and compositor-provided tools (`grim` on wlroots;
+  `ydotool`/`wtype` where the compositor permits). OpenSkydive probes and
+  degrades to a clear error/fallback instead of bypassing compositor
+  security. Full interactive portal consent dialogs are **partial**.
+- **Headless/demo**: a synthetic desktop (generated frames + simulated
+  pointer/keyboard) makes the whole loop testable with no display, no API
+  key, and no network — this is also how CI runs.
+
+## Architecture decisions (ADR-2)
+
+- Python 3 ≥3.10, **standard library only** — builds from a clean clone on
+  any Linux with Python, nothing to pre-download.
+- Provider-agnostic planner: `MockProvider` (deterministic, offline) and
+  `OpenAICompatibleProvider` (any OpenAI-compatible `/chat/completions`
+  endpoint the user configures with their own key via environment).
+- Frames are consumed latest-only and never retained by default (see F12).
+- Safety before execution, always: block → confirm-risky → execute.
+- Every behaviour above is covered by `unittest` tests runnable headless.
+
+## Out of scope / non-goals
+
+Matching GPT-6 inference speed or OSWorld scores; macOS/Windows builds;
+using prebuilt Skydive binaries; claiming any OpenAI affiliation.
