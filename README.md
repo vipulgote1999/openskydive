@@ -56,7 +56,9 @@ X11 → synthetic and tells you which it chose.
 | provider `dexter` | Steelman Labs **Dexter-1 0.8B** (Apache-2.0) VLA manipulator server — see [`docs/DEXTER.md`](docs/DEXTER.md); weights (4.4 GB) are never bundled, needs a GPU-class server + `websockets` |
 
 Voice: set `OPENSKYDIVE_STT_CMD` to your speech-to-text command
-(e.g. whisper.cpp) and use `--voice` or `/voice`; speech output uses
+(e.g. whisper.cpp) and use `--voice` or `/voice` (or `--voice-stream` with
+`OPENSKYDIVE_STT_STREAM_CMD` for partial transcripts + early action);
+speech output uses
 `espeak`/`spd-say`/`flite` when present. Without them, voice degrades to
 text events — it never crashes the session, and audio is never recorded
 or retained by OpenSkydive.
