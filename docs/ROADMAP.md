@@ -228,6 +228,19 @@ virtual devices in this headless setup. Absolute motion
 landed regardless; the drag test is gated behind
 OPENSKYDIVE_LIVE_WLPOINTER_DRAG=1. Recorded in BENCHMARKS.
 
+## Loop 25 — portal-wlr from-source build + screencast probe (evidence-blocked)
+
+Built portal-wlr from source on Termux (local basu/inih staging
+prefix; basu patches: getent shim, Android strerror_r, issetugid
+fallback, stale attach-event syms removed; xdpw memfd shm patch):
+v0.9.0 backend fails init (no ext_image_copy_capture on sway/
+wlroots 0.18), v0.8.5 also fails screencast init under headless
+sway despite advertised zwlr_screencopy_manager_v1 v3. Frontend
+CreateSession returns UnknownMethod (no ScreenCast interface).
+Landed `scripts/portal_probe.py` (gdbus, no PyGObject) so the probe
+is reproducible anywhere; portal capture remains evidence-blocked
+here, grim remains the wlroots capture route. Recorded in BENCHMARKS.
+
 ## Permanently out of scope (unchanged)
 
 macOS/Windows, proprietary OpenAI code/models/benchmark claims,

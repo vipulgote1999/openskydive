@@ -68,3 +68,30 @@ Wayland wire protocol directly over the compositor socket (relative
 motion from a tracked position starting at the output centre,
 640x360 by default). WaylandInputBackend preference: ydotool >
 wtype+wlpointer > wlvirtual+wlpointer.
+
+## portal-wlr from source (Termux; runtime evidence-blocked)
+
+Build (staging prefix `~/xdpw-deps`, nothing vendored into this repo):
+
+- **inih**: clone github.com/benhoyt/inih; `cc -c ini.c`, `ar craft`
+  `libinih.a`, hand-write `inih.pc` into the staging prefix
+  (Termux has no inih package).
+- **basu**: clone emersion/basu; put a `getent` shim on PATH
+  (answers `passwd nobody|65534`, exits 2 otherwise); patches:
+  `bus-error.c` treat Android like glibc for `strerror_r`,
+  `env-util.c` local `issetugid()` fallback, `libsystemd.sym` drop
+  stale attach/detach/get_event symbols (0.2.0 sources don't define
+  them), `sd-daemon.c` guard `<mqueue.h>` with `#ifndef __ANDROID__`,
+  `tests.c` `program_invocation_short_name` via `__progname` on
+  Android. `meson setup build --prefix=<staging> && ninja install`.
+- **mesa-dev** package provides `gbm.h` (no `libgbm` package).
+- **portal-wlr** (v0.9.0 or v0.8.5): patch `screencast_common.c`
+  `anonymous_shm_open` to memfd (syscall + TMPDIR mkstemp fallback,
+  drop `randname`); `PKG_CONFIG_PATH=<staging> meson setup build
+  -Dman-pages=disabled -Dsd-bus-provider=basu && ninja`.
+
+Runtime on sway 1.10/wlroots 0.18 headless: v0.9.0 backend fails
+init (needs ext-image-copy-capture, absent), v0.8.5 also fails
+screencast init despite advertised wlr-screencopy v3; frontend
+returns UnknownMethod for ScreenCast. Reproduce anywhere with
+`python3 scripts/portal_probe.py` under dbus+pipewire+compositor.

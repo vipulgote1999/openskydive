@@ -274,3 +274,13 @@ warn: input.c:2580: compositor sent pointer_leave event without a pointer_enter 
 warn: terminal.c:2034: slave exited with signal 1 (Hangup)
 warn: terminal.c:2034: slave exited with signal 1 (Hangup)
 ```
+
+## Loop 25 portal screencast probe (recorded)
+
+Source-built portal-wlr (v0.9.0 and v0.8.5) under headless sway 1.10/wlroots 0.18: backend fails screencast init (ext_image_copy_capture absent; wlr_screencopy init fails despite v3 advertised); frontend CreateSession -> UnknownMethod (no ScreenCast interface):
+
+```
+CALL CreateSession ("@a{sv} {'handle_token': <'openskydive_probe'>}",)
+ -> rc 1  Error: GDBus.Error:org.freedesktop.DBus.Error.UnknownMethod: No such interface “org.freedesktop.portal.ScreenCast” on object at path /org/freedesktop/portal/desktop
+handle: None
+```
