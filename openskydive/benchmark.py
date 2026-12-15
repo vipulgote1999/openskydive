@@ -161,6 +161,70 @@ def run_live_benchmark() -> dict:
             "all_passed": all(t["passed"] for t in tasks)}
 
 
+def run_live_wayland_benchmark() -> dict:
+    """Real Wayland tasks under a wlroots compositor (e.g. headless sway):
+    grim capture, type an echo-proof into foot via the wtype virtual
+    keyboard, capture-after-typing. Raises BackendUnavailable when the
+    compositor/tools are unavailable."""
+    import os
+    import subprocess
+    import tempfile
+
+    from .frames import resolve_frame_source
+    from .input_backends import resolve_input_backend
+
+    frame_src, _ = resolve_frame_source("wayland")
+    backend, _ = resolve_input_backend("wayland")
+    tasks = []
+    magic = b"\x89PNG\r\n\x1a\n"
+    t0 = time.perf_counter()
+    frame = frame_src.grab(0)
+    tasks.append({
+        "name": "capture-png",
+        "passed": bool(frame.encoded and frame.encoded.startswith(magic)),
+        "elapsed_s": round(time.perf_counter() - t0, 3),
+        "detail": f"{len(frame.encoded or b'')} bytes",
+    })
+    foot = None
+    try:
+        foot = subprocess.Popen(["foot"])
+        time.sleep(5.0)  # foot shell needs time to map+focus (manual proof used ~6s)
+        with tempfile.TemporaryDirectory() as d:
+            proof = os.path.join(d, "wayland-proof.txt")
+            t0 = time.perf_counter()
+            # Newline-terminated stdin typing is the manually proven path
+            # (separate Return press raced foot focus in the first run).
+            backend.type_text(f"echo wayland-live > {proof}\n")
+            backend.press_key(("Return",))
+            ok = False
+            deadline = time.time() + 8
+            while time.time() < deadline:
+                if os.path.exists(proof) and open(proof).read().strip() == "wayland-live":
+                    ok = True
+                    break
+                time.sleep(0.25)
+            tasks.append({
+                "name": "type-echo-proof", "passed": ok,
+                "elapsed_s": round(time.perf_counter() - t0, 3),
+                "detail": "wayland-live" if ok else "proof missing/mismatch",
+            })
+        t0 = time.perf_counter()
+        frame2 = frame_src.grab(1)
+        differs = frame2.encoded != frame.encoded
+        tasks.append({
+            "name": "capture-after-typing",
+            "passed": bool(frame2.encoded
+                           and frame2.encoded.startswith(magic) and differs),
+            "elapsed_s": round(time.perf_counter() - t0, 3),
+            "detail": f"{len(frame2.encoded or b'')} bytes differs={differs}",
+        })
+    finally:
+        if foot is not None:
+            foot.terminate()
+    return {"mode": "live-wayland", "tasks": tasks,
+            "all_passed": all(t["passed"] for t in tasks)}
+
+
 def format_live_report(report: dict) -> str:
     lines = [f"OpenSkydive LIVE X11 benchmark ({report['mode']})"]
     for t in report["tasks"]:

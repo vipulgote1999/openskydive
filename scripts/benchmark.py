@@ -4,6 +4,8 @@
 Default: headless synthetic/mock suite (see openskydive/benchmark.py).
 --live: real X11 desktop tasks against xterm (needs DISPLAY, xdotool,
 scrot and xterm — see tests/test_live_x11.py for the Xvfb recipe).
+--live-wayland: real Wayland tasks under a wlroots compositor such as
+headless sway (needs WAYLAND_DISPLAY, grim, wtype and foot on PATH).
 """
 import argparse
 import sys
@@ -12,7 +14,8 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from openskydive.benchmark import (
-    format_live_report, format_report, run_benchmark, run_live_benchmark,
+    format_live_report, format_report, run_benchmark,
+    run_live_benchmark, run_live_wayland_benchmark,
 )
 from openskydive.frames import BackendUnavailable
 
@@ -21,10 +24,13 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--live", action="store_true",
                         help="run real X11 desktop tasks (DISPLAY + xdotool/scrot/xterm)")
+    parser.add_argument("--live-wayland", action="store_true",
+                        help="run real Wayland tasks (WAYLAND_DISPLAY + grim/wtype/foot)")
     args = parser.parse_args()
-    if args.live:
+    if args.live or args.live_wayland:
+        runner = run_live_wayland_benchmark if args.live_wayland else run_live_benchmark
         try:
-            report = run_live_benchmark()
+            report = runner()
         except BackendUnavailable as exc:
             print(f"live benchmark unavailable: {exc}")
             return 2
