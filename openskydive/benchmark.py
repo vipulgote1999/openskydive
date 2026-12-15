@@ -93,6 +93,84 @@ def run_benchmark(grab_reps: int = 20) -> dict:
     }
 
 
+def run_live_benchmark() -> dict:
+    """Real X11 desktop tasks: capture, then type echo-proofs into a
+    real xterm via our X11 backend and verify the files. Needs a live
+    DISPLAY with xdotool/scrot/xterm (e.g. under Xvfb); raises
+    BackendUnavailable with a precise reason otherwise."""
+    import os
+    import subprocess
+    import tempfile
+
+    from .actions import Action
+    from .frames import resolve_frame_source
+    from .input_backends import ActionExecutor, resolve_input_backend
+
+    frame_src, _ = resolve_frame_source("x11")
+    backend, _ = resolve_input_backend("x11")
+    ex = ActionExecutor(backend, cursor_speed=4.0)
+    tasks = []
+    t0 = time.perf_counter()
+    frame = frame_src.grab(0)
+    magic = b"\x89PNG\r\n\x1a\n"
+    tasks.append({
+        "name": "capture-png",
+        "passed": bool(frame.encoded and frame.encoded.startswith(magic)),
+        "elapsed_s": round(time.perf_counter() - t0, 3),
+        "detail": f"{len(frame.encoded or b'')} bytes",
+    })
+    term = None
+    try:
+        term = subprocess.Popen(["xterm", "-geometry", "80x24+50+50"])
+        time.sleep(2.5)
+        with tempfile.TemporaryDirectory() as d:
+            for name, word in (("type-echo-proof", "openskydive-live"),
+                               ("type-second-task", "second-task-ok")):
+                proof = os.path.join(d, name + ".txt")
+                t0 = time.perf_counter()
+                ex.execute(Action("click", {"x": 200, "y": 150}))
+                ex.execute(Action("type",
+                                  {"text": f"echo {word} > {proof}"}))
+                ex.execute(Action("key", {"keys": ["Return"]}))
+                ok = False
+                deadline = time.time() + 6
+                while time.time() < deadline:
+                    if os.path.exists(proof) and open(proof).read().strip() == word:
+                        ok = True
+                        break
+                    time.sleep(0.25)
+                tasks.append({
+                    "name": name, "passed": ok,
+                    "elapsed_s": round(time.perf_counter() - t0, 3),
+                    "detail": word if ok else "proof missing/mismatch",
+                })
+        t0 = time.perf_counter()
+        frame2 = frame_src.grab(1)
+        differs = frame2.encoded != frame.encoded
+        tasks.append({
+            "name": "capture-after-typing",
+            "passed": bool(frame2.encoded
+                           and frame2.encoded.startswith(magic) and differs),
+            "elapsed_s": round(time.perf_counter() - t0, 3),
+            "detail": f"{len(frame2.encoded or b'')} bytes differs={differs}",
+        })
+    finally:
+        if term is not None:
+            term.terminate()
+    return {"mode": "live-x11", "tasks": tasks,
+            "all_passed": all(t["passed"] for t in tasks)}
+
+
+def format_live_report(report: dict) -> str:
+    lines = [f"OpenSkydive LIVE X11 benchmark ({report['mode']})"]
+    for t in report["tasks"]:
+        verdict = "PASS" if t["passed"] else "FAIL"
+        lines.append(f"{verdict} {t['name']}: elapsed={t['elapsed_s']}s "
+                     f"detail={t['detail']}")
+    lines.append(f"ALL PASS: {report['all_passed']}")
+    return "\n".join(lines)
+
+
 def format_report(report: dict) -> str:
     lines = [
         "OpenSkydive local benchmark (synthetic desktop, mock planner)",

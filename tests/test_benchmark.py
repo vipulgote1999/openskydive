@@ -17,6 +17,18 @@ class TestBenchmark(unittest.TestCase):
         self.assertIn("frame grab median", text)
         self.assertIn("ALL PASS: True", text)
 
+    def test_live_benchmark_requires_display(self):
+        import os
+        from openskydive.benchmark import run_live_benchmark
+        from openskydive.frames import BackendUnavailable
+        saved = os.environ.pop("DISPLAY", None)
+        try:
+            with self.assertRaises(BackendUnavailable):
+                run_live_benchmark()
+        finally:
+            if saved is not None:
+                os.environ["DISPLAY"] = saved
+
 
 if __name__ == "__main__":
     unittest.main()
