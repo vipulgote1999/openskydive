@@ -163,6 +163,14 @@ Dexter providers (invalid values are clear ProviderErrors), and
 REPL stdin type-ahead: lines typed while an instruction runs queue
 and execute next; `--events-json` now also accumulates in the REPL.
 
+## Loop 17 — per-plan provider timeout (done, ongoing cycle)
+
+`--provider-timeout-s` bounds each planner call on a daemon thread:
+a hung backend stops the instruction with reason
+"provider-timeout" instead of stalling forever (late results
+dropped). Distinct from Loop 16's per-HTTP-request
+`OPENSKYDIVE_PROVIDER_TIMEOUT`.
+
 ## Permanently out of scope (unchanged)
 
 macOS/Windows, proprietary OpenAI code/models/benchmark claims,
