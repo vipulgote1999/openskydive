@@ -329,13 +329,24 @@ def wayland_portal_available() -> bool:
         return False
 
 
+def grim_argv(output: str | None = None) -> list[str]:
+    """grim argv template; output=None reads OPENSKYDIVE_WAYLAND_OUTPUT."""
+    if output is None:
+        output = os.environ.get("OPENSKYDIVE_WAYLAND_OUTPUT", "").strip() or None
+    argv = ["grim"]
+    if output:
+        argv += ["-o", output]
+    argv.append("{out}")
+    return argv
+
+
 def wayland_frame_source() -> ToolFrameSource:
     if not os.environ.get("WAYLAND_DISPLAY"):
         raise BackendUnavailable(
             "Wayland capture requires WAYLAND_DISPLAY (not set), or a running "
             "xdg-desktop-portal Screencast session with user consent. "
             "OpenSkydive does not bypass compositor security.")
-    src = _first_tool([["grim", "{out}"]])
+    src = _first_tool([grim_argv()])
     if src is None:
         raise BackendUnavailable(
             "No Wayland screenshot tool found (looked for grim). On wlroots "

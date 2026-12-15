@@ -25,6 +25,22 @@ class TestFrames(unittest.TestCase):
         with self.assertRaises(ValueError):
             bgra_to_rgb(b"\x00" * 4, 2, 1)
 
+    def test_grim_argv_default_and_named_output(self):
+        import os
+        from openskydive.frames import grim_argv
+        self.assertEqual(grim_argv(""), ["grim", "{out}"])
+        self.assertEqual(grim_argv("HDMI-A-1"),
+                         ["grim", "-o", "HDMI-A-1", "{out}"])
+        saved = os.environ.get("OPENSKYDIVE_WAYLAND_OUTPUT")
+        os.environ["OPENSKYDIVE_WAYLAND_OUTPUT"] = "DP-1"
+        try:
+            self.assertEqual(grim_argv(), ["grim", "-o", "DP-1", "{out}"])
+        finally:
+            if saved is None:
+                os.environ.pop("OPENSKYDIVE_WAYLAND_OUTPUT", None)
+            else:
+                os.environ["OPENSKYDIVE_WAYLAND_OUTPUT"] = saved
+
     def test_xlib_screen_env_parse_error(self):
         import os
         from openskydive.frames import BackendUnavailable, XlibFrameSource
