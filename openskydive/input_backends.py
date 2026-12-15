@@ -143,10 +143,22 @@ class WaylandInputBackend:
                 "consent or compositor-permitted tools (ydotool/wtype); "
                 "OpenSkydive does not bypass compositor security.")
         self.tool = next((t for t in ("ydotool", "wtype") if shutil.which(t)), None)
+        self._vk = None
         if self.tool is None:
-            raise BackendUnavailable(
-                "No Wayland input tool found (looked for ydotool, wtype). "
-                "Install ydotool (plus its daemon) or use the xdg portal.")
+            # Pure-Python virtual-keyboard fallback (no external binary);
+            # connects lazily on first use and needs libxkbcommon then.
+            self.tool = "wlvirtual"
+
+    def _virtual(self):
+        if self._vk is None:
+            from .wlvirtual import WlVirtualKeyboardClient
+            self._vk = WlVirtualKeyboardClient()
+        return self._vk
+
+    def close(self) -> None:
+        if self._vk is not None:
+            self._vk.close()
+            self._vk = None
 
     def _ydotool(self, *args, stdin_text=None):
         _run(["ydotool", *args], stdin_text=stdin_text)
@@ -155,7 +167,9 @@ class WaylandInputBackend:
         if self.tool == "ydotool":
             self._ydotool("mousemove", "-x", str(x), "-y", str(y))
         else:
-            raise BackendUnavailable("wtype cannot move the pointer; use ydotool.")
+            raise BackendUnavailable(
+                f"{self.tool} cannot move the pointer (keyboard-capable "
+                "backends only; use ydotool for pointer input).")
     def click(self, x, y):
         self.move(x, y); self._ydotool("click", "0xC0")
     def double_click(self, x, y):
@@ -167,10 +181,13 @@ class WaylandInputBackend:
         self._ydotool("mousedown", "0xC0"); self.move(x2, y2); self._ydotool("mouseup", "0xC0")
     def scroll(self, direction, amount=3, x=None, y=None):
         if self.tool != "ydotool":
-            raise BackendUnavailable("wtype cannot scroll; use ydotool.")
+            raise BackendUnavailable(
+                f"{self.tool} cannot scroll; use ydotool for pointer input.")
         self._ydotool("click", "0xC4" if direction == "up" else "0xC5")
     def type_text(self, text):
-        if self.tool == "ydotool":
+        if self.tool == "wlvirtual":
+            self._virtual().type_text(text)
+        elif self.tool == "ydotool":
             self._ydotool("type", stdin_text=text)  # text via stdin, never shell
         else:
             _run(["wtype", "-"], stdin_text=text)
@@ -192,7 +209,9 @@ class WaylandInputBackend:
         return argv
 
     def press_key(self, keys):
-        if self.tool == "ydotool":
+        if self.tool == "wlvirtual":
+            self._virtual().press_key(tuple(keys))
+        elif self.tool == "ydotool":
             self._ydotool("key", "+".join(str(k) for k in keys))
         else:
             _run(self._wtype_key_argv(keys))
