@@ -307,6 +307,15 @@ overlay actions (exit 0 iff all match). Events records now carry
 `result_index` so multi-instruction files (REPL/voice-stream)
 group correctly.
 
+## Loop 32 — streaming portal frame source (done, ongoing cycle)
+
+`PortalFrameSource` now streams from one persistent gst pipeline
+(pipewiresrc -> videoconvert -> pngenc -> fdsink) and parses PNG
+frames from the pipe (chunk-walking splitter), instead of spawning
+gst-launch per grab. Live-verified: two grabs from one pipeline
+under headless sway (second frame after induced damage, since
+screencopy delivery is damage-driven). Recorded in BENCHMARKS.
+
 ## Permanently out of scope (unchanged)
 
 macOS/Windows, proprietary OpenAI code/models/benchmark claims,

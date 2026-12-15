@@ -354,3 +354,16 @@ Ran 1 test in 25.631s
 
 OK
 ```
+
+## Loop 32 streaming portal source (recorded)
+
+Gated live test under headless sway (two grabs from one persistent gst pipeline; second after induced damage):
+
+```
+test_portal_frame_source_captures_png (tests.test_live_wayland.TestLivePortalCapture.test_portal_frame_source_captures_png) ... ok
+
+----------------------------------------------------------------------
+Ran 1 test in 3.835s
+
+OK
+```
