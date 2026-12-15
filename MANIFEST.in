@@ -1,0 +1,5 @@
+include LICENSE README.md Makefile
+recursive-include openskydive *.py
+recursive-include scripts *.py
+recursive-include tests *.py
+recursive-include docs *.md
