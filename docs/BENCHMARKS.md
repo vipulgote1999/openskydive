@@ -111,3 +111,60 @@ Ran 5 tests in 13.902s
 
 OK
 ```
+
+## Loop 15 Wayland named output + portal probe (recorded)
+
+Live suite under headless sway with OPENSKYDIVE_WAYLAND_OUTPUT=HEADLESS-1:
+
+```
+test_layer_shell_changes_screenshot (tests.test_live_wayland.TestLiveLayerShellOverlay.test_layer_shell_changes_screenshot) ... ok
+test_capture_returns_real_png (tests.test_live_wayland.TestLiveWayland.test_capture_returns_real_png) ... ok
+test_typing_into_foot_writes_proof_file (tests.test_live_wayland.TestLiveWayland.test_typing_into_foot_writes_proof_file) ... warn: wayland.c:1854: compositor does not implement the xdg-toplevel-icon protocol
+/data/data/com.termux/files/home/openskydive/tests/test_live_wayland.py:52: ResourceWarning: unclosed file <_io.TextIOWrapper name='/data/data/com.termux/files/usr/tmp/tmpyrj2b9if/proof.txt' mode='r' encoding='utf-8'>
+  self.assertEqual(open(proof).read().strip(), "wayland-live")
+ResourceWarning: Enable tracemalloc to get the object allocation traceback
+/data/data/com.termux/files/usr/lib/python3.13/subprocess.py:1140: ResourceWarning: subprocess 13048 is still running
+  _warn("subprocess %s is still running" % self.pid,
+ResourceWarning: Enable tracemalloc to get the object allocation traceback
+ok
+test_capture_named_output (tests.test_live_wayland.TestLiveWaylandNamedOutput.test_capture_named_output) ... warn: terminal.c:2034: slave exited with signal 1 (Hangup)
+ok
+test_notification_changes_screenshot (tests.test_live_wayland.TestLiveWaylandOverlay.test_notification_changes_screenshot) ... skipped 'needs notify-send + session bus + running notification daemon (mako/swaync/dunst)'
+
+----------------------------------------------------------------------
+Ran 5 tests in 5.239s
+
+OK (skipped=1)
+```
+
+Portal screencast probe (pipewire + xdg-desktop-portal under sway/dbus):
+
+```
+== portals dir ==
+ls: cannot access '/data/data/com.termux/files/usr/share/xdg-desktop-portal/portals/': No such file or directory
+/data/data/com.termux/files/usr/lib/systemd/user/xdg-desktop-portal.service
+/data/data/com.termux/files/usr/lib/systemd/user/xdg-desktop-portal-rewrite-launchers.service
+/data/data/com.termux/files/usr/lib/wireplumber-0.5/libwireplumber-module-portal-permissionstore.so
+/data/data/com.termux/files/usr/libexec/xdg-desktop-portal-validate-icon
+/data/data/com.termux/files/usr/libexec/xdg-desktop-portal-validate-sound
+/data/data/com.termux/files/usr/libexec/xdg-desktop-portal
+/data/data/com.termux/files/usr/libexec/xdg-desktop-portal-rewrite-launchers
+/data/data/com.termux/files/usr/share/man/man5/portals.conf.5.gz
+/data/data/com.termux/files/usr/share/doc/xdg-desktop-portal
+/data/data/com.termux/files/usr/share/dbus-1/services/org.freedesktop.portal.Desktop.service
+/data/data/com.termux/files/usr/share/dbus-1/interfaces/org.freedesktop.impl.portal.Access.xml
+/data/data/com.termux/files/usr/share/dbus-1/interfaces/org.freedesktop.impl.portal.Account.xml
+/data/data/com.termux/files/usr/share/dbus-1/interfaces/org.freedesktop.impl.portal.AppChooser.xml
+/data/data/com.termux/files/usr/share/dbus-1/interfaces/org.freedesktop.impl.portal.Background.xml
+/data/data/com.termux/files/usr/share/dbus-1/interfaces/org.freedesktop.impl.portal.Clipboard.xml
+/data/data/com.termux/files/usr/share/dbus-1/interfaces/org.freedesktop.impl.portal.DynamicLauncher.xml
+/data/data/com.termux/files/usr/share/dbus-1/interfaces/org.freedesktop.impl.portal.Email.xml
+/data/data/com.termux/files/usr/share/dbus-1/interfaces/org.freedesktop.impl.portal.FileChooser.xml
+/data/data/com.termux/files/usr/share/dbus-1/interfaces/org.freedesktop.impl.portal.GlobalShortcuts.xml
+/data/data/com.termux/files/usr/share/dbus-1/interfaces/org.freedesktop.impl.portal.Inhibit.xml
+== pipewire log ==
+[W][02:10:35.887457] pw.context   | [       context.c:  459 pw_context_new()] 0xb400007ba0219870: can't load dbus library: support/libspa-dbus
+== CreateSession (timeout 25) ==
+Error: GDBus.Error:org.freedesktop.DBus.Error.UnknownMethod: No such interface “org.freedesktop.portal.ScreenCast” on object at path /org/freedesktop/portal/desktop
+gdbus-exit=1
+```

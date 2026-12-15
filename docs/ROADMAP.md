@@ -146,6 +146,15 @@ a chosen X11 output (XRootWindow + screen-count guard); invalid env
 is a clear BackendUnavailable. Live-verified 640x480 second-screen
 geometry under a 2-screen Xvfb. Recorded in docs/BENCHMARKS.md.
 
+## Loop 15 — Wayland named output + portal probe (done, ongoing cycle)
+
+`OPENSKYDIVE_WAYLAND_OUTPUT` selects the grim output (`grim -o`);
+live-verified under headless sway (HEADLESS-1 named capture, suite
+ALL PASS). Portal screencast probed and evidence-blocked on Termux:
+no backend .portal files shipped, pipewire dbus lib fails to load,
+CreateSession returns UnknownMethod (no ScreenCast interface).
+Recorded in docs/BENCHMARKS.md; grim capture remains the wlroots path.
+
 ## Permanently out of scope (unchanged)
 
 macOS/Windows, proprietary OpenAI code/models/benchmark claims,
