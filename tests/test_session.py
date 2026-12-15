@@ -69,6 +69,14 @@ class TestSession(unittest.TestCase):
         perceived = [e for e in r.events if e.kind == "perceived"]
         self.assertGreaterEqual(len(perceived), 2)
 
+    def test_overlay_style_applied_from_instruction(self):
+        s, _ = make_session()
+        r = s.run_instruction(
+            "make the background red, text color white and the text bigger")
+        self.assertTrue(any("overlay_style" in e for e in r.executed))
+        self.assertEqual(s.overlay.style,
+                         {"bg": "red", "fg": "white", "font_size": 18})
+
     def test_voice_mode_recorded(self):
         s, _ = make_session()
         r = s.run_instruction("click at 42,77", input_mode="voice")

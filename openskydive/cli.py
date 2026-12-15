@@ -212,6 +212,29 @@ def run_repl(args, session, speech_input) -> int:
             session.resume(); print("resumed"); continue
         if line == "/demo":
             return run_demo(args)
+        if line.startswith("/overlay"):
+            bg = fg = None
+            size = None
+            for part in line.split()[1:]:
+                if "=" not in part:
+                    continue
+                key, val = part.split("=", 1)
+                if key == "bg":
+                    bg = val
+                elif key == "fg":
+                    fg = val
+                elif key == "size" and val.isdigit():
+                    size = int(val)
+            setter = getattr(session.overlay, "set_style", None)
+            if setter is None:
+                print("overlay does not support styling")
+            else:
+                try:
+                    setter(bg=bg, fg=fg, font_size=size)
+                    print(f"overlay style applied: bg={bg} fg={fg} size={size}")
+                except ValueError as exc:
+                    print(f"overlay style rejected: {exc}")
+            continue
         if line.startswith("/speed"):
             try:
                 session.set_cursor_speed(float(line.split()[1]))

@@ -22,6 +22,14 @@ class TestMockProvider(unittest.TestCase):
             hist.append(acts[0].describe())
         self.assertEqual(kinds, ["open_app", "annotate", "type"])
 
+    def test_style_instruction(self):
+        acts = MockProvider().plan(
+            "make the background red, text color white and the text bigger",
+            FRAME, [])
+        self.assertEqual(acts[0].kind, "overlay_style")
+        self.assertEqual(acts[0].args,
+                         {"bg": "red", "fg": "white", "font_size": 18})
+
     def test_risky_instructions(self):
         self.assertEqual(MockProvider().plan("delete the file notes.txt", FRAME, [])[0].kind,
                          "delete_file")

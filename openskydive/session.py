@@ -248,6 +248,13 @@ class AgentSession:
                     elif action.kind in ("annotate", "overlay_text"):
                         self._dispatch_overlay(result, action)
                         self._event(result, "overlay", action.describe(), action)
+                    elif action.kind == "overlay_style":
+                        setter = getattr(self.overlay, "set_style", None)
+                        if setter is not None:
+                            setter(bg=action.args.get("bg"),
+                                   fg=action.args.get("fg"),
+                                   font_size=action.args.get("font_size"))
+                        self._event(result, "overlay", action.describe(), action)
                     else:
                         self.executor.execute(action)
                         self._expected_pointer = self._safe_pointer()

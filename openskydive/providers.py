@@ -61,6 +61,25 @@ class MockProvider:
         if m:
             return [Action("send_message", {"text": m.group(1)}, self.name)]
 
+        _COLORS = {"black", "white", "red", "green", "blue", "yellow",
+                   "purple", "orange", "pink", "cyan", "magenta", "gray", "grey"}
+        style: dict = {}
+        m = re.search(r"background(?:\s+colou?r)?\s+(?:to\s+)?([a-z]+)", low)
+        if m and m.group(1) in _COLORS:
+            style["bg"] = m.group(1)
+        m = re.search(r"(?:text\s+colou?r|make the text)\s+(?:to\s+)?([a-z]+)", low)
+        if m and m.group(1) in _COLORS:
+            style["fg"] = m.group(1)
+        m = re.search(r"font size (\d+)", low)
+        if m:
+            style["font_size"] = int(m.group(1))
+        elif re.search(r"\b(bigger|larger|enlarge)\b", low):
+            style["font_size"] = 18
+        elif re.search(r"\b(smaller|reduce)\b", low):
+            style["font_size"] = 10
+        if style:
+            return [Action("overlay_style", style, self.name)]
+
         m = re.search(r"open ([a-z0-9 ._-]+?)(?:,| and |$)", low)
         if m:
             acts.append(Action("open_app", {"app": m.group(1).strip()}, self.name))
