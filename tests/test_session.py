@@ -16,7 +16,8 @@ def make_session(guard=None, provider=None, **cfg):
     session = AgentSession(
         SyntheticFrameSource(320, 200), backend, provider or MockProvider(),
         guard=guard or SafetyGuard(), overlay=HeadlessOverlay(),
-        config=SessionConfig(fps=50, takeover_pause_timeout=0.15, **cfg))
+        config=SessionConfig(fps=50, takeover_pause_timeout=0.15,
+                             frame_wait_timeout=0.1, **cfg))
     return session, backend
 
 
@@ -27,7 +28,9 @@ class StubProvider:
         self.actions = actions
 
     def plan(self, instruction, frame, history):
-        return list(self.actions)
+        # Step contract: return only the first not-yet-seen action.
+        remaining = [a for a in self.actions if a.describe() not in history]
+        return remaining[:1]
 
 
 class TestSession(unittest.TestCase):
@@ -40,6 +43,31 @@ class TestSession(unittest.TestCase):
         self.assertTrue(any(e["kind"] == "annotate" for e in s.overlay.events))
         self.assertGreater(r.frames_produced, 0)
         self.assertIsNone(r.stopped_by)
+
+    def test_streaming_reperception_between_steps(self):
+        seen_seqs = []
+
+        class CountingProvider:
+            name = "counting"
+
+            def __init__(self):
+                self.calls = 0
+
+            def plan(self, instruction, frame, history):
+                seen_seqs.append(frame.seq)
+                self.calls += 1
+                if self.calls <= 2:
+                    return [Action("click", {"x": 10, "y": 10}, "counting")]
+                return []
+
+        s, _ = make_session(provider=CountingProvider())
+        r = s.run_instruction("click twice")
+        self.assertEqual(len(r.executed), 2)
+        self.assertEqual(len(seen_seqs), 3)  # re-planned per step, plus done check
+        self.assertTrue(all(b > a for a, b in zip(seen_seqs, seen_seqs[1:])),
+                        f"frame seqs must advance every step: {seen_seqs}")
+        perceived = [e for e in r.events if e.kind == "perceived"]
+        self.assertGreaterEqual(len(perceived), 2)
 
     def test_voice_mode_recorded(self):
         s, _ = make_session()

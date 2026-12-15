@@ -12,11 +12,15 @@ FRAME = SyntheticFrameSource(320, 200).grab(0)
 
 class TestMockProvider(unittest.TestCase):
     def test_open_circle_type_instruction(self):
-        acts = MockProvider().plan("open editor, circle the save button and type hello", FRAME, [])
-        kinds = [a.kind for a in acts]
-        self.assertIn("open_app", kinds)
-        self.assertIn("annotate", kinds)
-        self.assertIn("type", kinds)
+        # Step-wise: the session re-asks with history after each action.
+        p, hist, kinds = MockProvider(), [], []
+        for _ in range(6):
+            acts = p.plan("open editor, circle the save button and type hello", FRAME, hist)
+            if not acts:
+                break
+            kinds.append(acts[0].kind)
+            hist.append(acts[0].describe())
+        self.assertEqual(kinds, ["open_app", "annotate", "type"])
 
     def test_risky_instructions(self):
         self.assertEqual(MockProvider().plan("delete the file notes.txt", FRAME, [])[0].kind,
@@ -25,8 +29,11 @@ class TestMockProvider(unittest.TestCase):
         self.assertEqual(a[0].kind, "send_message")
 
     def test_click_coordinates(self):
-        acts = MockProvider().plan("click at 42,77", FRAME, [])
-        self.assertEqual(acts[-1].args, {"x": 42, "y": 77})
+        p = MockProvider()
+        first = p.plan("click at 42,77", FRAME, [])
+        second = p.plan("click at 42,77", FRAME, [first[0].describe()])
+        self.assertEqual(first[0].kind, "move")
+        self.assertEqual(second[0].args, {"x": 42, "y": 77})
 
 
 class TestOpenAICompatibleProvider(unittest.TestCase):
@@ -71,6 +78,27 @@ class TestDexterProvider(unittest.TestCase):
         acts = p.plan("do the thing", FRAME, [])
         self.assertEqual(acts[0].kind, "click")
         self.assertEqual(acts[-1].kind, "overlay_text")
+
+    def test_command_transport_via_env(self):
+        import os
+        import sys
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            script = os.path.join(d, "dexter_bridge.py")
+            with open(script, "w") as fh:
+                fh.write("import sys,json; json.load(sys.stdin); "
+                         "print(json.dumps({'gestures':[{'gesture':'click','x':7,'y':8}]}))\n")
+            saved = os.environ.get("OPENSKYDIVE_DEXTER_CMD")
+            os.environ["OPENSKYDIVE_DEXTER_CMD"] = f"{sys.executable} {script}"
+            try:
+                acts = DexterProvider().plan("click", FRAME, [])
+            finally:
+                if saved is None:
+                    os.environ.pop("OPENSKYDIVE_DEXTER_CMD", None)
+                else:
+                    os.environ["OPENSKYDIVE_DEXTER_CMD"] = saved
+        self.assertEqual(acts[0].kind, "click")
+        self.assertEqual(acts[0].args, {"x": 7, "y": 8})
 
     def test_no_websockets_is_clear_error(self):
         p = DexterProvider()  # default transport; websockets usually absent in CI

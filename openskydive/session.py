@@ -47,6 +47,8 @@ class SessionConfig:
     retain_frames: bool = False          # OFF by default (privacy, F12)
     output_dir: Path = Path("frames")
     takeover_pause_timeout: float | None = None  # None = wait until resumed
+    max_steps: int = 25                 # planner steps per instruction
+    frame_wait_timeout: float = 0.5     # max wait for the feed to advance per step
 
 
 class EscEscDetector:
@@ -197,15 +199,16 @@ class AgentSession:
                 (out / f"frame-{frame.seq:06d}.png").write_bytes(frame_png(frame))
                 self._event(result, "frame-retained(opt-in)", str(out / f"frame-{frame.seq:06d}.png"))
 
-            try:
-                actions = self.provider.plan(instruction, frame, list(self.history))
-            except Exception as exc:
-                result.stopped_by = "stop"
-                self._event(result, "provider-error", str(exc))
-                return result
-            result.planned = len(actions)
-
-            for action in actions:
+            # Streaming closed loop (F1): plan ONE step from the newest
+            # frame, execute it, then wait for the live feed to advance
+            # and re-plan from a fresher frame. The whole batch is never
+            # executed blind from a single screenshot.
+            seen = list(self.history)
+            current = frame
+            self._event(result, "perceived",
+                        f"frame seq={current.seq} source={current.source}")
+            steps = 0
+            while steps < self.config.max_steps:
                 if self._stop.is_set():
                     result.stopped_by = "stop"
                     self._event(result, "stopped", "stop requested")
@@ -217,27 +220,59 @@ class AgentSession:
                         break
                     self.state = "running"
                 try:
+                    actions = self.provider.plan(instruction, current, list(seen))
+                except Exception as exc:
+                    result.stopped_by = "stop"
+                    self._event(result, "provider-error", str(exc))
+                    break
+                result.planned += len(actions)
+                if not actions:
+                    self._event(result, "planner-done",
+                                "planner returned no further actions")
+                    break
+                action = actions[0]  # one step, then re-perceive
+                try:
                     self.guard.authorize(action)
                 except ActionBlocked as exc:
                     result.blocked.append(action.describe())
+                    seen.append(action.describe())
                     self._event(result, "blocked", exc.reason, action)
-                    continue
                 except PermissionError as exc:
                     result.denied.append(action.describe())
+                    seen.append(action.describe())
                     self._event(result, "denied-risky", str(exc), action)
-                    continue
-
-                if action.kind == "speak":
-                    self._speak(result, str(action.args.get("text", "")))
-                elif action.kind in ("annotate", "overlay_text"):
-                    self._dispatch_overlay(result, action)
-                    self._event(result, "overlay", action.describe(), action)
                 else:
-                    self.executor.execute(action)
-                    self._expected_pointer = self._safe_pointer()
-                    self._event(result, "executed", "", action)
-                result.executed.append(action.describe())
-                self.history.append(action.describe())
+                    if action.kind == "speak":
+                        self._speak(result, str(action.args.get("text", "")))
+                    elif action.kind in ("annotate", "overlay_text"):
+                        self._dispatch_overlay(result, action)
+                        self._event(result, "overlay", action.describe(), action)
+                    else:
+                        self.executor.execute(action)
+                        self._expected_pointer = self._safe_pointer()
+                        self._event(result, "executed", "", action)
+                    result.executed.append(action.describe())
+                    self.history.append(action.describe())
+                    seen.append(action.describe())
+                steps += 1
+                if steps >= self.config.max_steps:
+                    self._event(result, "max-steps", f"stopped after {steps} steps")
+                    break
+                newer = buffer.get_newer_than(
+                    current.seq, timeout=self.config.frame_wait_timeout)
+                if newer is None:
+                    newer = buffer.get_latest(timeout=0.1)
+                if newer is None:
+                    result.stopped_by = "no-frame"
+                    self._event(result, "error", "frame stream ended")
+                    break
+                current = newer
+                self._event(result, "perceived",
+                            f"frame seq={current.seq} source={current.source}")
+                if self.config.retain_frames:  # explicit opt-in only
+                    out = self.config.output_dir
+                    out.mkdir(parents=True, exist_ok=True)
+                    (out / f"frame-{current.seq:06d}.png").write_bytes(frame_png(current))
             return result
         finally:
             producer.stop()

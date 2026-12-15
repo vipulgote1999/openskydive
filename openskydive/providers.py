@@ -35,6 +35,20 @@ class MockProvider:
     name = "mock"
 
     def plan(self, instruction: str, frame: Frame, history: list[str]) -> list[Action]:
+        script = self._script(instruction, frame)
+        # History-aware step planner: the session re-asks after every
+        # action with a fresh frame; return only the NEXT unexecuted
+        # action so the loop is closed (perceive -> act -> perceive).
+        from collections import Counter
+        done = Counter(history)
+        for action in script:
+            if done[action.describe()] > 0:
+                done[action.describe()] -= 1
+            else:
+                return [action]
+        return []
+
+    def _script(self, instruction: str, frame: Frame) -> list[Action]:
         text = instruction.strip()
         low = text.lower()
         cx, cy = _centre(frame)
@@ -178,7 +192,33 @@ class DexterProvider:
         self.url = url or os.environ.get("OPENSKYDIVE_DEXTER_WS_URL",
                                          "ws://127.0.0.1:8765/ws")
         self.transport = transport
+        if self.transport is None and os.environ.get("OPENSKYDIVE_DEXTER_CMD"):
+            self.transport = self._command_transport
         self._prev_png: bytes | None = None  # in-memory only (200 ms-earlier frame)
+
+    def _command_transport(self, instruction: str, png: bytes) -> dict:
+        """Bridge to a real Dexter client process (OPENSKYDIVE_DEXTER_CMD):
+        JSON {instruction, frame_png_b64, prev_frame_png_b64} on stdin,
+        JSON {gestures|actions, status} on stdout. This is how the
+        Steelman client/MCP is attached without bundling their code."""
+        import shlex
+        import subprocess
+        argv = shlex.split(os.environ["OPENSKYDIVE_DEXTER_CMD"])
+        payload = {
+            "instruction": instruction,
+            "frame_png_b64": base64.b64encode(png).decode(),
+            "prev_frame_png_b64": (base64.b64encode(self._prev_png).decode()
+                                   if self._prev_png else None),
+        }
+        r = subprocess.run(argv, input=json.dumps(payload), capture_output=True,
+                           text=True, timeout=60)
+        if r.returncode != 0:
+            raise ProviderError(
+                f"dexter command failed ({r.returncode}): {(r.stderr or '').strip()[:200]}")
+        try:
+            return json.loads(r.stdout)
+        except Exception as exc:
+            raise ProviderError(f"dexter command returned non-JSON: {exc}") from exc
 
     def _ws_transport(self, instruction: str, png: bytes) -> dict:
         try:
