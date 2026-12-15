@@ -82,8 +82,8 @@ or retained by OpenSkydive.
   `4` (fast).
 - Overlay colours/size can be changed by asking (“make the background
   blue and the text bigger”) or with REPL `/overlay bg=... fg=... size=...`.
-- On Wayland, overlay text/annotations are shown via desktop
-  notifications (`notify-send`; needs a running daemon such as mako/swaync).
+- On Wayland, overlay uses a native layer-shell surface (gtk-layer-shell)
+  when available, else desktop notifications via `notify-send`.
 
 ## Honest gaps (see SPEC.md for the full matrix)
 

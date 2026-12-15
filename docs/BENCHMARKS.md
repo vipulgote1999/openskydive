@@ -61,3 +61,27 @@ Manual proof against X11 dunst under Xvfb (notify-send path is daemon-agnostic; 
 notify events=[{'kind': 'overlay_text', 'text': 'OpenSkydive overlay proof (notify-send path)', 'delivered': True}]
 before=1491B after=4928B differ=True
 ```
+
+## Loop 13 layer-shell overlay (recorded)
+
+Gated live suite under headless sway (grim/wtype/foot + gtk-layer-shell):
+
+```
+test_layer_shell_changes_screenshot (tests.test_live_wayland.TestLiveLayerShellOverlay.test_layer_shell_changes_screenshot) ... ok
+test_capture_returns_real_png (tests.test_live_wayland.TestLiveWayland.test_capture_returns_real_png) ... ok
+test_typing_into_foot_writes_proof_file (tests.test_live_wayland.TestLiveWayland.test_typing_into_foot_writes_proof_file) ... warn: wayland.c:1854: compositor does not implement the xdg-toplevel-icon protocol
+/data/data/com.termux/files/home/openskydive/tests/test_live_wayland.py:52: ResourceWarning: unclosed file <_io.TextIOWrapper name='/data/data/com.termux/files/usr/tmp/tmpqt2p19ia/proof.txt' mode='r' encoding='utf-8'>
+  self.assertEqual(open(proof).read().strip(), "wayland-live")
+ResourceWarning: Enable tracemalloc to get the object allocation traceback
+/data/data/com.termux/files/usr/lib/python3.13/subprocess.py:1140: ResourceWarning: subprocess 5279 is still running
+  _warn("subprocess %s is still running" % self.pid,
+ResourceWarning: Enable tracemalloc to get the object allocation traceback
+ok
+test_notification_changes_screenshot (tests.test_live_wayland.TestLiveWaylandOverlay.test_notification_changes_screenshot) ... skipped 'needs notify-send + session bus + running notification daemon (mako/swaync/dunst)'
+
+----------------------------------------------------------------------
+Ran 4 tests in 5.229s
+
+OK (skipped=1)
+warn: terminal.c:2034: slave exited with signal 1 (Hangup)
+```

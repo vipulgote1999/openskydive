@@ -131,6 +131,14 @@ sd-bus-provider packages; dunst in Termux is X11-only), so the notify
 path was live-proven against X11 dunst under Xvfb (delivered=True,
 screenshot 1491B -> 4928B). Recorded in docs/BENCHMARKS.md.
 
+## Loop 13 — native layer-shell Wayland overlay (done, ongoing cycle)
+
+`LayerShellOverlay` via gtk-layer-shell ctypes (top-layer surface,
+label text/annotations, Gtk CSS styling), socket-guarded gtk_init;
+preferred in resolve auto under WAYLAND_DISPLAY with notify-send
+fallback. Live-verified under headless sway (prototype screenshot
+2759B -> 5639B; gated live test passes). Recorded in BENCHMARKS.
+
 ## Permanently out of scope (unchanged)
 
 macOS/Windows, proprietary OpenAI code/models/benchmark claims,

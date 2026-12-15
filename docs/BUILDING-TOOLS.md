@@ -44,3 +44,9 @@ Verified live with these builds: headless sway
 typed into a foot shell (`tests/test_live_wayland.py`, opt-in via
 `OPENSKYDIVE_LIVE_WAYLAND=1`). `ydotool` remains unproven: `/dev/uinput`
 is permission-denied in Termux.
+
+## gtk-layer-shell (Termux package)
+
+`pkg install gtk-layer-shell` from the Termux x11 repo (no patches
+needed); OpenSkydive loads libgtk-layer-shell via ctypes at runtime
+and falls back to notify-send/headless when absent.
