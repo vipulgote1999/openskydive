@@ -47,7 +47,7 @@ class MockProvider:
         if m:
             return [Action("send_message", {"text": m.group(1)}, self.name)]
 
-        m = re.search(r"open ([a-z0-9 ._-]+?)(?: and |$)", low)
+        m = re.search(r"open ([a-z0-9 ._-]+?)(?:,| and |$)", low)
         if m:
             acts.append(Action("open_app", {"app": m.group(1).strip()}, self.name))
 
