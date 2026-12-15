@@ -31,6 +31,17 @@ class TestMockProvider(unittest.TestCase):
         self.assertEqual(acts[0].args,
                          {"bg": "red", "fg": "white", "font_size": 18})
 
+    def test_type_with_dotted_path(self):
+        acts = MockProvider().plan(
+            "type echo portal-session > "
+            "/data/data/com.termux/files/usr/tmp/tmp123/proof.txt",
+            FRAME, [])
+        self.assertEqual(acts[0].kind, "type")
+        self.assertTrue(acts[0].args["text"].startswith(
+            "echo portal-session > "
+            "/data/data/com.termux/files/usr/tmp/tmp123/proof.txt"))
+        self.assertTrue(acts[0].args["text"].endswith("\n"))
+
     def test_risky_instructions(self):
         self.assertEqual(MockProvider().plan("delete the file notes.txt", FRAME, [])[0].kind,
                          "delete_file")

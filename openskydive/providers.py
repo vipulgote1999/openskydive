@@ -98,9 +98,9 @@ class MockProvider:
             acts.append(Action("move", {"x": x, "y": y}, self.name))
             acts.append(Action("click", {"x": x, "y": y}, self.name))
 
-        m = re.search(r"(?:type|write|say) ([^.—]+?)(?: and circle|$)", text, re.I)
+        m = re.search(r"(?:type|write|say) (.+?)(?: and circle|$)", text, re.I)
         if m and not re.search(r"\bclick\b", low.split("type")[0]):
-            acts.append(Action("type", {"text": m.group(1).strip()}, self.name))
+            acts.append(Action("type", {"text": m.group(1).strip() + "\n"}, self.name))
 
         if not acts:
             acts.append(Action("move", {"x": cx, "y": cy}, self.name))
