@@ -293,9 +293,21 @@ class TestLivePortalCapture(unittest.TestCase):
         from openskydive.portal import PortalFrameSource
 
         src = PortalFrameSource(capture_timeout=25)
-        frame = src.grab(0)
-        self.assertTrue(frame.encoded.startswith(b"\x89PNG\r\n\x1a\n"))
-        self.assertEqual((frame.width, frame.height), (1280, 720))
+        try:
+            frame = src.grab(0)
+            self.assertTrue(frame.encoded.startswith(b"\x89PNG\r\n\x1a\n"))
+            self.assertEqual((frame.width, frame.height), (1280, 720))
+            # Static desktops produce no new screencopy frames
+            # (damage-driven): opening a window damages the output,
+            # unblocking the second grab on the same pipeline.
+            subprocess.run(["swaymsg", "exec", "foot"],
+                           capture_output=True, timeout=15)
+            time.sleep(2.0)
+            frame2 = src.grab(1)  # same persistent pipeline, next frame
+            self.assertTrue(frame2.encoded.startswith(b"\x89PNG\r\n\x1a\n"))
+            self.assertEqual((frame2.width, frame2.height), (1280, 720))
+        finally:
+            src.close()
 
 
 if __name__ == "__main__":
