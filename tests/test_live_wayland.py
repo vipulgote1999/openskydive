@@ -102,5 +102,18 @@ class TestLiveLayerShellOverlay(unittest.TestCase):
         self.assertNotEqual(before, after)
 
 
+@unittest.skipUnless(
+    LIVE and os.environ.get("OPENSKYDIVE_WAYLAND_OUTPUT"),
+    "needs OPENSKYDIVE_WAYLAND_OUTPUT set by the sway wrapper")
+class TestLiveWaylandNamedOutput(unittest.TestCase):
+    def test_capture_named_output(self):
+        from openskydive.frames import resolve_frame_source
+
+        src, _ = resolve_frame_source("wayland")
+        frame = src.grab(0)
+        self.assertTrue(frame.encoded.startswith(b"\x89PNG\r\n\x1a\n"))
+        self.assertGreater(len(frame.encoded), 100)
+
+
 if __name__ == "__main__":
     unittest.main()
