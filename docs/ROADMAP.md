@@ -250,6 +250,19 @@ grab point in <=40px steps with a 0.2s settle before pressing
 (more physical pointer behaviour generally); the gated drag test
 remains behind OPENSKYDIVE_LIVE_WLPOINTER_DRAG=1.
 
+## Loop 25 addendum — direct impl session creation (done, ongoing cycle)
+
+With the config at the correct path
+(`xdg-desktop-portal-wlr/config`, not `config.ini`) using
+`chooser_type=dmenu`, `chooser_cmd=head -1` and
+`output_name=HEADLESS-1`, the source-built v0.8.5 backend
+initializes shm-only screencast and direct impl
+CreateSession+SelectSources both succeed (response 0). The
+frontend still denies on Android (`AccessDenied` opening
+`/proc/<pid>/root`), so direct impl calls via
+`scripts/portal_probe.py` are the proven path here; `Start`
+(actual capture) remains the next portal step.
+
 ## Permanently out of scope (unchanged)
 
 macOS/Windows, proprietary OpenAI code/models/benchmark claims,

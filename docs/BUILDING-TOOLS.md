@@ -95,3 +95,20 @@ init (needs ext-image-copy-capture, absent), v0.8.5 also fails
 screencast init despite advertised wlr-screencopy v3; frontend
 returns UnknownMethod for ScreenCast. Reproduce anywhere with
 `python3 scripts/portal_probe.py` under dbus+pipewire+compositor.
+
+### portal-wlr chooser config (headless)
+
+Config path is `$XDG_CONFIG_HOME/xdg-desktop-portal-wlr/config`
+(**not** `config.ini`). For unattended headless selection:
+
+```ini
+[screencast]
+chooser_cmd=head -1
+chooser_type=dmenu
+output_name=HEADLESS-1
+```
+
+With that, direct impl `CreateSession`+`SelectSources` succeed
+(response 0) against the source-built v0.8.5 backend under sway;
+the frontend still denies on Android (`AccessDenied` opening
+`/proc/<pid>/root`). Probe with `scripts/portal_probe.py`.

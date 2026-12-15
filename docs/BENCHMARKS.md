@@ -284,3 +284,20 @@ CALL CreateSession ("@a{sv} {'handle_token': <'openskydive_probe'>}",)
  -> rc 1  Error: GDBus.Error:org.freedesktop.DBus.Error.UnknownMethod: No such interface “org.freedesktop.portal.ScreenCast” on object at path /org/freedesktop/portal/desktop
 handle: None
 ```
+
+## Loop 25 addendum direct impl session (recorded)
+
+Source-built portal-wlr v0.8.5 (shm-only patch) under headless sway, chooser_cmd=head -1 + output_name=HEADLESS-1 at xdg-desktop-portal-wlr/config: frontend AccessDenied (/proc/<pid>/root on Android), direct impl CreateSession+SelectSources succeed (response 0):
+
+```
+CALL org.freedesktop.portal.Desktop CreateSession ("@a{sv} {'handle_token': <'openskydive_probe'>}",)
+CreateSession: rc=1 out= err=Error: GDBus.Error:org.freedesktop.DBus.Error.AccessDenied: Portal operation not allowed: Unable to open /proc/11997/root
+handle: None
+trying direct impl backend...
+CALL org.freedesktop.impl.portal.desktop.wlr CreateSession ('/org/freedesktop/portal/desktop/request/openskydive_probe', '/org/freedesktop/portal/desktop/request/openskydive_session1', 'openskydive', '@a{sv} {}')
+CreateSession: rc=0 out=(uint32 0, @a{sv} {}) err=
+impl session created: request=/org/freedesktop/portal/desktop/request/openskydive_probe session=/org/freedesktop/portal/desktop/request/openskydive_session1 -> (uint32 0, @a{sv} {})
+CALL org.freedesktop.impl.portal.desktop.wlr SelectSources ('/org/freedesktop/portal/desktop/request/openskydive_probe', '/org/freedesktop/portal/desktop/request/openskydive_session1', 'openskydive', "@a{sv} {'types': <uint32 3>, 'multiple': <false>, 'cursor-mode': <uint32 2>}")
+SelectSources: rc=0 out=(uint32 0, @a{sv} {}) err=
+result: impl session created (frontend bypassed)
+```
