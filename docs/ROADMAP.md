@@ -108,6 +108,12 @@ Per-instruction wall-clock budget (`--max-seconds`, stops with reason
 event records only (never frames/audio). Commits e32964a, 5e7073c +
 this docs update.
 
+## Loop 10 — live Wayland benchmark (done, ongoing cycle)
+
+`scripts/benchmark.py --live-wayland`: scored wlroots tasks (grim PNG
+capture, wtype-typed echo proof into foot, capture-after differs) —
+ALL PASS under headless sway, recorded in docs/BENCHMARKS.md.
+
 ## Permanently out of scope (unchanged)
 
 macOS/Windows, proprietary OpenAI code/models/benchmark claims,
