@@ -1,0 +1,223 @@
+"""OpenSkydive command-line interface.
+
+Examples (Linux, built from source — stdlib only)::
+
+    python -m openskydive --demo
+    python -m openskydive --instruction "open editor, circle the save button and type hello"
+    OPENAI_API_KEY=... python -m openskydive --backend openai-compatible --instruction "click Apply"
+    python -m openskydive            # interactive REPL (text/voice commands)
+"""
+from __future__ import annotations
+
+import argparse
+import sys
+from pathlib import Path
+
+from .frames import BackendUnavailable, resolve_frame_source
+from .input_backends import resolve_input_backend
+from .overlay import resolve_overlay
+from .providers import ProviderError, resolve_provider
+from .safety import (
+    SafetyGuard, allowing_confirmer, denying_confirmer, interactive_confirmer,
+)
+from .session import AgentSession, EscEscDetector, SessionConfig
+from .voice import resolve_speech_input, resolve_speech_output
+
+
+def build_session(args):
+    notices: list[str] = []
+    frame_source, note = resolve_frame_source(args.display_backend)
+    notices.append(f"frames: {note}")
+    input_backend, note = resolve_input_backend(args.display_backend)
+    notices.append(f"input: {note}")
+    provider, note = resolve_provider(args.backend)
+    notices.append(f"provider: {note}")
+    if getattr(args, "model", None) and hasattr(provider, "model"):
+        provider.model = args.model
+    if getattr(args, "base_url", None) and hasattr(provider, "base_url"):
+        provider.base_url = args.base_url.rstrip("/")
+
+    confirmer = denying_confirmer
+    if args.auto_confirm_risky:
+        confirmer = allowing_confirmer
+        notices.append("WARNING: --auto-confirm-risky: risky actions will not prompt")
+    elif sys.stdin.isatty():
+        confirmer = interactive_confirmer()
+
+    # placeholder overlay first so the Tk stop button can stop the session
+    holder = {}
+    overlay, note = resolve_overlay(
+        args.overlay, on_stop=lambda: holder.get("session") and holder["session"].stop())
+    notices.append(f"overlay: {note}")
+    speech_output, note = resolve_speech_output()
+    notices.append(note)
+    speech_input, note = resolve_speech_input()
+    notices.append(note)
+
+    config = SessionConfig(
+        fps=args.fps, cursor_speed=args.cursor_speed,
+        retain_frames=args.retain_frames,
+        output_dir=Path(args.output_dir),
+        takeover_pause_timeout=args.takeover_timeout,
+    )
+    session = AgentSession(frame_source, input_backend, provider,
+                           guard=SafetyGuard(confirmer), overlay=overlay,
+                           speech_output=speech_output, config=config)
+    holder["session"] = session
+    return session, speech_input, notices
+
+
+def _print_result(result, out=sys.stdout) -> None:
+    print(f"[{result.input_mode}] {result.instruction}", file=out)
+    for ev in result.events:
+        line = f"  {ev.kind}"
+        if ev.action:
+            line += f" {ev.action}"
+        if ev.text:
+            line += f" — {ev.text}"
+        print(line, file=out)
+    print(f"  => planned={result.planned} executed={len(result.executed)} "
+          f"blocked={len(result.blocked)} denied={len(result.denied)} "
+          f"stopped_by={result.stopped_by or '-'} "
+          f"frames={result.frames_consumed}/{result.frames_produced}", file=out)
+
+
+def run_demo(args) -> int:
+    print("OpenSkydive demo — headless synthetic desktop, mock provider, no API key.")
+    demo_args = argparse.Namespace(**{**vars(args),
+                                      "display_backend": "synthetic",
+                                      "backend": "mock", "overlay": "headless"})
+    session, _, notices = build_session(demo_args)
+    for n in notices:
+        print(f"  ({n})")
+
+    r1 = session.run_instruction(
+        "open editor, circle the save button and type hello", input_mode="text")
+    _print_result(r1)
+    ok = bool(r1.executed)
+
+    print("\nVoice-mode instruction (simulated transcript, same session):")
+    r2 = session.run_instruction("click at 42,77", input_mode="voice")
+    _print_result(r2)
+    ok = ok and bool(r2.executed)
+
+    print("\nRisky action without confirmation (must be denied):")
+    r3 = session.run_instruction("send message: hello from demo", input_mode="text")
+    _print_result(r3)
+    ok = ok and len(r3.denied) == 1 and not r3.executed
+
+    print("\nUser takeover (simulated mouse grab, must pause/stop):")
+    if hasattr(session.input_backend, "simulate_user_move"):
+        session.input_backend.simulate_user_move(5, 5)
+    r4 = session.run_instruction("click at 10,10", input_mode="text")
+    _print_result(r4)
+    ok = ok and r4.stopped_by == "takeover"
+    session.resume()
+
+    print("\nEsc-Esc stop detector:")
+    det = EscEscDetector()
+    hit1 = det.feed("Escape", now=100.0)
+    hit2 = det.feed("Escape", now=100.3)
+    print(f"  first Esc -> {hit1}, second Esc within 0.8s -> {hit2}")
+    ok = ok and hit2 and not hit1
+
+    print("\nDEMO " + ("OK" if ok else "FAILED"))
+    return 0 if ok else 1
+
+
+def run_repl(args, session, speech_input) -> int:
+    print("OpenSkydive REPL. Type an instruction, or: /voice /stop /resume "
+          "/speed <0.1-10> /demo /quit (Esc Esc also stops).")
+    while True:
+        try:
+            line = input("openskydive> ").strip()
+        except (EOFError, KeyboardInterrupt):
+            print()
+            return 0
+        if not line:
+            continue
+        if line == "/quit":
+            return 0
+        if line == "/stop":
+            session.stop(); print("stopped"); continue
+        if line == "/resume":
+            session.resume(); print("resumed"); continue
+        if line == "/demo":
+            return run_demo(args)
+        if line.startswith("/speed"):
+            try:
+                session.set_cursor_speed(float(line.split()[1]))
+                print(f"cursor speed = {session.config.cursor_speed}")
+            except (IndexError, ValueError) as exc:
+                print(f"usage: /speed <0.1-10> ({exc})")
+            continue
+        mode = "text"
+        if line == "/voice":
+            transcript = speech_input.transcribe()
+            if not transcript:
+                print("voice: no transcript available (configure OPENSKYDIVE_STT_CMD); "
+                      "type the instruction instead")
+                continue
+            line, mode = transcript, "voice"
+        session.resume()
+        _print_result(session.run_instruction(line, input_mode=mode))
+
+
+def main(argv=None) -> int:
+    p = argparse.ArgumentParser(
+        prog="openskydive",
+        description="OpenSkydive — clean-room Linux computer-use interface "
+                    "(digital twin of OpenAI Skydive's published spec). "
+                    "Not affiliated with OpenAI.")
+    p.add_argument("--demo", action="store_true", help="headless end-to-end demo")
+    p.add_argument("--instruction", help="run one instruction and exit")
+    p.add_argument("--backend", default="auto",
+                   choices=["auto", "mock", "dexter", "openai-compatible"])
+    p.add_argument("--display-backend", default="auto",
+                   choices=["auto", "synthetic", "x11", "wayland"])
+    p.add_argument("--overlay", default="auto", choices=["auto", "headless", "tk"])
+    p.add_argument("--fps", type=float, default=5.0)
+    p.add_argument("--cursor-speed", type=float, default=1.0)
+    p.add_argument("--model", help="override provider model (OpenAI-compatible)")
+    p.add_argument("--base-url", help="override provider base URL")
+    p.add_argument("--voice", action="store_true",
+                   help="take the instruction from speech input (OPENSKYDIVE_STT_CMD)")
+    p.add_argument("--auto-confirm-risky", action="store_true",
+                   help="do not prompt before risky actions (explicit opt-in)")
+    p.add_argument("--retain-frames", action="store_true",
+                   help="opt-in: write captured frames to --output-dir (OFF by default)")
+    p.add_argument("--output-dir", default="frames")
+    p.add_argument("--takeover-timeout", type=float, default=None,
+                   help="seconds to wait after user takeover before aborting (default: wait for resume)")
+    args = p.parse_args(argv)
+
+    if args.demo:
+        return run_demo(args)
+
+    try:
+        session, speech_input, notices = build_session(args)
+    except (BackendUnavailable, ProviderError, ValueError) as exc:
+        print(f"openskydive: {exc}", file=sys.stderr)
+        return 2
+    for n in notices:
+        print(f"({n})")
+
+    if args.instruction or args.voice:
+        instruction, mode = args.instruction or "", "text"
+        if args.voice:
+            transcript = speech_input.transcribe()
+            if transcript:
+                instruction, mode = transcript, "voice"
+            else:
+                print("(voice: no transcript; falling back to --instruction text)")
+        if not instruction:
+            print("openskydive: no instruction (use --instruction, --voice, or run interactively)",
+                  file=sys.stderr)
+            return 2
+        _print_result(session.run_instruction(instruction, input_mode=mode))
+        return 0
+
+    if not sys.stdin.isatty():
+        p.print_help(sys.stderr)
+        return 2
+    return run_repl(args, session, speech_input)
