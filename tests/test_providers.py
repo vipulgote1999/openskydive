@@ -61,6 +61,47 @@ class TestOpenAICompatibleProvider(unittest.TestCase):
                 os.environ["OPENAI_API_KEY"] = saved
 
 
+class TestRealHttpProvider(unittest.TestCase):
+    def test_openai_compatible_over_real_localhost_http(self):
+        import json as _json
+        import threading
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+        seen = {}
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", 0))
+                self.rfile.read(length)
+                seen["auth"] = self.headers.get("Authorization")
+                seen["path"] = self.path
+                body = _json.dumps({"choices": [{"message": {"content":
+                    '{"actions":[{"kind":"click","x":3,"y":4}]}'}}]}).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *a):
+                pass
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        port = server.server_address[1]
+        t = threading.Thread(target=server.serve_forever, daemon=True)
+        t.start()
+        try:
+            p = OpenAICompatibleProvider(
+                "test-key", base_url=f"http://127.0.0.1:{port}/v1")
+            acts = p.plan("click", FRAME, [])
+        finally:
+            server.shutdown()
+            server.server_close()
+        self.assertEqual(acts[0].kind, "click")
+        self.assertEqual(seen["auth"], "Bearer test-key")
+        self.assertEqual(seen["path"], "/v1/chat/completions")
+
+
 class TestDexterProvider(unittest.TestCase):
     def test_gesture_mapping(self):
         acts = gestures_to_actions([
