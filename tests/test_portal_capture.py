@@ -43,5 +43,16 @@ class TestPortalCaptureGating(unittest.TestCase):
         self.assertEqual(argv[:4], ["timeout", "-s", "INT", "9"])
 
 
+    def test_extract_png_frames_stream_splitter(self):
+        from openskydive.frames import encode_png
+        from openskydive.portal import _extract_png_frames
+        p1 = encode_png(2, 1, bytes([255, 0, 0, 0, 255, 0]))
+        p2 = encode_png(1, 1, bytes([0, 0, 255]))
+        buf = bytearray(p1 + p2 + p1[:10])
+        frames = _extract_png_frames(buf)
+        self.assertEqual(frames, [p1, p2])
+        self.assertEqual(bytes(buf), p1[:10])
+
+
 if __name__ == "__main__":
     unittest.main()
