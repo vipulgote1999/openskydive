@@ -79,6 +79,8 @@ or retained by OpenSkydive.
   Real backends refuse automatic permanent deletion entirely.
 - Cursor speed is adjustable: `--cursor-speed 0.25` (easy to follow) to
   `4` (fast).
+- Overlay colours/size can be changed by asking (“make the background
+  blue and the text bigger”) or with REPL `/overlay bg=... fg=... size=...`.
 
 ## Honest gaps (see SPEC.md for the full matrix)
 

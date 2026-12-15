@@ -69,6 +69,13 @@ parallel tracks (upstream changes, compositor/protocol probes,
 benchmark regressions, packaging); always land something big; never
 stop except on the user's explicit stop instruction.
 
+## Loop 4 — overlay restyling (done, ongoing cycle)
+
+F6 closed: `overlay_style` actions (bg/fg/font_size, validated),
+mock phrase parsing (“make the background red, text color white and
+the text bigger”), session dispatch to Tk/headless `set_style`, REPL
+`/overlay`. Commits cf0960c, 1c627b0 + this docs update.
+
 ## Permanently out of scope (unchanged)
 
 macOS/Windows, proprietary OpenAI code/models/benchmark claims,
