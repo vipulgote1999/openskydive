@@ -53,6 +53,7 @@ class SessionConfig:
     frame_wait_timeout: float = 0.5     # max wait for the feed to advance per step
     max_seconds: float | None = None    # per-instruction wall-clock budget
     provider_timeout_s: float | None = None  # per-plan-call hang budget
+    first_frame_timeout: float = 2.0     # initial frame wait (slow sources: portal)
     announce_actions: bool = False           # speak each executed action
 
 
@@ -221,7 +222,7 @@ class AgentSession:
         producer = FrameProducer(self.frame_source, buffer, self.config.fps)
         producer.start()
         try:
-            frame = buffer.get_latest(timeout=2.0)
+            frame = buffer.get_latest(timeout=self.config.first_frame_timeout)
             if frame is None:
                 result.stopped_by = "no-frame"
                 self._event(result, "error", f"no frame received ({producer.error or 'timeout'})")

@@ -155,6 +155,25 @@ class TestSession(unittest.TestCase):
         self.assertTrue(all(e.text.startswith("risk=") for e in executed))
         self.assertIn("risk=0", [e.text for e in executed])
 
+    def test_first_frame_timeout_config(self):
+        import time as _time
+
+        class SlowFrameSource(SyntheticFrameSource):
+            def grab(self, seq):
+                _time.sleep(3.0)
+                return super().grab(seq)
+
+        def run_with(first_timeout):
+            session = AgentSession(
+                SlowFrameSource(320, 200), SyntheticInputBackend(),
+                MockProvider(), guard=SafetyGuard(), overlay=HeadlessOverlay(),
+                config=SessionConfig(fps=50, frame_wait_timeout=0.1,
+                                     first_frame_timeout=first_timeout))
+            return session.run_instruction("click at 42,77")
+
+        self.assertEqual(run_with(1.0).stopped_by, "no-frame")
+        self.assertTrue(run_with(6.0).executed)
+
     def test_voice_mode_recorded(self):
         s, _ = make_session()
         r = s.run_instruction("click at 42,77", input_mode="voice")
