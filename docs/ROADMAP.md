@@ -191,6 +191,13 @@ latency over a real localhost socket against the shipped
 mock_openai_server fixture (frame PNG encode + HTTP + mock planning),
 recorded in docs/BENCHMARKS.md.
 
+## Loop 21 — deterministic risk scoring (done, ongoing cycle)
+
+`SafetyGuard.score()` returns 0-100 with reasons mirroring the
+check() categories (blocked=100 … plain=0); executed-action events
+record `risk=<score>` (visible in demo output and `--events-json`).
+ML classifiers remain not-done.
+
 ## Permanently out of scope (unchanged)
 
 macOS/Windows, proprietary OpenAI code/models/benchmark claims,
