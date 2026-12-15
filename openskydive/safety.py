@@ -19,6 +19,13 @@ from .actions import Action
 
 RISKY_KINDS = {"delete_file", "send_message"}
 
+_SHELL_VERB_RE = re.compile(
+    r"(?:^|[;&|]\s*)(?:sudo\s+)?"
+    r"(rm|mv|dd|mkfs|shutdown|reboot|poweroff|halt|kill|killall|chmod|chown|nc|ncat)\b", re.I)
+_CREDENTIAL_WORD_RE = re.compile(r"\b(password|passwd|secret|api[_-]?key|access[_-]?token)\b", re.I)
+_TRANSFER_RE = re.compile(r"\b(curl|wget|upload|post|send|fetch|nc|ncat)\b", re.I)
+_URL_RE = re.compile(r"https?://|\b(?:\d{1,3}\.){3}\d{1,3}\b")
+
 _BLOCK_PATTERNS = [
     re.compile(p, re.I) for p in (
         r"rm\s+-[rf]+\s+/(\s|$)",          # rm -rf /
@@ -62,6 +69,16 @@ class SafetyGuard:
                     return Decision("blocked", f"matches blocked pattern {pat.pattern!r}")
         if action.kind in RISKY_KINDS:
             return Decision("risky", f"{action.kind} is irreversible and needs review")
+        if action.kind in ("type", "key"):
+            if _SHELL_VERB_RE.search(hay):
+                return Decision(
+                    "risky", "typed text looks like a shell command; needs review")
+            if _CREDENTIAL_WORD_RE.search(hay):
+                return Decision(
+                    "risky", "typed text mentions credentials; needs review")
+            if _URL_RE.search(hay) and _TRANSFER_RE.search(hay):
+                return Decision(
+                    "risky", "typed text transfers data to a URL/IP; needs review")
         if action.kind == "key" and any(
                 str(k).lower() in ("delete", "backspace")
                 for k in action.args.get("keys", [])) and action.args.get("modifiers"):

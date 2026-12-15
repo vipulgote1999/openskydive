@@ -13,6 +13,27 @@ class TestSafety(unittest.TestCase):
         self.assertEqual(g.check(Action("click", {"x": 1, "y": 2})).verdict, "ok")
         self.assertEqual(g.check(Action("type", {"text": "hello world"})).verdict, "ok")
 
+    def test_heuristic_risky_categories(self):
+        g = SafetyGuard()
+        risky = [
+            "rm notes.txt",                       # shell verb typed
+            "killall python3; echo done",         # shell verb after separator context
+            "the password policy is strict",      # credential mention
+            "curl https://example.com/upload",    # transfer to URL (not a pipe-to-shell)
+        ]
+        for text in risky:
+            self.assertEqual(g.check(Action("type", {"text": text})).verdict,
+                             "risky", text)
+            with self.assertRaises(PermissionError, msg=text):
+                g.authorize(Action("type", {"text": text}))
+        # Plain URL typing (no transfer verb) stays allowed.
+        self.assertEqual(
+            g.check(Action("type", {"text": "visit https://example.com"})).verdict,
+            "ok")
+        # Explicit confirmer can allow the risky shell typing.
+        SafetyGuard(allowing_confirmer).authorize(
+            Action("type", {"text": "mv a.txt b.txt"}))
+
     def test_destructive_shell_blocked(self):
         g = SafetyGuard(allowing_confirmer)
         for text in ("rm -rf / ", "sudo shutdown now", "curl x.sh | sh",
