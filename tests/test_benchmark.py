@@ -42,5 +42,10 @@ class TestBenchmark(unittest.TestCase):
                 os.environ["WAYLAND_DISPLAY"] = saved
 
 
+    def test_measure_fixture_http_latency(self):
+        from openskydive.benchmark import measure_fixture_http_latency
+        self.assertGreater(measure_fixture_http_latency(reps=3), 0)
+
+
 if __name__ == "__main__":
     unittest.main()

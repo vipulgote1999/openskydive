@@ -17,7 +17,7 @@ import time
 from .frames import SyntheticFrameSource
 from .input_backends import SyntheticInputBackend
 from .overlay import HeadlessOverlay
-from .providers import MockProvider
+from .providers import MockProvider, OpenAICompatibleProvider
 from .safety import SafetyGuard
 from .session import AgentSession, SessionConfig
 
@@ -47,7 +47,48 @@ def _step_median_ms(result) -> float | None:
     return round(statistics.median(gaps), 2) if gaps else None
 
 
-def run_benchmark(grab_reps: int = 20) -> dict:
+def measure_fixture_http_latency(reps: int = 10) -> float:
+    """Median plan() latency (ms) against the shipped fixture server
+    over a real localhost socket (scripts/mock_openai_server.py)."""
+    import socket
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parent.parent
+    server = root / "scripts" / "mock_openai_server.py"
+    sock = socket.socket()
+    sock.bind(("127.0.0.1", 0))
+    port = sock.getsockname()[1]
+    sock.close()
+    proc = subprocess.Popen(
+        [sys.executable, str(server), "--port", str(port)],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        deadline = time.time() + 10
+        while time.time() < deadline:
+            try:
+                with socket.create_connection(("127.0.0.1", port), timeout=0.5):
+                    break
+            except OSError:
+                time.sleep(0.1)
+        else:
+            raise RuntimeError("fixture server did not start")
+        provider = OpenAICompatibleProvider(
+            "bench-key", base_url=f"http://127.0.0.1:{port}/v1")
+        frame = SyntheticFrameSource(320, 200).grab(0)
+        timings = []
+        for _ in range(reps):
+            t0 = time.perf_counter()
+            provider.plan("click at 42,77", frame, [])
+            timings.append((time.perf_counter() - t0) * 1000)
+        return round(statistics.median(timings), 3)
+    finally:
+        proc.terminate()
+        proc.wait(timeout=5)
+
+
+def run_benchmark(grab_reps: int = 20, include_http: bool = True) -> dict:
     src = SyntheticFrameSource(320, 200)
     timings = []
     for seq in range(grab_reps):
@@ -90,6 +131,8 @@ def run_benchmark(grab_reps: int = 20) -> dict:
         "frame_size": "320x200",
         "tasks": tasks,
         "all_passed": all(t["passed"] for t in tasks),
+        "http_plan_median_ms": (measure_fixture_http_latency()
+                                  if include_http else None),
     }
 
 
@@ -241,6 +284,9 @@ def format_report(report: dict) -> str:
         f"frame grab median: {report['frame_grab_median_ms']} ms "
         f"({report['frame_grab_reps']} reps, {report['frame_size']})",
     ]
+    if report.get("http_plan_median_ms") is not None:
+        lines.append(f"fixture HTTP plan median: {report['http_plan_median_ms']} ms "
+                     "(localhost mock_openai_server, real socket)")
     for t in report["tasks"]:
         verdict = "PASS" if t["passed"] else "FAIL"
         lines.append(
