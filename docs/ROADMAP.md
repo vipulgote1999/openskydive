@@ -171,6 +171,13 @@ a hung backend stops the instruction with reason
 dropped). Distinct from Loop 16's per-HTTP-request
 `OPENSKYDIVE_PROVIDER_TIMEOUT`.
 
+## Loop 18 — accumulating voice lookahead (done, ongoing cycle)
+
+`--voice-stream` now executes one lookahead step per NEW actionable
+partial (verb+object, de-duped) as the stream arrives, instead of a
+single first step; the final transcript continues only if it adds
+something after the last acted partial.
+
 ## Permanently out of scope (unchanged)
 
 macOS/Windows, proprietary OpenAI code/models/benchmark claims,

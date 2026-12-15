@@ -58,7 +58,7 @@ X11 → synthetic and tells you which it chose.
 
 Voice: set `OPENSKYDIVE_STT_CMD` to your speech-to-text command
 (e.g. whisper.cpp) and use `--voice` or `/voice` (or `--voice-stream` with
-`OPENSKYDIVE_STT_STREAM_CMD` for partial transcripts + early action);
+`OPENSKYDIVE_STT_STREAM_CMD` for partial transcripts + accumulating early steps);
 speech output uses
 `espeak`/`spd-say`/`flite` when present. Without them, voice degrades to
 text events — it never crashes the session, and audio is never recorded
