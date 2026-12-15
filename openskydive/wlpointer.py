@@ -6,7 +6,9 @@ pointer, then motion/button/axis events. Used by WaylandInputBackend
 whenever ydotool is absent (with wtype or wlvirtual keyboards), so
 Wayland pointer input needs no external binary either.
 
-Positions are tracked relative to an assumed start (output centre,
+motion_to() uses motion_absolute with the wl_output mode extent
+(fallback 1280x720), so targeting does not depend on the initial
+pointer position. Positions were previously tracked relative to an assumed start (output centre,
 640x360 default — sway/headless default): motion_to() sends relative
 deltas from the tracked position, so absolute accuracy depends on
 that initial assumption. Live-verified under headless sway by click
@@ -51,6 +53,8 @@ class WlVirtualPointerClient:
         self._seat_id = -1
         self._mgr_id = -1
         self._ptr_id = -1
+        self._output_id = -1
+        self._extent = (1280, 720)
         self._t0 = 0.0
         self._lock = threading.RLock()
 
@@ -74,6 +78,10 @@ class WlVirtualPointerClient:
             self._globals[name] = (iface, ver)
         elif obj == self._cb_id and opcode == 0:
             self._sync_done = True
+        elif obj == self._output_id and opcode == 1 and len(raw) >= 12:
+            _flags, mw, mh = struct.unpack_from("<Iii", raw, 0)
+            if mw > 0 and mh > 0:
+                self._extent = (mw, mh)
         elif obj == 1 and opcode == 0 and len(raw) >= 8:
             err_obj, err_code = struct.unpack_from("<II", raw, 0)
             msg = ""
@@ -153,6 +161,19 @@ class WlVirtualPointerClient:
         self._send(self._reg_id, 0, _u32(mgr[0]) +
                    _wstring("zwlr_virtual_pointer_manager_v1") +
                    _u32(min(mgr[1], 2)) + _u32(self._mgr_id))
+        for _name, (_iface, _ver) in self._globals.items():
+            if _iface == "wl_output":
+                self._output_id = self._alloc()
+                self._send(self._reg_id, 0, _u32(_name) + _wstring("wl_output") +
+                           _u32(min(_ver, 2)) + _u32(self._output_id))
+                break
+        if self._output_id >= 0:
+            self._cb_id = self._alloc()
+            self._sync_done = False
+            self._send(1, 0, _u32(self._cb_id))
+            self._pump_until(lambda: self._sync_done, timeout=2)
+            if self._display_error:
+                raise BackendUnavailable(self._display_error)
         self._ptr_id = self._alloc()
         self._send(self._mgr_id, 0, _u32(self._seat_id) + _u32(self._ptr_id))
         self._cb_id = self._alloc()
@@ -171,12 +192,14 @@ class WlVirtualPointerClient:
         return int((time.monotonic() - self._t0) * 1000)
 
     def _motion_to_locked(self, x: int, y: int) -> None:
-        dx, dy = int(x) - self._pos[0], int(y) - self._pos[1]
-        # zwlr_virtual_pointer_v1.motion opcode 0, fixed-point 24.8 deltas
-        self._send(self._ptr_id, 0,
-                   _u32(self._ms()) + struct.pack("<i", dx << 8) +
-                   struct.pack("<i", dy << 8))
-        self._pos = (int(x), int(y))
+        # zwlr_virtual_pointer_v1.motion_absolute opcode 1: absolute
+        # positioning within the output extent (no start assumption).
+        w, h = self._extent
+        ax = min(max(int(x), 0), max(w - 1, 0))
+        ay = min(max(int(y), 0), max(h - 1, 0))
+        self._send(self._ptr_id, 1,
+                   _u32(self._ms()) + _u32(ax) + _u32(ay) + _u32(w) + _u32(h))
+        self._pos = (ax, ay)
 
     def _button_locked(self, button: int, pressed: bool) -> None:
         # opcode 2: time, button, state (pressed=1, released=0)
@@ -207,7 +230,14 @@ class WlVirtualPointerClient:
             self._motion_to_locked(x1, y1)
             self._button_locked(button, True)
             time.sleep(0.05)
-            self._motion_to_locked(x2, y2)
+            # Stream intermediate motions: compositors' drag grabs
+            # track motion events while held; a single jump can be
+            # treated as click+release at the destination.
+            steps = max(1, max(abs(x2 - x1), abs(y2 - y1)) // 20)
+            for i in range(1, steps + 1):
+                self._motion_to_locked(x1 + (x2 - x1) * i // steps,
+                                       y1 + (y2 - y1) * i // steps)
+                time.sleep(0.02)
             time.sleep(0.05)
             self._button_locked(button, False)
 
