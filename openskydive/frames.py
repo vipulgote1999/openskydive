@@ -53,6 +53,18 @@ def encode_png(width: int, height: int, rgb: bytes) -> bytes:
             + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b""))
 
 
+def bgra_to_rgb(bgra: bytes, width: int, height: int) -> bytes:
+    """Fast BGRA->RGB deinterleave via slice assignment (C-speed)."""
+    expected = width * height * 4
+    if len(bgra) < expected:
+        raise ValueError("BGRA buffer smaller than width*height*4")
+    rgb = bytearray(width * height * 3)
+    rgb[0::3] = bgra[2:expected:4]
+    rgb[1::3] = bgra[1:expected:4]
+    rgb[2::3] = bgra[0:expected:4]
+    return bytes(rgb)
+
+
 def frame_png(frame: Frame) -> bytes:
     if frame.encoded:
         return frame.encoded
@@ -183,11 +195,101 @@ def _first_tool(candidates: list[list[str]]) -> ToolFrameSource | None:
     return None
 
 
-def x11_frame_source() -> ToolFrameSource:
+class XlibFrameSource:
+    """In-process X11 capture via libX11 XGetImage (no subprocess).
+
+    Preferred X11 path: ~ms per grab vs hundreds of ms spawning
+    scrot per frame. Falls back to ToolFrameSource by the caller when
+    libX11/DISPLAY is unavailable (OPENSKYDIVE_X11_CAPTURE=tool forces
+    the tool path). Assumes 24/32bpp ZPixmap BGRA layout (Xvfb/Xorg
+    default depth-24 visuals); other depths raise BackendUnavailable
+    so the tool fallback can take over."""
+
+    name = "xlib-xgetimage"
+
+    def __init__(self):
+        import ctypes
+        self._ctypes = ctypes
+        self._x11 = ctypes.CDLL("libX11.so")
+        self._dpy = None
+
+    def _open(self):
+        ctypes = self._ctypes
+        x11 = self._x11
+        try:
+            x11.XInitThreads()
+        except Exception:
+            pass
+        x11.XOpenDisplay.restype = ctypes.c_void_p
+        x11.XOpenDisplay.argtypes = [ctypes.c_char_p]
+        x11.XGetGeometry.restype = ctypes.c_int
+        x11.XGetGeometry.argtypes = [
+            ctypes.c_void_p, ctypes.c_ulong, ctypes.POINTER(ctypes.c_ulong),
+            ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int),
+            ctypes.POINTER(ctypes.c_uint), ctypes.POINTER(ctypes.c_uint),
+            ctypes.POINTER(ctypes.c_uint), ctypes.POINTER(ctypes.c_uint)]
+        x11.XGetImage.restype = ctypes.c_void_p
+        x11.XGetImage.argtypes = [
+            ctypes.c_void_p, ctypes.c_ulong, ctypes.c_int, ctypes.c_int,
+            ctypes.c_uint, ctypes.c_uint, ctypes.c_ulong, ctypes.c_int]
+        x11.XDestroyImage.argtypes = [ctypes.c_void_p]
+        self._dpy = x11.XOpenDisplay(None)
+        if not self._dpy:
+            raise BackendUnavailable("XOpenDisplay failed for Xlib capture")
+        return self._dpy
+
+    def grab(self, seq: int) -> Frame:
+        ctypes = self._ctypes
+        x11 = self._x11
+        dpy = self._dpy or self._open()
+        root_ret = ctypes.c_ulong()
+        x = ctypes.c_int()
+        y = ctypes.c_int()
+        w = ctypes.c_uint()
+        h = ctypes.c_uint()
+        border = ctypes.c_uint()
+        depth = ctypes.c_uint()
+        x11.XDefaultRootWindow.restype = ctypes.c_ulong
+        x11.XDefaultRootWindow.argtypes = [ctypes.c_void_p]
+        root = x11.XDefaultRootWindow(dpy)
+        if not x11.XGetGeometry(dpy, root, ctypes.byref(root_ret),
+                                ctypes.byref(x), ctypes.byref(y),
+                                ctypes.byref(w), ctypes.byref(h),
+                                ctypes.byref(border), ctypes.byref(depth)):
+            raise BackendUnavailable("XGetGeometry failed")
+        if depth.value not in (24, 32):
+            raise BackendUnavailable(
+                f"Xlib capture supports depth 24/32 visuals, got {depth.value}; "
+                "use the tool capture path")
+        ALL_PLANES = ctypes.c_ulong(0xFFFFFFFFFFFFFFFF).value
+        ZPIXMAP = 2
+        img = x11.XGetImage(dpy, root, 0, 0, w.value, h.value,
+                            ALL_PLANES, ZPIXMAP)
+        if not img:
+            raise BackendUnavailable("XGetImage failed")
+        try:
+            # XImage layout (LP64): width@0, height@4, xoffset@8,
+            # yoffset@12, data*@16.
+            data_ptr = ctypes.c_void_p.from_address(img + 16).value
+            raw = ctypes.string_at(data_ptr, w.value * h.value * 4)
+        finally:
+            x11.XDestroyImage(img)
+        rgb = bgra_to_rgb(raw, w.value, h.value)
+        return Frame(seq=seq, timestamp=time.monotonic(), width=w.value,
+                     height=h.value, source=self.name,
+                     pixels=rgb, encoded=encode_png(w.value, h.value, rgb))
+
+
+def x11_frame_source():
     if not os.environ.get("DISPLAY"):
         raise BackendUnavailable(
             "X11 capture requires DISPLAY to be set (no X11 display found). "
             "Start OpenSkydive inside an X11 session, or use --display-backend synthetic.")
+    if os.environ.get("OPENSKYDIVE_X11_CAPTURE") != "tool":
+        try:
+            return XlibFrameSource()
+        except Exception:
+            pass  # libX11 unavailable: fall through to screenshot tools
     src = _first_tool([
         ["scrot", "{out}"], ["maim", "{out}"], ["import", "-window", "root", "{out}"],
     ])

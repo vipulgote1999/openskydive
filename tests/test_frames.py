@@ -3,7 +3,8 @@ import unittest
 
 from openskydive.frames import (
     BackendUnavailable, FrameProducer, LatestFrameBuffer, SyntheticFrameSource,
-    encode_png, frame_png, resolve_frame_source, wayland_portal_available,
+    bgra_to_rgb, encode_png, frame_png, resolve_frame_source,
+    wayland_portal_available,
 )
 
 
@@ -15,6 +16,14 @@ class TestFrames(unittest.TestCase):
         png = encode_png(frame.width, frame.height, frame.pixels)
         self.assertTrue(png.startswith(b"\x89PNG\r\n\x1a\n"))
         self.assertEqual(frame_png(frame), png)
+
+    def test_bgra_to_rgb_conversion(self):
+        # Two BGRA pixels: (B,G,R,A) = (10,20,30,255), (40,50,60,255)
+        bgra = bytes([10, 20, 30, 255, 40, 50, 60, 255])
+        self.assertEqual(bgra_to_rgb(bgra, 2, 1),
+                         bytes([30, 20, 10, 60, 50, 40]))
+        with self.assertRaises(ValueError):
+            bgra_to_rgb(b"\x00" * 4, 2, 1)
 
     def test_synthetic_pixels_unchanged_after_optimisation(self):
         src = SyntheticFrameSource(320, 200)
