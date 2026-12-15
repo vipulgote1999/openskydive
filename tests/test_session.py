@@ -93,6 +93,24 @@ class TestSession(unittest.TestCase):
         self.assertGreaterEqual(len(r.executed), 1)
         self.assertLess(len(r.executed), 25)  # stopped well before max_steps
 
+    def test_provider_timeout_aborts_hung_plan(self):
+        import time as _time
+
+        class HungProvider:
+            name = "hung"
+
+            def plan(self, instruction, frame, history):
+                _time.sleep(2)
+                return [Action("click", {"x": 1, "y": 1}, "hung")]
+
+        s, _ = make_session(provider=HungProvider(), provider_timeout_s=0.1)
+        t0 = _time.monotonic()
+        r = s.run_instruction("click")
+        elapsed = _time.monotonic() - t0
+        self.assertEqual(r.stopped_by, "provider-timeout")
+        self.assertEqual(r.executed, [])
+        self.assertLess(elapsed, 1.5)
+
     def test_voice_mode_recorded(self):
         s, _ = make_session()
         r = s.run_instruction("click at 42,77", input_mode="voice")

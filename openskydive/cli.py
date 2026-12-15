@@ -67,6 +67,7 @@ def build_session(args):
         output_dir=Path(args.output_dir),
         takeover_pause_timeout=args.takeover_timeout,
         max_seconds=args.max_seconds,
+        provider_timeout_s=args.provider_timeout_s,
     )
     session = AgentSession(frame_source, input_backend, provider,
                            guard=SafetyGuard(confirmer), overlay=overlay,
@@ -318,6 +319,8 @@ def main(argv=None) -> int:
                    help="seconds to wait after user takeover before aborting (default: wait for resume)")
     p.add_argument("--max-seconds", type=float, default=None,
                    help="per-instruction wall-clock budget; stops with reason 'deadline'")
+    p.add_argument("--provider-timeout-s", type=float, default=None,
+                   help="per-plan-call timeout; stops with reason 'provider-timeout' if a backend hangs")
     p.add_argument("--events-json", default=None,
                    help="opt-in: write text/timing event records (JSONL, no frames) to this file")
     args = p.parse_args(argv)

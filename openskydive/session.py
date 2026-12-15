@@ -8,6 +8,7 @@ unless ``retain_frames`` is explicitly opted into).
 """
 from __future__ import annotations
 
+import queue
 import threading
 import time
 from dataclasses import dataclass, field
@@ -51,6 +52,7 @@ class SessionConfig:
     max_steps: int = 25                 # planner steps per instruction
     frame_wait_timeout: float = 0.5     # max wait for the feed to advance per step
     max_seconds: float | None = None    # per-instruction wall-clock budget
+    provider_timeout_s: float | None = None  # per-plan-call hang budget
 
 
 class EscEscDetector:
@@ -179,6 +181,33 @@ class AgentSession:
         self._event(result, "speak", text if audible else f"{text} (text only, no TTS)")
 
     # -- main loop ---------------------------------------------------------
+    def _plan_with_timeout(self, instruction, frame, seen):
+        """Returns (actions, timed_out, error). Without a configured
+        timeout, calls the provider directly (legacy behavior). With
+        one, the plan runs on a daemon thread so a hung backend cannot
+        stall the session forever; a late result is dropped."""
+        timeout = self.config.provider_timeout_s
+        if timeout is None:
+            return self.provider.plan(instruction, frame, seen), False, None
+        box: queue.Queue = queue.Queue(maxsize=1)
+
+        def target():
+            try:
+                box.put(("ok", self.provider.plan(instruction, frame, seen)))
+            except Exception as exc:  # forwarded to the caller thread
+                box.put(("err", exc))
+
+        t = threading.Thread(target=target, daemon=True,
+                             name="openskydive-plan")
+        t.start()
+        t.join(timeout)
+        if t.is_alive():
+            return None, True, f"provider plan exceeded {timeout}s"
+        kind, val = box.get_nowait()
+        if kind == "err":
+            raise val
+        return val, False, None
+
     def run_instruction(self, instruction: str, input_mode: str = "text") -> SessionResult:
         result = SessionResult(instruction=instruction, input_mode=input_mode)
         start_t = time.monotonic()
@@ -229,10 +258,15 @@ class AgentSession:
                         break
                     self.state = "running"
                 try:
-                    actions = self.provider.plan(instruction, current, list(seen))
+                    actions, timed_out, terr = self._plan_with_timeout(
+                        instruction, current, list(seen))
                 except Exception as exc:
                     result.stopped_by = "stop"
                     self._event(result, "provider-error", str(exc))
+                    break
+                if timed_out:
+                    result.stopped_by = "provider-timeout"
+                    self._event(result, "provider-timeout", terr or "")
                     break
                 result.planned += len(actions)
                 if not actions:
