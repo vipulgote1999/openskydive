@@ -16,6 +16,7 @@ from pathlib import Path
 from .frames import BackendUnavailable, resolve_frame_source
 from .input_backends import resolve_input_backend
 from .overlay import resolve_overlay
+from .keywatch import KeyWatcher
 from .providers import ProviderError, resolve_provider
 from .safety import (
     SafetyGuard, allowing_confirmer, denying_confirmer, interactive_confirmer,
@@ -81,6 +82,25 @@ def _print_result(result, out=None) -> None:
           f"blocked={len(result.blocked)} denied={len(result.denied)} "
           f"stopped_by={result.stopped_by or '-'} "
           f"frames={result.frames_consumed}/{result.frames_produced}", file=out)
+
+
+def _run_instruction(session, instruction: str, mode: str):
+    """Run one instruction with the Esc-Esc key watcher live on a TTY.
+
+    The watcher thread owns stdin only for the duration of the run
+    (raw mode on a real terminal, restored afterwards); the REPL/main
+    thread is busy in the session loop meanwhile. Non-TTY stdin runs
+    unwatched (stop still works via overlay button / session API).
+    """
+    watcher = KeyWatcher(session, fd=0)
+    started = False
+    try:
+        if sys.stdin.isatty():
+            started = watcher.start_watching()
+        return session.run_instruction(instruction, input_mode=mode)
+    finally:
+        if started:
+            watcher.stop_watching()
 
 
 def run_demo(args) -> int:
@@ -163,7 +183,7 @@ def run_repl(args, session, speech_input) -> int:
                 continue
             line, mode = transcript, "voice"
         session.resume()
-        _print_result(session.run_instruction(line, input_mode=mode))
+        _print_result(_run_instruction(session, line, mode))
 
 
 def main(argv=None) -> int:
@@ -217,7 +237,7 @@ def main(argv=None) -> int:
             print("openskydive: no instruction (use --instruction, --voice, or run interactively)",
                   file=sys.stderr)
             return 2
-        _print_result(session.run_instruction(instruction, input_mode=mode))
+        _print_result(_run_instruction(session, instruction, mode))
         return 0
 
     if not sys.stdin.isatty():
