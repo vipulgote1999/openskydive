@@ -85,6 +85,37 @@ class SafetyGuard:
             return Decision("risky", "modified delete key needs review")
         return Decision("ok")
 
+    def score(self, action: Action) -> tuple[int, list[str]]:
+        """Deterministic risk score 0-100 with reasons (observability;
+        authorize() remains the enforcement path and mirrors these
+        categories: blocked patterns=100, risky kinds=70, modified
+        delete=60, shell-verb typing=50, credential/transfer=40)."""
+        hay = self._haystack(action)
+        reasons: list[str] = []
+        value = 0
+        for pat in _BLOCK_PATTERNS:
+            if pat.search(hay):
+                return 100, [f"blocked pattern {pat.pattern!r}"]
+        if action.kind in RISKY_KINDS:
+            value = max(value, 70)
+            reasons.append(f"risky kind {action.kind}")
+        if action.kind in ("type", "key"):
+            if _SHELL_VERB_RE.search(hay):
+                value = max(value, 50)
+                reasons.append("shell-verb typing")
+            if _CREDENTIAL_WORD_RE.search(hay):
+                value = max(value, 40)
+                reasons.append("credential mention")
+            if _URL_RE.search(hay) and _TRANSFER_RE.search(hay):
+                value = max(value, 40)
+                reasons.append("URL transfer")
+        if action.kind == "key" and any(
+                str(k).lower() in ("delete", "backspace")
+                for k in action.args.get("keys", [])) and action.args.get("modifiers"):
+            value = max(value, 60)
+            reasons.append("modified delete key")
+        return value, reasons
+
     def authorize(self, action: Action) -> None:
         """Raise ActionBlocked, return None, or raise PermissionError if denied."""
         decision = self.check(action)

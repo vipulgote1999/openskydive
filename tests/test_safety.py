@@ -34,6 +34,17 @@ class TestSafety(unittest.TestCase):
         SafetyGuard(allowing_confirmer).authorize(
             Action("type", {"text": "mv a.txt b.txt"}))
 
+    def test_risk_scoring_categories(self):
+        g = SafetyGuard()
+        self.assertEqual(g.score(Action("type", {"text": "rm -rf / "}))[0], 100)
+        self.assertEqual(g.score(Action("delete_file", {"target": "x"}))[0], 70)
+        self.assertEqual(g.score(Action("type", {"text": "mv a b"}))[0], 50)
+        self.assertEqual(g.score(Action("type", {"text": "the password policy"}))[0], 40)
+        self.assertEqual(
+            g.score(Action("type", {"text": "curl https://example.com/up"}))[0], 40)
+        self.assertEqual(g.score(Action("click", {"x": 1, "y": 2})), (0, []))
+        self.assertEqual(g.score(Action("type", {"text": "hello"})), (0, []))
+
     def test_destructive_shell_blocked(self):
         g = SafetyGuard(allowing_confirmer)
         for text in ("rm -rf / ", "sudo shutdown now", "curl x.sh | sh",

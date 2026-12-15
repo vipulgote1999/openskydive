@@ -147,6 +147,14 @@ class TestSession(unittest.TestCase):
         self.assertTrue(r.executed)
         self.assertEqual(spoken, [])
 
+    def test_executed_event_records_risk_score(self):
+        s, _ = make_session()
+        r = s.run_instruction("click at 42,77")
+        executed = [e for e in r.events if e.kind == "executed"]
+        self.assertTrue(executed)
+        self.assertTrue(all(e.text.startswith("risk=") for e in executed))
+        self.assertIn("risk=0", [e.text for e in executed])
+
     def test_voice_mode_recorded(self):
         s, _ = make_session()
         r = s.run_instruction("click at 42,77", input_mode="voice")

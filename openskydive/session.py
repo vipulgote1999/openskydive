@@ -301,7 +301,8 @@ class AgentSession:
                     else:
                         self.executor.execute(action)
                         self._expected_pointer = self._safe_pointer()
-                        self._event(result, "executed", "", action)
+                        risk, _reasons = self.guard.score(action)
+                        self._event(result, "executed", f"risk={risk}", action)
                     result.executed.append(action.describe())
                     self.history.append(action.describe())
                     seen.append(action.describe())
