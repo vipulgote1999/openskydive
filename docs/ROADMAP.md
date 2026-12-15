@@ -95,6 +95,12 @@ Guard now also flags (risky = confirm-or-deny): typed shell verbs
 transfer-verb combinations. Plain URL typing stays allowed; blocked
 patterns still take precedence. Commit af09276 + this docs update.
 
+## Loop 8 — live X11 benchmark suite (done, ongoing cycle)
+
+`scripts/benchmark.py --live`: scored real-desktop tasks (PNG capture,
+two typed echo proofs into xterm, capture-after-typing) — ALL PASS
+under Xvfb, recorded in docs/BENCHMARKS.md.
+
 ## Permanently out of scope (unchanged)
 
 macOS/Windows, proprietary OpenAI code/models/benchmark claims,

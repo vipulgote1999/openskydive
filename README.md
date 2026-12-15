@@ -119,6 +119,7 @@ or retained by OpenSkydive.
 
 ```bash
 make benchmark   # local task+latency suite (synthetic/mock; recorded in docs/BENCHMARKS.md)
+python3 scripts/benchmark.py --live   # real X11 desktop tasks (DISPLAY + xdotool/scrot/xterm)
 ```
 
 Local regression harness only — not an OSWorld/GPT-class claim (see SPEC F14).
