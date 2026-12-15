@@ -124,14 +124,15 @@ def _write_events_json(path, results) -> None:
     p = Path(path)
     p.parent.mkdir(parents=True, exist_ok=True)
     with p.open("w") as fh:
-        for result in results:
+        for idx, result in enumerate(results):
             if result is None:
                 continue
             for ev in result.events:
                 fh.write(json.dumps({
                     "kind": ev.kind, "text": ev.text, "action": ev.action,
                     "ts": ev.ts, "instruction": result.instruction,
-                    "input_mode": result.input_mode}) + "\n")
+                    "input_mode": result.input_mode,
+                    "result_index": idx}) + "\n")
 
 
 def _run_voice_stream(session, stream, global_esc: bool = True):
