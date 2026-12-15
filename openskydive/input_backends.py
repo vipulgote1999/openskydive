@@ -144,6 +144,7 @@ class WaylandInputBackend:
                 "OpenSkydive does not bypass compositor security.")
         self.tool = next((t for t in ("ydotool", "wtype") if shutil.which(t)), None)
         self._vk = None
+        self._ptr = None
         if self.tool is None:
             # Pure-Python virtual-keyboard fallback (no external binary);
             # connects lazily on first use and needs libxkbcommon then.
@@ -155,10 +156,19 @@ class WaylandInputBackend:
             self._vk = WlVirtualKeyboardClient()
         return self._vk
 
+    def _pointer(self):
+        if self._ptr is None:
+            from .wlpointer import WlVirtualPointerClient
+            self._ptr = WlVirtualPointerClient()
+        return self._ptr
+
     def close(self) -> None:
         if self._vk is not None:
             self._vk.close()
             self._vk = None
+        if self._ptr is not None:
+            self._ptr.close()
+            self._ptr = None
 
     def _ydotool(self, *args, stdin_text=None):
         _run(["ydotool", *args], stdin_text=stdin_text)
@@ -167,23 +177,34 @@ class WaylandInputBackend:
         if self.tool == "ydotool":
             self._ydotool("mousemove", "-x", str(x), "-y", str(y))
         else:
-            raise BackendUnavailable(
-                f"{self.tool} cannot move the pointer (keyboard-capable "
-                "backends only; use ydotool for pointer input).")
+            self._pointer().motion_to(x, y)
     def click(self, x, y):
-        self.move(x, y); self._ydotool("click", "0xC0")
+        if self.tool == "ydotool":
+            self.move(x, y); self._ydotool("click", "0xC0")
+        else:
+            self._pointer().click_at(x, y)
     def double_click(self, x, y):
-        self.move(x, y); self._ydotool("click", "0xC0", "0xC0")
+        if self.tool == "ydotool":
+            self.move(x, y); self._ydotool("click", "0xC0", "0xC0")
+        else:
+            self._pointer().click_at(x, y, count=2)
     def right_click(self, x, y):
-        self.move(x, y); self._ydotool("click", "0xC1")
+        if self.tool == "ydotool":
+            self.move(x, y); self._ydotool("click", "0xC1")
+        else:
+            from .wlpointer import BTN_RIGHT
+            self._pointer().click_at(x, y, button=BTN_RIGHT)
     def drag(self, x1, y1, x2, y2):
-        self.move(x1, y1)
-        self._ydotool("mousedown", "0xC0"); self.move(x2, y2); self._ydotool("mouseup", "0xC0")
+        if self.tool == "ydotool":
+            self.move(x1, y1)
+            self._ydotool("mousedown", "0xC0"); self.move(x2, y2); self._ydotool("mouseup", "0xC0")
+        else:
+            self._pointer().drag(x1, y1, x2, y2)
     def scroll(self, direction, amount=3, x=None, y=None):
-        if self.tool != "ydotool":
-            raise BackendUnavailable(
-                f"{self.tool} cannot scroll; use ydotool for pointer input.")
-        self._ydotool("click", "0xC4" if direction == "up" else "0xC5")
+        if self.tool == "ydotool":
+            self._ydotool("click", "0xC4" if direction == "up" else "0xC5")
+        else:
+            self._pointer().scroll(direction, amount)
     def type_text(self, text):
         if self.tool == "wlvirtual":
             self._virtual().type_text(text)
