@@ -284,5 +284,19 @@ class TestLiveWlPointerDragScroll(unittest.TestCase):
             foot.terminate()
 
 
+@unittest.skipUnless(
+    os.environ.get("OPENSKYDIVE_LIVE_PORTAL") == "1"
+    and os.environ.get("WAYLAND_DISPLAY"),
+    "needs portal live wrapper (dbus+sway+pipewire+wireplumber+portal-wlr backend)")
+class TestLivePortalCapture(unittest.TestCase):
+    def test_portal_frame_source_captures_png(self):
+        from openskydive.portal import PortalFrameSource
+
+        src = PortalFrameSource(capture_timeout=25)
+        frame = src.grab(0)
+        self.assertTrue(frame.encoded.startswith(b"\x89PNG\r\n\x1a\n"))
+        self.assertEqual((frame.width, frame.height), (1280, 720))
+
+
 if __name__ == "__main__":
     unittest.main()
