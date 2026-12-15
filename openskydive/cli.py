@@ -23,7 +23,10 @@ from .safety import (
     SafetyGuard, allowing_confirmer, denying_confirmer, interactive_confirmer,
 )
 from .session import AgentSession, EscEscDetector, SessionConfig
-from .voice import resolve_speech_input, resolve_speech_output
+from .voice import (
+    is_actionable_partial, resolve_speech_input, resolve_speech_output,
+    resolve_speech_stream,
+)
 
 
 def build_session(args):
@@ -105,6 +108,44 @@ def _run_instruction(session, instruction: str, mode: str, global_esc: bool = Tr
             watcher.stop_watching()
         if grabber is not None:
             grabber.stop_watching()
+
+
+def _run_voice_stream(session, stream, global_esc: bool = True):
+    """Early action (F3): as soon as a partial transcript is actionable,
+    execute ONE step (max_steps=1 lookahead); when the stream ends,
+    continue with the final transcript via the normal closed loop.
+    Returns (partial_result, final_result); either may be None."""
+    partial_result = None
+    final_result = None
+    acted = False
+    used_partial = ""
+    stream.start()
+    try:
+        while True:
+            partial = stream.next_partial(timeout=30)
+            if partial is None:
+                break
+            if not acted and is_actionable_partial(partial):
+                acted = True
+                used_partial = partial
+                saved = session.config.max_steps
+                session.config.max_steps = 1
+                try:
+                    partial_result = _run_instruction(
+                        session, partial, "voice-partial", global_esc)
+                finally:
+                    session.config.max_steps = saved
+                _print_result(partial_result)
+    finally:
+        stream.close()
+    final = stream.last_partial or used_partial
+    if final and final != used_partial:
+        final_result = _run_instruction(session, final, "voice", global_esc)
+        _print_result(final_result)
+    elif final and not acted:
+        final_result = _run_instruction(session, final, "voice", global_esc)
+        _print_result(final_result)
+    return partial_result, final_result
 
 
 def run_demo(args) -> int:
@@ -210,6 +251,9 @@ def main(argv=None) -> int:
     p.add_argument("--global-esc", action=argparse.BooleanOptionalAction, default=True,
                    help="global unfocused Esc-Esc stop via X11 root grab (default on; "
                         "best-effort, needs DISPLAY)")
+    p.add_argument("--voice-stream", action="store_true",
+                   help="streaming STT (OPENSKYDIVE_STT_STREAM_CMD): "
+                        "act on the first actionable partial, then continue on the final")
     p.add_argument("--voice", action="store_true",
                    help="take the instruction from speech input (OPENSKYDIVE_STT_CMD)")
     p.add_argument("--auto-confirm-risky", action="store_true",
@@ -231,6 +275,15 @@ def main(argv=None) -> int:
         return 2
     for n in notices:
         print(f"({n})")
+
+    if args.voice_stream:
+        stream, note = resolve_speech_stream()
+        print(f"(voice stream: {note})")
+        if stream is None:
+            return 2
+        partial_result, final_result = _run_voice_stream(
+            session, stream, args.global_esc)
+        return 0 if any(r and r.executed for r in (partial_result, final_result)) else 1
 
     if args.instruction or args.voice:
         instruction, mode = args.instruction or "", "text"

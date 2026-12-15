@@ -11,10 +11,13 @@ never recorded or retained by OpenSkydive (F12).
 from __future__ import annotations
 
 import os
+import queue
+import re
 import shlex
 import shutil
 import subprocess
 import tempfile
+import threading
 
 
 class NullSpeechOutput:
@@ -153,3 +156,91 @@ def resolve_speech_input():
             return CommandSpeechInput(argv), f"speech input via OPENSKYDIVE_STT_CMD ({argv[0]})"
     return NullSpeechInput(), ("speech input unavailable (set OPENSKYDIVE_STT_CMD "
                                "to your STT command, e.g. whisper-cli); text input still works")
+
+
+_ACTIONABLE_RE = re.compile(
+    r"\b(open|click|type|write|send|delete|circle|highlight|show|close|launch|press|scroll)\b",
+    re.I)
+
+
+def is_actionable_partial(text: str) -> bool:
+    """True when a partial transcript already contains an action verb
+    strong enough to start the first step (F3 early action)."""
+    return bool(text and _ACTIONABLE_RE.search(text))
+
+
+class StreamingSpeechInput:
+    """External STT command streaming partial transcripts on stdout,
+    one per line. A reader thread queues partials as they arrive so
+    the session can act on an actionable partial before the final
+    transcript exists. Audio handling stays in the external command;
+    OpenSkydive itself records/retains no audio here either."""
+
+    name = "streaming-stt"
+
+    def __init__(self, argv: list[str]):
+        self.argv = argv
+        self._queue: queue.Queue = queue.Queue()
+        self._proc = None
+        self._thread = None
+        self.partials: list[str] = []
+        self.error: str | None = None
+
+    def start(self) -> bool:
+        try:
+            self._proc = subprocess.Popen(
+                self.argv, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                text=True, bufsize=1)
+        except Exception as exc:
+            self.error = str(exc)
+            return False
+        self._thread = threading.Thread(target=self._reader, daemon=True,
+                                        name="openskydive-stt-stream")
+        self._thread.start()
+        return True
+
+    def _reader(self) -> None:
+        try:
+            for line in self._proc.stdout:
+                text = line.strip()
+                if text:
+                    self.partials.append(text)
+                    self._queue.put(text)
+        except Exception as exc:
+            self.error = str(exc)
+        finally:
+            self._queue.put(None)  # EOF sentinel
+
+    def next_partial(self, timeout: float = 30.0) -> str | None:
+        try:
+            return self._queue.get(timeout=timeout)
+        except queue.Empty:
+            return None
+
+    @property
+    def last_partial(self) -> str | None:
+        return self.partials[-1] if self.partials else None
+
+    def close(self) -> None:
+        if self._proc is not None and self._proc.poll() is None:
+            try:
+                self._proc.terminate()
+            except Exception:
+                pass
+        if self._thread is not None:
+            self._thread.join(timeout=2.0)
+
+
+def resolve_speech_stream():
+    cmd = os.environ.get("OPENSKYDIVE_STT_STREAM_CMD", "").strip()
+    if cmd:
+        try:
+            argv = shlex.split(cmd)
+        except ValueError:
+            argv = []
+        if argv:
+            return StreamingSpeechInput(argv), (
+                f"streaming speech via OPENSKYDIVE_STT_STREAM_CMD ({argv[0]}); "
+                "one partial transcript per stdout line")
+    return None, ("streaming speech unavailable (set OPENSKYDIVE_STT_STREAM_CMD "
+                  "to a command printing partial transcripts line-by-line)")
