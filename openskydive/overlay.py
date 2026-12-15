@@ -1,0 +1,112 @@
+"""On-screen overlay (Skydive parity F5/F6/F7): annotations, on-screen
+text, and a stop button — drawn over the desktop where a display allows,
+recorded as events headless."""
+from __future__ import annotations
+
+import os
+import threading
+
+from .frames import BackendUnavailable
+
+
+class HeadlessOverlay:
+    name = "headless"
+
+    def __init__(self, echo: bool = False):
+        self.events: list[dict] = []
+        self.echo = echo
+        self._lock = threading.Lock()
+
+    def _emit(self, kind: str, **data) -> None:
+        with self._lock:
+            self.events.append({"kind": kind, **data})
+        if self.echo:
+            print(f"[overlay:{kind}] {data}")
+
+    def show_text(self, text: str) -> None:
+        self._emit("overlay_text", text=text)
+
+    def annotate(self, x: int, y: int, radius: int = 28, label: str = "") -> None:
+        self._emit("annotate", x=x, y=y, radius=radius, label=label)
+
+    def close(self) -> None:
+        pass
+
+
+class TkOverlay:
+    """Transparent-ish always-on-top Tk window with canvas + STOP button.
+
+    Requires tkinter and an X11/Wayland-XWayland display; construction
+    fails with BackendUnavailable otherwise so callers can fall back.
+    """
+
+    name = "tk"
+
+    def __init__(self, on_stop=None, bg="#111827", fg="#f9fafb"):
+        try:
+            import tkinter as tk
+        except Exception as exc:
+            raise BackendUnavailable(f"tkinter unavailable: {exc}") from exc
+        if not os.environ.get("DISPLAY"):
+            raise BackendUnavailable("Tk overlay requires DISPLAY (X11/XWayland).")
+        self._tk = tk
+        self.on_stop = on_stop or (lambda: None)
+        self.bg, self.fg = bg, fg
+        self.root = tk.Tk()
+        self.root.title("OpenSkydive")
+        self.root.attributes("-topmost", True)
+        try:
+            self.root.attributes("-alpha", 0.92)
+        except Exception:
+            pass
+        self.canvas = tk.Canvas(self.root, width=640, height=120, bg=bg,
+                                highlightthickness=0)
+        self.canvas.pack()
+        stop = tk.Button(self.root, text="■ Stop OpenSkydive (Esc Esc)",
+                         command=self.on_stop, bg="#b91c1c", fg="white")
+        stop.pack(fill="x")
+        self._thread = threading.Thread(target=self.root.mainloop, daemon=True)
+        self._thread.start()
+
+    def _draw(self, fn) -> None:
+        try:
+            self.root.after(0, fn)
+        except Exception:
+            pass
+
+    def show_text(self, text: str) -> None:
+        def draw():
+            self.canvas.delete("all")
+            self.canvas.create_text(12, 24, anchor="nw", fill=self.fg,
+                                    text=text[:120], font=("TkDefaultFont", 13))
+        self._draw(draw)
+
+    def annotate(self, x: int, y: int, radius: int = 28, label: str = "") -> None:
+        def draw():
+            self.canvas.create_oval(x - radius, y - radius, x + radius, y + radius,
+                                    outline="#facc15", width=4)
+            if label:
+                self.canvas.create_text(x, y - radius - 10, fill="#facc15", text=label)
+        self._draw(draw)
+
+    def close(self) -> None:
+        try:
+            self.root.after(0, self.root.destroy)
+        except Exception:
+            pass
+
+
+def resolve_overlay(kind: str, on_stop=None):
+    kind = (kind or "auto").lower()
+    if kind == "headless":
+        return HeadlessOverlay(), "headless overlay (events only)"
+    if kind == "tk":
+        return TkOverlay(on_stop=on_stop), "tk overlay window"
+    if kind == "auto":
+        if os.environ.get("DISPLAY"):
+            try:
+                return TkOverlay(on_stop=on_stop), "tk overlay window"
+            except BackendUnavailable as exc:
+                return HeadlessOverlay(), f"headless overlay fallback: {exc}"
+        return HeadlessOverlay(), "headless overlay (no DISPLAY)"
+    raise BackendUnavailable(f"unknown overlay: {kind!r}")
