@@ -68,6 +68,7 @@ def build_session(args):
         takeover_pause_timeout=args.takeover_timeout,
         max_seconds=args.max_seconds,
         provider_timeout_s=args.provider_timeout_s,
+        announce_actions=args.announce,
     )
     session = AgentSession(frame_source, input_backend, provider,
                            guard=SafetyGuard(confirmer), overlay=overlay,
@@ -321,6 +322,8 @@ def main(argv=None) -> int:
                    help="per-instruction wall-clock budget; stops with reason 'deadline'")
     p.add_argument("--provider-timeout-s", type=float, default=None,
                    help="per-plan-call timeout; stops with reason 'provider-timeout' if a backend hangs")
+    p.add_argument("--announce", action="store_true",
+                   help="speak each executed action (hands-free; needs a TTS tool, else text-only events)")
     p.add_argument("--events-json", default=None,
                    help="opt-in: write text/timing event records (JSONL, no frames) to this file")
     args = p.parse_args(argv)

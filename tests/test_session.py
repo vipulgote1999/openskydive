@@ -111,6 +111,42 @@ class TestSession(unittest.TestCase):
         self.assertEqual(r.executed, [])
         self.assertLess(elapsed, 1.5)
 
+    def test_announce_actions_speaks_executed(self):
+        spoken = []
+
+        class FakeTTS:
+            def speak(self, text):
+                spoken.append(text)
+                return True
+
+        session = AgentSession(
+            SyntheticFrameSource(320, 200), SyntheticInputBackend(),
+            MockProvider(), guard=SafetyGuard(), overlay=HeadlessOverlay(),
+            speech_output=FakeTTS(),
+            config=SessionConfig(fps=50, frame_wait_timeout=0.1,
+                                 announce_actions=True))
+        r = session.run_instruction("click at 42,77")
+        self.assertTrue(r.executed)
+        self.assertTrue(any("click" in s for s in spoken), spoken)
+        self.assertTrue(any(e.kind == "speak" for e in r.events))
+
+    def test_announce_off_by_default(self):
+        spoken = []
+
+        class FakeTTS:
+            def speak(self, text):
+                spoken.append(text)
+                return True
+
+        session = AgentSession(
+            SyntheticFrameSource(320, 200), SyntheticInputBackend(),
+            MockProvider(), guard=SafetyGuard(), overlay=HeadlessOverlay(),
+            speech_output=FakeTTS(),
+            config=SessionConfig(fps=50, frame_wait_timeout=0.1))
+        r = session.run_instruction("click at 42,77")
+        self.assertTrue(r.executed)
+        self.assertEqual(spoken, [])
+
     def test_voice_mode_recorded(self):
         s, _ = make_session()
         r = s.run_instruction("click at 42,77", input_mode="voice")

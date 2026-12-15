@@ -53,6 +53,7 @@ class SessionConfig:
     frame_wait_timeout: float = 0.5     # max wait for the feed to advance per step
     max_seconds: float | None = None    # per-instruction wall-clock budget
     provider_timeout_s: float | None = None  # per-plan-call hang budget
+    announce_actions: bool = False           # speak each executed action
 
 
 class EscEscDetector:
@@ -304,6 +305,8 @@ class AgentSession:
                     result.executed.append(action.describe())
                     self.history.append(action.describe())
                     seen.append(action.describe())
+                    if self.config.announce_actions and action.kind != "speak":
+                        self._speak(result, action.describe())
                 pump = getattr(self.overlay, "pump", None)
                 if pump is not None:
                     try:

@@ -88,7 +88,8 @@ class TestCli(unittest.TestCase):
                 model=None, base_url=None, auto_confirm_risky=False,
                 fps=50, cursor_speed=4.0, retain_frames=False,
                 output_dir="frames", takeover_timeout=0.15, max_seconds=None,
-                global_esc=False, events_json=path, provider_timeout_s=None)
+                global_esc=False, events_json=path, provider_timeout_s=None,
+                announce=False)
             session, speech_input, _ = cli.build_session(args)
             out = io.StringIO()
             with patch("builtins.input",
@@ -108,6 +109,14 @@ class TestCli(unittest.TestCase):
                             "--instruction", "click at 42,77"])
         self.assertEqual(code, 0)
         self.assertIn("executed click", out)
+
+    def test_announce_flag_smoke(self):
+        code, out, _ = run(["--display-backend", "synthetic",
+                            "--backend", "mock", "--announce",
+                            "--instruction", "click at 42,77"])
+        self.assertEqual(code, 0)
+        self.assertIn("executed click", out)
+        self.assertIn("speak", out)
 
     def test_openai_backend_without_key_is_clear_error(self):
         import os
