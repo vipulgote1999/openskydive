@@ -183,3 +183,23 @@ PASS circle-and-type: elapsed=0.061s step_median=26.39ms frames=3 executed=["ann
 PASS risky-denied: elapsed=0.029s step_median=22.26ms frames=2 executed=[] denied=["send_message text='hello from benchmark'"]
 ALL PASS: True
 ```
+
+## Loop 22 wlvirtual typing (recorded)
+
+Gated live test under headless sway (foot, no wtype on PATH):
+
+```
+test_wlvirtual_types_into_foot (tests.test_live_wayland.TestLiveWlVirtualTyping.test_wlvirtual_types_into_foot) ... warn: wayland.c:1854: compositor does not implement the xdg-toplevel-icon protocol
+/data/data/com.termux/files/home/openskydive/tests/test_live_wayland.py:138: ResourceWarning: unclosed file <_io.TextIOWrapper name='/data/data/com.termux/files/usr/tmp/tmpo53rt0rl/proof.txt' mode='r' encoding='utf-8'>
+  and open(proof).read().strip() == "wlvirtual-live"):
+ResourceWarning: Enable tracemalloc to get the object allocation traceback
+/data/data/com.termux/files/usr/lib/python3.13/subprocess.py:1140: ResourceWarning: subprocess 5934 is still running
+  _warn("subprocess %s is still running" % self.pid,
+ResourceWarning: Enable tracemalloc to get the object allocation traceback
+ok
+
+----------------------------------------------------------------------
+Ran 1 test in 8.450s
+
+OK
+```

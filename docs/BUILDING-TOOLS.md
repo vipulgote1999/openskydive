@@ -50,3 +50,12 @@ is permission-denied in Termux.
 `pkg install gtk-layer-shell` from the Termux x11 repo (no patches
 needed); OpenSkydive loads libgtk-layer-shell via ctypes at runtime
 and falls back to notify-send/headless when absent.
+
+## wlvirtual (built-in fallback)
+
+No external binary needed: OpenSkydive's pure-Python Wayland
+virtual-keyboard client (openskydive/wlvirtual.py) generates its
+keymap at runtime via libxkbcommon + xkb rules data (evdev/pc105/us)
+and speaks zwp_virtual_keyboard_v1 directly. WaylandInputBackend
+preference: ydotool > wtype > wlvirtual. Needs a compositor permitting
+virtual keyboards (e.g. wlroots/sway); pointer input still needs ydotool.

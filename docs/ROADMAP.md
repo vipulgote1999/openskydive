@@ -198,6 +198,15 @@ check() categories (blocked=100 … plain=0); executed-action events
 record `risk=<score>` (visible in demo output and `--events-json`).
 ML classifiers remain not-done.
 
+## Loop 22 — pure-Python wlvirtual fallback (done, ongoing cycle)
+
+Wayland typing now works with no external input binary: a direct
+zwp_virtual_keyboard_v1 client (generated xkb keymap via
+libxkbcommon, raw evdev keycodes — live-proven typing into foot
+under headless sway). Backend preference: ydotool > wtype >
+wlvirtual; pointer input still needs ydotool. Recorded in
+BENCHMARKS.
+
 ## Permanently out of scope (unchanged)
 
 macOS/Windows, proprietary OpenAI code/models/benchmark claims,
