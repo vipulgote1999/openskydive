@@ -59,3 +59,12 @@ keymap at runtime via libxkbcommon + xkb rules data (evdev/pc105/us)
 and speaks zwp_virtual_keyboard_v1 directly. WaylandInputBackend
 preference: ydotool > wtype > wlvirtual. Needs a compositor permitting
 virtual keyboards (e.g. wlroots/sway); pointer input still needs ydotool.
+
+## wlpointer (built-in pointer fallback)
+
+No external binary needed: OpenSkydive's pure-Python
+zwlr_virtual_pointer_v1 client (openskydive/wlpointer.py) speaks the
+Wayland wire protocol directly over the compositor socket (relative
+motion from a tracked position starting at the output centre,
+640x360 by default). WaylandInputBackend preference: ydotool >
+wtype+wlpointer > wlvirtual+wlpointer.

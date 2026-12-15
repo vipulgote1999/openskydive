@@ -207,6 +207,15 @@ under headless sway). Backend preference: ydotool > wtype >
 wlvirtual; pointer input still needs ydotool. Recorded in
 BENCHMARKS.
 
+## Loop 23 — pure-Python virtual pointer (done, ongoing cycle)
+
+Wayland pointer input now works with no external binary: a
+direct zwlr_virtual_pointer_v1 client (relative motion from a
+tracked position, button/axis events) backs the input backend
+whenever ydotool is absent. Live-verified by click focus-transfer
+between two foot windows under headless sway; recorded in
+BENCHMARKS.
+
 ## Permanently out of scope (unchanged)
 
 macOS/Windows, proprietary OpenAI code/models/benchmark claims,

@@ -203,3 +203,27 @@ Ran 1 test in 8.450s
 
 OK
 ```
+
+## Loop 23 wlpointer focus-click (recorded)
+
+Gated live test under headless sway (two foot windows, click transfers focus):
+
+```
+test_pointer_click_transfers_focus (tests.test_live_wayland.TestLiveWlPointerClickFocus.test_pointer_click_transfers_focus) ... warn: wayland.c:1854: compositor does not implement the xdg-toplevel-icon protocol
+warn: wayland.c:1854: compositor does not implement the xdg-toplevel-icon protocol
+ err: render.c:4370: TIOCSWINSZ: Bad file descriptor
+warn: warn: terminal.c:2034: slave exited with signal 1 (Hangup)
+terminal.c:2034: slave exited with signal 1 (Hangup)
+/data/data/com.termux/files/usr/lib/python3.13/subprocess.py:1140: ResourceWarning: subprocess 11645 is still running
+  _warn("subprocess %s is still running" % self.pid,
+ResourceWarning: Enable tracemalloc to get the object allocation traceback
+/data/data/com.termux/files/usr/lib/python3.13/subprocess.py:1140: ResourceWarning: subprocess 11824 is still running
+  _warn("subprocess %s is still running" % self.pid,
+ResourceWarning: Enable tracemalloc to get the object allocation traceback
+ok
+
+----------------------------------------------------------------------
+Ran 1 test in 7.387s
+
+OK
+```
