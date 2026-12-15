@@ -241,6 +241,15 @@ Landed `scripts/portal_probe.py` (gdbus, no PyGObject) so the probe
 is reproducible anywhere; portal capture remains evidence-blocked
 here, grim remains the wlroots capture route. Recorded in BENCHMARKS.
 
+## Loop 26 — drag approach investigated (evidence-blocked, improvement landed)
+
+Incremental titlebar approach + settle dwell (debug script against
+repo client, default sway config) still does not engage a drag
+Grab: floating window rect unchanged. `drag()` now approaches the
+grab point in <=40px steps with a 0.2s settle before pressing
+(more physical pointer behaviour generally); the gated drag test
+remains behind OPENSKYDIVE_LIVE_WLPOINTER_DRAG=1.
+
 ## Permanently out of scope (unchanged)
 
 macOS/Windows, proprietary OpenAI code/models/benchmark claims,
