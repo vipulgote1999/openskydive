@@ -361,6 +361,14 @@ window move under headless sway via `WaylandInputBackend().drag()`.
 Pointer-grab drag remains gated/evidence-blocked; IPC move is the
 proven sway path.
 
+## Loop 38 — Dexter probe + live session benchmark (done, ongoing cycle)
+
+`--backend dexter` now fails fast at resolve time when its WS
+server is unreachable (clear ProviderError; cmd-transport and
+injected transports skip the probe). The local benchmark gained
+`--live-session`: a full portal perceive→act→perceive session
+loop with recorded step latency (see BENCHMARKS).
+
 ## Permanently out of scope (unchanged)
 
 macOS/Windows, proprietary OpenAI code/models/benchmark claims,

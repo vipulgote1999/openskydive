@@ -446,3 +446,15 @@ Ran 1 test in 5.366s
 OK
 warn: terminal.c:2034: slave exited with signal 1 (Hangup)
 ```
+
+## Loop 38 dexter probe + live session benchmark (recorded)
+
+Live session benchmark under headless sway (portal perceive -> wlvirtual act -> portal re-perceive, recorded step latency):
+
+```
+warn: wayland.c:1854: compositor does not implement the xdg-toplevel-icon protocol
+OpenSkydive LIVE session benchmark (live-session)
+PASS portal-session-loop: elapsed=7.049s step_median=4669.85ms frames=2 executed=["type text='echo portal-bench > /data/data/com.termux/files/usr/tmp/tmp3b9aij7_/proof.txt\\n'"]
+ALL PASS: True
+warn: terminal.c:2034: slave exited with signal 1 (Hangup)
+```
