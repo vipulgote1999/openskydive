@@ -122,11 +122,14 @@ class SyntheticInputBackend:
 
     name = "synthetic"
 
-    def __init__(self, width: int = 320, height: int = 200):
+    def __init__(self, width: int = 320, height: int = 200, windows=None):
         self.width, self.height = width, height
         self.pointer = (width // 2, height // 2)
         self.executed: list[Action] = []
         self.user_moved = False
+        # Optional fake-window fixture for tests: list of {"id","title"}
+        # dicts (or plain title strings). Empty by default.
+        self.windows = list(windows or [])
 
     def _record(self, action: Action) -> None:
         self.executed.append(action)
@@ -149,6 +152,18 @@ class SyntheticInputBackend:
     def delete_file(self, target):
         # Synthetic only: records intent, touches nothing on disk.
         self._record(Action("delete_file", {"target": target}, self.name))
+    def activate_window(self, title):
+        self._record(Action("activate_window", {"title": str(title)}, self.name))
+
+    def list_windows(self):
+        out = []
+        for w in self.windows:
+            if isinstance(w, dict):
+                out.append({"id": str(w.get("id", "")),
+                            "title": str(w.get("title", ""))})
+            else:
+                out.append({"id": str(w), "title": str(w)})
+        return out
 
     def get_pointer(self):
         return self.pointer
@@ -268,6 +283,50 @@ class X11InputBackend:
                                check=True)
             except Exception:
                 pass
+
+    def list_windows(self) -> list[dict]:
+        """Visible windows as {"id", "title"} dicts (stable X11 ids,
+        better handles than titles alone). Per-window getwindowname
+        failures (window closed mid-enumeration, untitled windows)
+        skip that entry — never raise."""
+        try:
+            r = subprocess.run(
+                ["xdotool", "search", "--onlyvisible", "--name", ".*"],
+                capture_output=True, text=True, timeout=10,
+                stdin=subprocess.DEVNULL)
+            if r.returncode != 0:
+                return []
+            ids = [ln.strip() for ln in r.stdout.splitlines() if ln.strip()]
+        except Exception:
+            return []
+        out = []
+        for wid in ids:
+            try:
+                nr = subprocess.run(
+                    ["xdotool", "getwindowname", str(wid)],
+                    capture_output=True, text=True, timeout=10,
+                    stdin=subprocess.DEVNULL)
+                title = nr.stdout.strip() if nr.returncode == 0 else ""
+            except Exception:
+                continue
+            if title:
+                out.append({"id": str(wid), "title": title})
+        return out
+
+    def activate_window(self, title):
+        """Fuzzy title match: first visible window whose title
+        contains `title` (case-insensitive substring) is activated
+        and remembered as the expected (keyboard-focus) window."""
+        needle = str(title or "").strip().lower()
+        if not needle:
+            raise BackendUnavailable("activate_window needs a window title.")
+        for w in self.list_windows():
+            if needle in w["title"].lower():
+                self._activate_window(w["id"])
+                self._expected_window = w["id"]
+                return w["id"]
+        raise BackendUnavailable(
+            f"no visible window title matches {title!r}")
 
     def _focus_new_window(self, before, attempts: int = 40) -> bool:
         """Poll for a window that appeared after launch and activate
@@ -485,6 +544,16 @@ class WaylandInputBackend:
             "the user must perform it.")
     def get_pointer(self):
         return None  # no portable Wayland pointer query; takeover via portal events
+    def list_windows(self):
+        # No portable Wayland window enumeration (compositor-specific
+        # IPC only, e.g. sway get_tree) — unsupported, like delete_file.
+        raise BackendUnavailable(
+            "Wayland window listing is not supported: no portable "
+            "compositor-independent window enumeration API.")
+    def activate_window(self, title):
+        raise BackendUnavailable(
+            "Wayland window activation is not supported: no portable "
+            "compositor-independent window-focus API.")
 
 
 def resolve_input_backend(kind: str):
@@ -506,7 +575,8 @@ def resolve_input_backend(kind: str):
 
 _BASE_DELAY = {"move": 0.06, "click": 0.05, "double_click": 0.08,
                "right_click": 0.05, "drag": 0.12, "scroll": 0.04,
-               "type": 0.03, "key": 0.04, "open_app": 0.25}
+               "type": 0.03, "key": 0.04, "open_app": 0.25,
+               "activate_window": 0.08}
 
 
 class ActionPreempted(Exception):
@@ -555,6 +625,7 @@ class ActionExecutor:
         elif kind == "type": b.type_text(str(a.get("text", "")))
         elif kind == "key": b.press_key(tuple(a.get("keys", [])) or ("Return",))
         elif kind == "open_app": b.open_app(str(a.get("app", "")))
+        elif kind == "activate_window": b.activate_window(str(a.get("title", "")))
         elif kind == "send_message": b.send_message(str(a.get("text", "")))
         elif kind == "delete_file": b.delete_file(str(a.get("target", "")))
         elif kind in ("wait", "annotate", "overlay_text", "speak"):
