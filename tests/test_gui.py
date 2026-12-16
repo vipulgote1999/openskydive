@@ -274,6 +274,52 @@ class TestParseSpeed(unittest.TestCase):
                 parse_speed(bad)
 
 
+class TestGuiControllerMockBlocked(unittest.TestCase):
+    def test_mock_without_allow_is_blocked_before_any_run(self):
+        from types import SimpleNamespace
+        from openskydive.gui import GuiController, MOCK_BLOCKED_ERROR
+
+        session = StubSession()
+        session.provider = SimpleNamespace(name="mock")
+        session.allow_mock = False
+        ctl = GuiController(session)
+        self.assertFalse(ctl.submit("open Chrome and play a video"))
+        self.assertFalse(ctl.running)
+        self.assertEqual(session.ran, [])
+        self.assertEqual(ctl.last_error, MOCK_BLOCKED_ERROR)
+        self.assertIn("Open Settings", ctl.last_error)
+
+    def test_explicit_allow_mock_runs_but_summary_is_demo_unverified(self):
+        from types import SimpleNamespace
+        from openskydive.gui import (
+            GuiController, _result_summary, result_completion_failed,
+        )
+
+        from openskydive.session import SessionResult
+        session = StubSession()
+        session.provider = SimpleNamespace(name="mock")
+        session.allow_mock = True
+        session.run_instruction = lambda text, input_mode="text": SessionResult(
+            instruction=text, input_mode=input_mode, executed=["click x=10 y=20"])
+        ctl = GuiController(session)
+        self.assertTrue(ctl.submit("click at 10,20"))
+        ctl.pump()
+        self.assertEqual(ctl.last_result.executed, ["click x=10 y=20"])
+        summary = _result_summary(ctl.last_result, demo_mock=True)
+        self.assertIn("Demo/mock planner — not verified", summary)
+        self.assertNotIn("Done", summary)
+        self.assertIn("Simulated", summary)
+        # Failed action with zero executed is not Done either.
+        blocked = SimpleNamespace(
+            executed=[], denied=[], blocked=["open_app chrome"],
+            would_execute=[], stopped_by=None,
+            events=[SimpleNamespace(kind="action-failed", text="boom"),
+                    SimpleNamespace(kind="planner-done", text="")])
+        self.assertTrue(result_completion_failed(blocked))
+        self.assertTrue(
+            _result_summary(blocked).startswith("Blocked ("))
+
+
 class TestGuiController(unittest.TestCase):
     def test_submit_runs_instruction_and_clears_running(self):
         session = StubSession()

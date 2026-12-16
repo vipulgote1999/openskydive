@@ -14,11 +14,86 @@ live-tested under Xvfb (tests/test_live_x11.py, gated on tkinter).
 """
 from __future__ import annotations
 
+import logging
 import math
 import os
 import threading
+import time
+import traceback
 
+from . import logging_utils as _logging_utils
 from .frames import BackendUnavailable
+
+
+def _logging_active() -> bool:
+    try:
+        return _logging_utils.get_logging_state() is not None
+    except Exception:
+        return False
+
+
+def _bodies_enabled() -> bool:
+    try:
+        return bool(_logging_utils.bodies_enabled())
+    except Exception:
+        return True
+
+
+def _safe_log_text(value) -> str:
+    try:
+        return _logging_utils.redact(str(value))
+    except Exception:
+        return "<unprintable>"
+
+
+def _log_ui(event: str, data: dict | None = None, *,
+            level: int = logging.INFO, component: str = "gui") -> None:
+    if not _logging_active():
+        return
+    try:
+        _logging_utils.log_event(
+            "ui", event, data or {}, level=level, component=component)
+    except Exception:
+        pass
+
+
+def _log_ui_exception(event: str, exc: BaseException, *,
+                      component: str = "gui", **fields) -> None:
+    if not _logging_active():
+        return
+    try:
+        _logging_utils.log_exception(
+            component, exc, event=event, **fields)
+    except Exception:
+        pass
+
+
+def _text_fields(text, key: str = "text") -> dict:
+    try:
+        length = len(text or "")
+    except Exception:
+        length = 0
+    fields = {f"{key}_chars": length}
+    if _bodies_enabled():
+        fields[key] = text
+    return fields
+
+
+def _provider_log_meta(provider) -> dict:
+    try:
+        name = str(getattr(provider, "name", "") or
+                   (type(provider).__name__ if provider is not None else ""))
+    except Exception:
+        name = ""
+    try:
+        model = getattr(provider, "model", None)
+    except Exception:
+        model = None
+    return {
+        "provider": name,
+        "is_mock": bool(provider_is_mock(provider)),
+        "model": str(model) if isinstance(model, str) else None,
+    }
 
 
 def parse_speed(value) -> float:
@@ -32,6 +107,58 @@ def parse_speed(value) -> float:
     return max(0.1, min(10.0, speed))
 
 
+MOCK_BLOCKED_ERROR = (
+    "No real planner configured. Open Settings and add an OpenCode Go API "
+    "key (default: DeepSeek V4.1 Flash 1214) or configure Dexter / an "
+    "OpenAI-compatible backend."
+)
+
+
+def provider_is_mock(provider) -> bool:
+    if provider is None:
+        return False
+    try:
+        name = str(getattr(provider, "name", "") or "").lower()
+    except Exception:
+        name = ""
+    if name == "mock":
+        return True
+    if bool(getattr(provider, "is_mock", False)
+            or getattr(provider, "demo", False)):
+        return True
+    if name in ("planned-hybrid", "hybrid", "fallback"):
+        children = []
+        for attr in ("llm", "realtime"):
+            child = getattr(provider, attr, None)
+            if child is not None:
+                children.append(child)
+        children.extend(getattr(provider, "providers", None) or [])
+        if children:
+            return all(
+                str(getattr(child, "name", "") or "").lower() == "mock"
+                for child in children)
+    return False
+
+
+def mock_explicitly_allowed(session) -> bool:
+    if getattr(session, "allow_mock", False) or getattr(
+            session, "mock_explicit", False):
+        return True
+    env = os.environ.get("OPENSKYDIVE_ALLOW_MOCK", "").strip().lower()
+    if env in ("1", "true", "on", "yes"):
+        return True
+    try:
+        return bool(getattr(session, "config", None)
+                    and getattr(session.config, "allow_mock", False))
+    except Exception:
+        return False
+
+
+def session_mock_blocked(session) -> bool:
+    provider = getattr(session, "provider", None)
+    return provider_is_mock(provider) and not mock_explicitly_allowed(session)
+
+
 class GuiController:
     """Headless logic behind ControlWindow: submit/stop/speed against
     any session-like object (run_instruction/stop/set_cursor_speed)."""
@@ -40,35 +167,90 @@ class GuiController:
         self.session = session
         self.running = False
         self.last_result = None
-        self._pending: str | None = None
+        self._pending: tuple[str, str] | None = None
+        _log_ui("controller_init", {
+            "session_type": type(session).__name__ if session is not None else None,
+            **_provider_log_meta(getattr(session, "provider", None)),
+            "allow_mock": mock_explicitly_allowed(session) if session is not None else False,
+        }, level=logging.DEBUG)
 
-    def submit(self, text) -> bool:
+    def submit(self, text, input_mode: str = "text") -> bool:
         """Queue an instruction. False when empty or already running."""
         text = (text or "").strip()
         if not text or self.running:
+            _log_ui("submit_rejected", {
+                "reason": "empty" if not text else "running",
+                "input_mode": input_mode,
+                **_text_fields(text),
+            }, level=logging.DEBUG)
             return False
-        self._pending = text
+        if session_mock_blocked(self.session):
+            self.last_error = MOCK_BLOCKED_ERROR
+            self.last_result = f"error: {MOCK_BLOCKED_ERROR}"
+            _log_ui("submit_rejected", {
+                "reason": "mock_blocked",
+                "mock_blocked": True,
+                "input_mode": input_mode,
+                "error": MOCK_BLOCKED_ERROR,
+                "allow_mock": mock_explicitly_allowed(self.session),
+                **_provider_log_meta(getattr(self.session, "provider", None)),
+                **_text_fields(text),
+            }, level=logging.WARNING)
+            return False
+        self.last_error = None
+        mode = input_mode if input_mode in ("text", "voice", "voice-audio",
+                                            "voice-partial") else "text"
+        self._pending = (text, mode)
         self.running = True
+        _log_ui("submit", {
+            "input_mode": mode,
+            "status": "queued",
+            **_text_fields(text),
+        })
         return True
 
-    def _execute(self, text: str) -> None:
+    def _execute(self, text: str, input_mode: str = "text") -> None:
+        started = time.perf_counter()
+        _log_ui("run_start", {
+            "input_mode": input_mode,
+            **_text_fields(text),
+        }, level=logging.DEBUG)
         try:
-            self.last_result = self.session.run_instruction(text)
+            try:
+                self.last_result = self.session.run_instruction(
+                    text, input_mode=input_mode)
+            except TypeError:
+                # Legacy session-like objects may accept only the text.
+                self.last_result = self.session.run_instruction(text)
         except Exception as exc:  # surfaced in the status line, never crashes the GUI
             self.last_result = f"error: {exc}"
+            _log_ui_exception("worker_exception", exc,
+                              input_mode=input_mode)
         finally:
             try:
                 _log_result(text, self.last_result)
             except Exception:
                 pass
+            _log_ui("run_finished", {
+                "input_mode": input_mode,
+                "duration_ms": round(
+                    (time.perf_counter() - started) * 1000.0, 3),
+                "has_error": isinstance(self.last_result, str) and
+                str(self.last_result).startswith("error:"),
+            }, level=logging.DEBUG)
             self.running = False
 
     def start_worker(self) -> bool:
         """Run the pending instruction on a daemon worker thread."""
         if self._pending is None:
             return False
-        text, self._pending = self._pending, None
-        threading.Thread(target=self._execute, args=(text,),
+        text, mode = self._pending
+        self._pending = None
+        _log_ui("worker_start", {
+            "input_mode": mode,
+            "thread": "openskydive-gui-run",
+        }, level=logging.DEBUG)
+        threading.Thread(target=self._execute, args=(text, mode),
                          daemon=True, name="openskydive-gui-run").start()
         return True
 
@@ -76,16 +258,35 @@ class GuiController:
         """Execute the pending instruction synchronously (test seam)."""
         if self._pending is None:
             return False
-        text, self._pending = self._pending, None
-        self._execute(text)
+        text, mode = self._pending
+        self._pending = None
+        _log_ui("pump", {"input_mode": mode}, level=logging.DEBUG)
+        self._execute(text, mode)
         return True
 
     def stop(self) -> None:
-        self.session.stop()
+        try:
+            self.session.stop()
+        except Exception as exc:
+            _log_ui_exception("stop_error", exc)
+            raise
+        _log_ui("stop", {"source": "controller", "status": "ok"})
 
     def set_speed(self, value) -> float:
-        speed = parse_speed(value)
-        self.session.set_cursor_speed(speed)
+        try:
+            speed = parse_speed(value)
+        except Exception as exc:
+            _log_ui("speed_rejected", {
+                "value": _safe_log_text(value),
+                "error": _safe_log_text(f"{type(exc).__name__}: {exc}"),
+            }, level=logging.WARNING)
+            raise
+        try:
+            self.session.set_cursor_speed(speed)
+        except Exception as exc:
+            _log_ui_exception("speed_error", exc, speed=speed)
+            raise
+        _log_ui("speed", {"speed": speed})
         return speed
 
 
@@ -103,7 +304,41 @@ def _error_detail(result) -> str | None:
     return None
 
 
-def _result_summary(result) -> str:
+_FAILURE_EVENT_KINDS = frozenset({
+    "action-failed", "blocked", "denied-risky", "guide-refused",
+    "provider-error", "error", "no-frame", "deadline", "repeat-limit",
+    "usage-limit", "provider-timeout",
+})
+
+
+def result_completion_failed(result) -> bool:
+    """True for a finished result that ran zero actions and failed/blocked.
+
+    Stops (stop/takeover/unverified/...) are reported separately; this is
+    specifically the misleading planner-done-after-failure case, e.g. an
+    action-failed event followed by planner-done with nothing executed.
+    """
+    if isinstance(result, str) or result is None:
+        return False
+    executed = getattr(result, "executed", None)
+    if executed is None or executed:
+        return False
+    if getattr(result, "stopped_by", None):
+        return False
+    if getattr(result, "would_execute", None):
+        return False
+    denied = getattr(result, "denied", None) or []
+    blocked = getattr(result, "blocked", None) or []
+    if denied or blocked:
+        return True
+    for ev in getattr(result, "events", None) or []:
+        kind = ev.get("kind") if isinstance(ev, dict) else getattr(ev, "kind", "")
+        if kind in _FAILURE_EVENT_KINDS:
+            return True
+    return False
+
+
+def _result_summary(result, *, demo_mock: bool = False) -> str:
     # Honest summary: never report a bare "Done" when nothing ran.
     # Surfaces stop reason, denied/blocked counts and the first
     # error event so a "Done (0 executed)" is explainable in the UI.
@@ -140,14 +375,45 @@ def _result_summary(result) -> str:
         err = _error_detail(result)
         if err:
             parts.append(err)
+    if result_completion_failed(result):
+        err = _error_detail(result)
+        if err and err not in parts:
+            parts.append(err)
+        prefix = "Blocked" if (blocked or "guide-refused" in str(err or "")) \
+            else "Not completed"
+        if demo_mock:
+            return (f"Demo/mock planner — not verified · "
+                    f"{prefix} ({' · '.join(parts)})")
+        return f"{prefix} ({' · '.join(parts)})"
+    if demo_mock:
+        return (f"Demo/mock planner — not verified · "
+                f"Simulated ({' · '.join(parts)})")
     return f"Done ({' · '.join(parts)})"
 
 
 def _log_result(instruction: str, result) -> None:
     """Append one diagnostic line per GUI run to stdout (the launcher
-    redirects stdout to app.log) with the full outcome."""
+    redirects stdout to app.log) with the full outcome, and emit the same
+    outcome as a structured ``ui``/``result`` log record."""
     if isinstance(result, str):
         print(f"[gui] {instruction!r} -> {result}", flush=True)
+        try:
+            if _logging_active():
+                bodies = _bodies_enabled()
+                data = {
+                    "result_type": "string",
+                    "status": "error",
+                    "error": (_safe_log_text(result) if bodies else None),
+                    "instruction_chars": len(instruction or ""),
+                    "result_chars": len(result),
+                }
+                if bodies:
+                    data["instruction"] = instruction
+                    data["result"] = result
+                _logging_utils.log_event("ui", "result", data,
+                                         level=logging.INFO, component="gui")
+        except Exception:
+            pass
         return
     events = [f"{getattr(e, 'kind', '')}:{getattr(e, 'text', '')}"
               for e in (getattr(result, "events", None) or [])
@@ -162,6 +428,51 @@ def _log_result(instruction: str, result) -> None:
           f"blocked={getattr(result, 'blocked', None)} "
           f"stopped_by={getattr(result, 'stopped_by', None)} "
           f"events={events}", flush=True)
+    try:
+        if _logging_active():
+            executed = list(getattr(result, "executed", None) or [])
+            denied = list(getattr(result, "denied", None) or [])
+            blocked = list(getattr(result, "blocked", None) or [])
+            would_execute = list(
+                getattr(result, "would_execute", None) or [])
+            stopped_by = getattr(result, "stopped_by", None)
+            verified = getattr(result, "verified", None)
+            reason = getattr(result, "verification_reason", None)
+            bodies = _bodies_enabled()
+            data = {
+                "result_type": type(result).__name__,
+                "status": "ok",
+                "instruction_chars": len(instruction or ""),
+                "executed": executed if bodies else len(executed),
+                "denied": denied if bodies else len(denied),
+                "blocked": blocked if bodies else len(blocked),
+                "would_execute": (would_execute if bodies
+                                  else len(would_execute)),
+                "executed_count": len(executed),
+                "denied_count": len(denied),
+                "blocked_count": len(blocked),
+                "stopped_by": stopped_by,
+                "verified": verified,
+                "verification_reason": (
+                    _safe_log_text(reason) if reason is not None else None),
+                "summary": _safe_log_text(_result_summary(result)),
+                "completion_failed": bool(result_completion_failed(result)),
+                "events": events if bodies else [
+                    getattr(e, "kind", "") for e in
+                    (getattr(result, "events", None) or [])
+                    if getattr(e, "kind", "") in
+                    ("provider-error", "action-failed", "error", "deadline",
+                     "provider-timeout", "repeat-limit", "usage-limit",
+                     "no-frame", "planner-done", "blocked", "denied-risky",
+                     "verify", "verify-error", "unverified")],
+                "event_count": len(getattr(result, "events", None) or []),
+            }
+            if bodies:
+                data["instruction"] = instruction
+            _logging_utils.log_event("ui", "result", data,
+                                     level=logging.INFO, component="gui")
+    except Exception:
+        pass
 
 
 def _make_root(tk, parent=None):
@@ -240,6 +551,38 @@ class ControlWindow:
         self._widget = None
         self._status_text = "● Ready"
         self.root = _make_root(tk, parent)
+        # Log Tk callback exceptions (previously only printed to stderr) while
+        # preserving the original traceback behavior.
+        try:
+            previous_report = getattr(
+                self.root, "report_callback_exception", None)
+
+            def _report(exc_type, exc_value, exc_tb):
+                if _logging_active():
+                    try:
+                        if isinstance(exc_value, BaseException):
+                            exc_obj = exc_value
+                        else:
+                            exc_obj = RuntimeError(
+                                f"{exc_type}: {exc_value}")
+                        _logging_utils.log_exception(
+                            "gui", exc_obj,
+                            event="tk_callback_exception")
+                    except Exception:
+                        pass
+                try:
+                    if callable(previous_report):
+                        return previous_report(exc_type, exc_value, exc_tb)
+                except Exception:
+                    pass
+                try:
+                    traceback.print_exception(exc_type, exc_value, exc_tb)
+                except Exception:
+                    pass
+
+            self.root.report_callback_exception = _report
+        except Exception:
+            pass
         if parent is None:
             # Standalone control panel must not disappear behind other
             # windows (user-reported: panel buried under terminal).
@@ -330,6 +673,8 @@ class ControlWindow:
         session = getattr(controller, "session", None)
         provider_obj = getattr(session, "provider", None)
         provider = getattr(provider_obj, "name", "?")
+        if provider_is_mock(provider_obj):
+            provider = "mock (offline demo)"
         backend = getattr(getattr(session, "input_backend", None), "name", "?")
         self._footer_base = f"{provider} · {backend}"
         if (getattr(provider_obj, "realtime", None) is None
@@ -340,6 +685,13 @@ class ControlWindow:
                                 font=("DejaVu Sans", 8), anchor="w")
         self._footer.place(x=22, y=214, width=496, height=14)
         self._update_footer()
+        _log_ui("window_init", {
+            "embedded": parent is not None,
+            "listen_mode": listen_mode,
+            "footer": _safe_log_text(self._footer_base),
+            **_provider_log_meta(provider_obj),
+            "backend": str(backend),
+        }, level=logging.DEBUG)
         self._was_running = False
         self._was_listening = False
         self._poll_scheduled = False
@@ -361,11 +713,25 @@ class ControlWindow:
         if session is None or getattr(session, "start_listening", None) is None:
             return
         try:
-            from .globalkey import start_listen_watcher
-            self._listen_watcher = start_listen_watcher(
+            from .gui_voice import start_listen_shortcut
+            watcher, status, reason = start_listen_shortcut(
                 session, mode=listen_mode)
-        except Exception:
+            self._listen_watcher = watcher
+            self._shortcut_status = status
+            self._shortcut_reason = reason
+            _log_ui("voice_shortcut", {
+                "listen_mode": listen_mode,
+                "status": status,
+                "reason": _safe_log_text(reason) if reason else None,
+            }, level=logging.DEBUG)
+            if reason:
+                print(f"[gui-voice] shortcut {status}: {reason}", flush=True)
+        except Exception as exc:
             self._listen_watcher = None
+            self._shortcut_status = "unavailable"
+            self._shortcut_reason = str(exc)
+            _log_ui_exception("voice_shortcut_error", exc,
+                              listen_mode=listen_mode)
         try:
             from .gui_voice import GuiVoiceListener
             self._voice_listener = GuiVoiceListener(
@@ -373,8 +739,14 @@ class ControlWindow:
                 busy=lambda: bool(getattr(self.controller, "running", False)),
                 log=lambda m: print(f"[gui-voice] {m}", flush=True))
             self._voice_listener.start()
+            _log_ui("voice_listener_start", {
+                "listen_mode": listen_mode,
+                "status": "started",
+            })
         except Exception as exc:
             self._voice_listener = None
+            _log_ui_exception("voice_listener_error", exc,
+                              listen_mode=listen_mode)
             try:
                 print(f"[gui-voice] listener unavailable: {exc}", flush=True)
             except Exception:
@@ -391,18 +763,41 @@ class ControlWindow:
     def _submit_voice_text(self, text: str) -> bool:
         """Tk-thread slot: put a spoken transcript in the entry and
         run it through the normal instruction flow (ignored while a
-        run is already active)."""
+        run is already active). Voice submissions preserve
+        input_mode="voice"."""
         if getattr(self.controller, "running", False):
+            _log_ui("voice_transcript", {
+                "submitted": False,
+                "reason": "busy",
+                "input_mode": "voice",
+                **_text_fields(text, key="transcript"),
+            }, level=logging.DEBUG)
             return False
         text = (text or "").strip()
         if not text:
+            _log_ui("voice_transcript", {
+                "submitted": False,
+                "reason": "empty",
+                "input_mode": "voice",
+                "transcript_chars": 0,
+            }, level=logging.DEBUG)
             return False
         try:
             self._entry.delete(0, "end")
             self._entry.insert(0, text)
         except Exception:
             pass
-        self._on_run()
+        self._pending_input_mode = "voice"
+        try:
+            self._on_run()
+        finally:
+            self._pending_input_mode = "text"
+        _log_ui("voice_transcript", {
+            "submitted": True,
+            "reason": None,
+            "input_mode": "voice",
+            **_text_fields(text, key="transcript"),
+        })
         return True
 
     def _update_footer(self) -> None:
@@ -475,12 +870,24 @@ class ControlWindow:
             pass
 
     def _on_run(self) -> None:
-        if self.controller.submit(self._entry.get()):
+        mode = getattr(self, "_pending_input_mode", "text") or "text"
+        self._pending_input_mode = "text"
+        try:
+            submitted = self.controller.submit(self._entry.get(),
+                                               input_mode=mode)
+        except TypeError:
+            submitted = self.controller.submit(self._entry.get())
+        if submitted:
             self._set_status("● Running…", "#FBBF24")
             self.controller.start_worker()
             self._was_running = True
             self._sync_widget()
             self._schedule_poll()
+        else:
+            err = getattr(self.controller, "last_error", None)
+            if err:
+                self._set_status(f"● {err}", self._DANGER)
+                self._sync_widget(busy=False)
 
     def _schedule_poll(self) -> None:
         if getattr(self, "_poll_scheduled", False):
@@ -522,9 +929,11 @@ class ControlWindow:
             # idle Ready state).
             self._was_running = False
             self._was_listening = False
+            is_mock = provider_is_mock(getattr(session, "provider", None))
             self._set_status(
-                "● " + _result_summary(self.controller.last_result),
-                "#34D399")
+                "● " + _result_summary(self.controller.last_result,
+                                       demo_mock=is_mock),
+                "#FBBF24" if is_mock else "#34D399")
         elif listening:
             self._was_listening = True
             self._set_status("● Listening…", "#FBBF24")
@@ -554,29 +963,43 @@ class ControlWindow:
         self.root.mainloop()
 
     def close(self) -> None:
+        watcher_stopped = False
+        listener_stopped = False
+        widget_closed = False
+        root_destroyed = False
         try:
             watcher = getattr(self, "_listen_watcher", None)
             if watcher is not None:
                 watcher.stop_watching()
-        except Exception:
-            pass
+                watcher_stopped = True
+        except Exception as exc:
+            _log_ui_exception("close_watcher_error", exc)
         try:
             listener = getattr(self, "_voice_listener", None)
             if listener is not None:
                 listener.stop()
-        except Exception:
-            pass
+                listener_stopped = True
+        except Exception as exc:
+            _log_ui_exception("close_listener_error", exc)
         widget = getattr(self, "_widget", None)
         if widget is not None:
             try:
                 widget.close()
-            except Exception:
-                pass
+                widget_closed = True
+            except Exception as exc:
+                _log_ui_exception("close_widget_error", exc)
             self._widget = None
         try:
             self.root.destroy()
-        except Exception:
-            pass
+            root_destroyed = True
+        except Exception as exc:
+            _log_ui_exception("close_root_error", exc)
+        _log_ui("close_cleanup", {
+            "watcher_stopped": watcher_stopped,
+            "listener_stopped": listener_stopped,
+            "widget_closed": widget_closed,
+            "root_destroyed": root_destroyed,
+        }, level=logging.DEBUG)
 
 
 def run_gui(session, parent=None, listen_mode=None):
@@ -588,7 +1011,22 @@ def run_gui(session, parent=None, listen_mode=None):
     kwargs = {"parent": parent}
     if parent is None and listen_mode:
         kwargs["listen_mode"] = listen_mode
-    window = ControlWindow(GuiController(session), **kwargs)
-    if parent is None:
-        window.mainloop()
+    _log_ui("run_start", {
+        "embedded": parent is not None,
+        "listen_mode": listen_mode if parent is None else None,
+        "session_type": type(session).__name__ if session is not None else None,
+        **_provider_log_meta(getattr(session, "provider", None)),
+    })
+    try:
+        window = ControlWindow(GuiController(session), **kwargs)
+        if parent is None:
+            window.mainloop()
+    except Exception as exc:
+        _log_ui_exception("run_error", exc,
+                          embedded=parent is not None)
+        raise
+    _log_ui("run_stop", {
+        "embedded": parent is not None,
+        "status": "ok",
+    })
     return window
