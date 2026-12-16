@@ -106,6 +106,23 @@ def _make_root(tk, parent=None):
     return tk.Tk()
 
 
+def _make_floating_widget(tk, root, parent):
+    """Persistent floating status widget for standalone mode only.
+
+    Embedded mode (parent is a host Toplevel or Frame) deliberately
+    gets None: the host owns the mainloop and placement, and a
+    separate borderless always-on-top toplevel would escape the
+    host's layout. Standalone (own Tk root) creates it as a child
+    Toplevel of that root. Best-effort: any failure -> None."""
+    if parent is not None:
+        return None
+    try:
+        from .widget import FloatingStatusWidget
+        return FloatingStatusWidget(root, tk=tk)
+    except Exception:
+        return None
+
+
 def _rounded_rect(canvas, x1, y1, x2, y2, r, **kw):
     """Canvas rounded-rectangle via a smoothed polygon (Tk has no
     native rounded rect widget)."""
@@ -122,7 +139,9 @@ class ControlWindow:
     (a host-app widget) to embed as a Toplevel — the host then owns
     the mainloop and lifecycle, we only own the widgets/status
     polling. Widget attribute names (_entry, _run_button,
-    _stop_button, _speed_var, _status) are the live-test seam."""
+    _stop_button, _speed_var, _status) are the live-test seam.
+    Standalone mode also drives a persistent FloatingStatusWidget
+    (_widget; None in embedded mode) from _poll_status."""
 
     _BG = "#0B1220"
     _PANEL = "#111827"
@@ -142,6 +161,8 @@ class ControlWindow:
             raise BackendUnavailable("GUI requires DISPLAY (X11/XWayland).")
         self._tk = tk
         self.controller = controller
+        self._widget = None
+        self._status_text = "● Ready"
         self.root = _make_root(tk, parent)
         if hasattr(self.root, "title"):
             self.root.title("OpenSkydive")
@@ -159,6 +180,9 @@ class ControlWindow:
         self.root.configure(bg=self._BG)
         if hasattr(self.root, "geometry"):
             self.root.geometry("540x248")
+        # Persistent floating status pill (standalone mode only;
+        # embedded mode gets None — see _make_floating_widget).
+        self._widget = _make_floating_widget(tk, self.root, parent)
         font = ("DejaVu Sans", 11)
         # Rounded panel backing (canvas lowered behind all widgets).
         panel = tk.Canvas(self.root, width=540, height=248,
@@ -228,46 +252,87 @@ class ControlWindow:
         self._was_listening = False
 
     # -- handlers (main thread only) ------------------------------------
+    def _set_status(self, text: str, fg: str) -> None:
+        self._status_text = text
+        self._status.config(text=text, fg=fg)
+
+    def _sync_widget(self, busy=None) -> None:
+        """Mirror panel status into the floating widget (no-op when
+        there is none: embedded mode / widget creation failed).
+        busy defaults to controller.running; the listening level is
+        only forwarded while running or while the displayed status
+        is Listening…, so a finished run's summary (which takes
+        precedence over the listening indicator) clears the pulse."""
+        widget = getattr(self, "_widget", None)
+        if widget is None:
+            return
+        controller = getattr(self, "controller", None)
+        session = getattr(controller, "session", None)
+        raw_level = getattr(session, "listening_level", None)
+        if busy is None:
+            busy = bool(getattr(controller, "running", False))
+        text = getattr(self, "_status_text", None)
+        if text is None:
+            cget = getattr(getattr(self, "_status", None), "cget", None)
+            if callable(cget):
+                try:
+                    text = cget("text")
+                except Exception:
+                    text = None
+            if not text:
+                text = ("● Listening…" if raw_level is not None
+                        else "● Running…" if busy else "● Ready")
+        level = raw_level if (busy or str(text).startswith("● Listening")) \
+            else None
+        try:
+            widget.set_status(text, busy=bool(busy), level=level)
+            widget.tick()
+        except Exception:
+            pass
+
     def _on_run(self) -> None:
         if self.controller.submit(self._entry.get()):
-            self._status.config(text="● Running…", fg="#FBBF24")
+            self._set_status("● Running…", "#FBBF24")
             self.controller.start_worker()
             self._was_running = True
+            self._sync_widget()
             self.root.after(100, self._poll_status)
 
     def _poll_status(self) -> None:
         session = getattr(self.controller, "session", None)
         listening = getattr(session, "listening_level", None) is not None
+        reschedule = False
         if self.controller.running:
             if listening:
                 self._was_listening = True
-                self._status.config(text="● Listening…", fg="#FBBF24")
+                self._set_status("● Listening…", "#FBBF24")
             elif getattr(self, "_was_listening", False):
                 self._was_listening = False
-                self._status.config(text="● Running…", fg="#FBBF24")
-            self.root.after(100, self._poll_status)
-            return
-        if self._was_running:
+                self._set_status("● Running…", "#FBBF24")
+            reschedule = True
+        elif self._was_running:
             # A finished run's summary takes precedence over the
             # listening indicator (and over the idle Ready state).
             self._was_running = False
             self._was_listening = False
-            self._status.config(
-                text="● " + _result_summary(self.controller.last_result),
-                fg="#34D399")
-            return
-        if listening:
+            self._set_status(
+                "● " + _result_summary(self.controller.last_result),
+                "#34D399")
+        elif listening:
             self._was_listening = True
-            self._status.config(text="● Listening…", fg="#FBBF24")
-            self.root.after(100, self._poll_status)
-            return
-        if getattr(self, "_was_listening", False):
+            self._set_status("● Listening…", "#FBBF24")
+            reschedule = True
+        elif getattr(self, "_was_listening", False):
             self._was_listening = False
-            self._status.config(text="● Ready", fg="#34D399")
+            self._set_status("● Ready", "#34D399")
+        self._sync_widget()
+        if reschedule:
+            self.root.after(100, self._poll_status)
 
     def _on_stop(self) -> None:
         self.controller.stop()
-        self._status.config(text="● Stopped", fg=self._DANGER)
+        self._set_status("● Stopped", self._DANGER)
+        self._sync_widget(busy=False)
 
     def _on_speed(self) -> None:
         try:
@@ -280,6 +345,13 @@ class ControlWindow:
         self.root.mainloop()
 
     def close(self) -> None:
+        widget = getattr(self, "_widget", None)
+        if widget is not None:
+            try:
+                widget.close()
+            except Exception:
+                pass
+            self._widget = None
         try:
             self.root.destroy()
         except Exception:
