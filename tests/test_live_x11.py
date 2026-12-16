@@ -108,6 +108,61 @@ class TestLiveTkOverlay(unittest.TestCase):
             overlay.close()
 
 
+@unittest.skipUnless(LIVE and HAVE_TK, "live Tk XShape transparency test needs display + tkinter")
+class TestLiveTkOverlayTransparency(unittest.TestCase):
+    """XShape transparency (F5): the fullscreen overlay window must be
+    shaped to only its drawn marks — desktop pixels outside drawings
+    (and outside the stop button) stay pixel-identical, while the
+    annotation itself is visible."""
+
+    def test_desktop_pixels_outside_drawings_unchanged(self):
+        from openskydive.frames import XlibFrameSource
+        from openskydive.overlay import TkOverlay
+
+        src = XlibFrameSource()
+        before = src.grab(0)
+        w, h = before.width, before.height
+        self.assertGreater(w, 800)
+
+        def px(frame, x, y):
+            i = (y * w + x) * 3
+            return frame.pixels[i:i + 3]
+
+        def region_same(a, b, x0, x1, y0, y1, step=7):
+            return all(px(a, x, y) == px(b, x, y)
+                       for x in range(x0, x1, step)
+                       for y in range(y0, y1, step))
+
+        ov = TkOverlay()
+        try:
+            ov.pump()
+            time.sleep(0.5)
+            ov.pump()
+            created = src.grab(1)
+            # Nothing drawn yet: everything above the stop-button strip
+            # (bottom ~120 px) must be pixel-identical to the bare desktop.
+            self.assertTrue(
+                region_same(before, created, 0, w, 0, h - 120),
+                "overlay window covers desktop pixels outside drawings")
+
+            ov.annotate(200, 200, 30, "here")
+            ov.pump()
+            time.sleep(0.5)
+            ov.pump()
+            drawn = src.grab(2)
+            # Far from the annotation: still identical to bare desktop.
+            self.assertTrue(
+                region_same(before, drawn, 600, w, 0, 300),
+                "desktop pixels far from annotation changed")
+            # Inside the annotation bbox: the oval/label must be visible.
+            near_differs = any(
+                px(before, x, y) != px(drawn, x, y)
+                for x in range(165, 240, 3) for y in range(165, 240, 3))
+            self.assertTrue(near_differs, "annotation not visible in capture")
+        finally:
+            ov.close()
+
+
 @unittest.skipUnless(LIVE and HAVE_TK, "live Tk control-window test needs display + tkinter")
 class TestLiveTkControlWindow(unittest.TestCase):
     def test_run_stop_and_speed_wiring(self):
