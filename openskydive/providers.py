@@ -409,7 +409,26 @@ class OpenAICompatibleProvider:
         messages = ([{"role": "system", "content": _PLAN_SYSTEM}]
                     + self._history_messages(history)
                     + [{"role": "user", "content": content}])
-        return _scale_actions(self._call_messages(messages), factor)
+        actions = _scale_actions(self._call_messages(messages), factor)
+        if not actions:
+            # Live flake (2026-12-16, GUI bug report): the chat planner
+            # occasionally answers {"actions": []} for a pending
+            # instruction, which made PlannedHybrid report
+            # planner-done with 0 executed ("Done (0 executed)").
+            # Retry ONCE with a corrective nudge before accepting an
+            # empty plan.
+            nudge = [
+                {"role": "assistant", "content": '{"actions": []}'},
+                {"role": "user", "content": [
+                    {"type": "text", "text":
+                     "Your previous reply had no actions. The task is "
+                     "NOT complete: return the concrete ordered action "
+                     "list now (only return an empty list if the task "
+                     "is truly impossible)."}]},
+            ]
+            actions = _scale_actions(
+                self._call_messages(messages + nudge), factor)
+        return actions
 
     def plan_stream(self, instruction: str, frames: list[Frame],
                     history: list[str]) -> list[Action]:
@@ -1120,6 +1139,16 @@ class PlannedHybridProvider:
                 return [step]  # planned coordinates as fallback
             if grounded:
                 self._dexter_pending.extend(grounded[1:])
+                # Live bug: Dexter sometimes grounds a planned click
+                # to a motion-only chunk (move, no press). Without
+                # the planned click the session just moves and stops
+                # ("Done" with nothing happening). Queue the planned
+                # click as a coordinates fallback after the motion.
+                press_kinds = {"click", "double_click", "right_click"}
+                if (step.kind in press_kinds
+                        and not any(a.kind in press_kinds
+                                    for a in grounded)):
+                    self._dexter_pending.append(step)
                 return [grounded[0]]
         return [step]
 
