@@ -140,7 +140,6 @@ class OpenSkydivePanelPlugin(GObject.Object, Xed.WindowActivatable):
         panel.add_item(self._box, "OpenSkydive", self._icon_name())
         panel.activate_item(self._box)
         panel.show()
-        self._widen_sidebar()
         self._log(f"side panel items={panel.get_n_items()} "
                   f"box_visible={self._box.get_visible()}")
 
@@ -163,7 +162,6 @@ class OpenSkydivePanelPlugin(GObject.Object, Xed.WindowActivatable):
                 pass
             self._poll_id = None
         self._terminate_child()
-        self._restore_sidebar()
         try:
             panel = self.window.get_side_panel()
             panel.remove_item(self._box)
@@ -175,50 +173,15 @@ class OpenSkydivePanelPlugin(GObject.Object, Xed.WindowActivatable):
             pass
 
     # -- sidebar width ---------------------------------------------------
-    # The embedded Tk panel is 540px wide; xed's default sidebar is
-    # 200px and clips it. Widen via the same dconf key xed persists
-    # (/org/x/editor/state/window/side-panel-size), remembering the
-    # user's width and restoring it on deactivate. Best-effort: any
-    # failure leaves the sidebar as-is (panel still usable clipped).
-
-    _SIDEBAR_KEY = "/org/x/editor/state/window/side-panel-size"
-    _SIDEBAR_TARGET = 560
-
-    def _dconf(self, *args):
-        import shutil
-        import subprocess
-        if not shutil.which("dconf"):
-            return None
-        try:
-            r = subprocess.run(["dconf", *args], capture_output=True,
-                               text=True, timeout=5)
-            return r.stdout.strip() if r.returncode == 0 else None
-        except Exception:
-            return None
-
-    def _widen_sidebar(self):
-        # Live paned resizing proved ineffective through the plugin
-        # API (position reads 0 pre-allocation and xed re-applies
-        # its startup width; live-verified). The dconf write applies
-        # to windows opened afterwards, which is the best-effort
-        # automatic path; users can also drag the splitter.
-        self._prev_sidebar = self._dconf("read", self._SIDEBAR_KEY)
-        try:
-            cur = int(self._prev_sidebar) if self._prev_sidebar else 0
-        except ValueError:
-            cur = 0
-        if cur < self._SIDEBAR_TARGET:
-            self._dconf("write", self._SIDEBAR_KEY,
-                        str(self._SIDEBAR_TARGET))
-            self._log(f"sidebar width preference -> "
-                      f"{self._SIDEBAR_TARGET} (was {cur or '?'}, "
-                      f"restored on deactivate)")
-
-    def _restore_sidebar(self):
-        prev = getattr(self, "_prev_sidebar", None)
-        if prev:
-            self._dconf("write", self._SIDEBAR_KEY, prev)
-            self._log(f"sidebar width preference restored -> {prev}")
+    # NOTE: the embedded Tk panel is 540px wide and xed's default
+    # sidebar (200px) clips it. Automatic widening was attempted via
+    # the dconf side-panel-size key and GtkPaned.set_position; both
+    # proved ineffective for live/new windows in this xed build
+    # (live-verified 2026-12-16: paned position reads 0 through the
+    # plugin API, dconf writes are not re-read by new windows, and
+    # restoring could clobber a user's own dragged width). The
+    # supported path is dragging the splitter once — xed persists
+    # the width itself. The Run button stays reachable when clipped.
 
     # -- icon ------------------------------------------------------------
     def _icon_name(self) -> str:
