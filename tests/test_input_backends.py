@@ -20,6 +20,34 @@ class TestInputBackends(unittest.TestCase):
         self.assertEqual(backend.pointer, (10, 20))
         self.assertAlmostEqual(sleeps[0], 0.05 / 2.0)
 
+    def test_executor_poll_preempts_pacing_sleep(self):
+        # During-action steering (F3): with a poll callback, the pacing
+        # sleep runs in chunks and ActionPreempted is raised as soon as
+        # poll() fires — after the backend action already happened, so
+        # most of the pacing delay is skipped.
+        from openskydive.input_backends import ActionPreempted
+        backend = SyntheticInputBackend()
+        sleeps = []
+        polls = {"n": 0}
+
+        def poll():
+            polls["n"] += 1
+            return polls["n"] >= 3
+
+        ex = ActionExecutor(backend, cursor_speed=1.0,
+                            sleep=sleeps.append, poll=poll)
+        with self.assertRaises(ActionPreempted):
+            ex.execute(Action("click", {"x": 10, "y": 20}))
+        self.assertEqual([a.kind for a in backend.executed], ["click"])
+        self.assertLess(sum(sleeps), 0.05)  # full click delay is 0.05s
+
+    def test_executor_without_poll_sleeps_full_delay_once(self):
+        backend = SyntheticInputBackend()
+        sleeps = []
+        ex = ActionExecutor(backend, cursor_speed=1.0, sleep=sleeps.append)
+        ex.execute(Action("click", {"x": 1, "y": 2}))
+        self.assertEqual(sleeps, [0.05])
+
     def test_cursor_speed_bounds(self):
         with self.assertRaises(ValueError):
             ActionExecutor(SyntheticInputBackend(), cursor_speed=99)
