@@ -108,6 +108,46 @@ class TestLiveTkOverlay(unittest.TestCase):
             overlay.close()
 
 
+@unittest.skipUnless(LIVE and HAVE_TK, "live Tk control-window test needs display + tkinter")
+class TestLiveTkControlWindow(unittest.TestCase):
+    def test_run_stop_and_speed_wiring(self):
+        from openskydive.gui import ControlWindow, GuiController
+
+        class StubSession:
+            def __init__(self):
+                self.ran = []
+                self.stopped = 0
+                self.speeds = []
+
+            def run_instruction(self, text, input_mode="text"):
+                self.ran.append(text)
+                return text
+
+            def stop(self):
+                self.stopped += 1
+
+            def set_cursor_speed(self, speed):
+                self.speeds.append(speed)
+
+        stub = StubSession()
+        win = ControlWindow(GuiController(stub))
+        try:
+            win._entry.insert(0, "click at 42,77")
+            win._run_button.invoke()
+            deadline = time.time() + 5
+            while stub.ran == [] and time.time() < deadline:
+                win.root.update()
+                time.sleep(0.05)
+            self.assertEqual(stub.ran, ["click at 42,77"])
+            win._stop_button.invoke()
+            self.assertGreaterEqual(stub.stopped, 1)
+            win._speed_var.set(3.0)
+            win._on_speed()
+            self.assertEqual(stub.speeds[-1], 3.0)
+        finally:
+            win.close()
+
+
 @unittest.skipUnless(LIVE, "live global-grab test needs X11 + xdotool + xterm")
 class TestLiveGlobalGrab(unittest.TestCase):
     def test_global_escape_captured_while_xterm_focused(self):
