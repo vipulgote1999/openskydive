@@ -369,6 +369,14 @@ injected transports skip the probe). The local benchmark gained
 `--live-session`: a full portal perceive→act→perceive session
 loop with recorded step latency (see BENCHMARKS).
 
+## Loop 39 — realtime audio provider adapter (done, ongoing cycle)
+
+`RealtimeAudioProvider` sends audio chunks/text as Realtime-style
+events through an injectable transport (websockets default) and
+maps function-call responses back to Actions, skipping malformed
+arguments. Fake-transport proven; a real endpoint still needs an
+API key + network, so F2 remains partial.
+
 ## Permanently out of scope (unchanged)
 
 macOS/Windows, proprietary OpenAI code/models/benchmark claims,
