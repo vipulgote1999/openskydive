@@ -570,6 +570,13 @@ with recorder chunks (fake realtime transport): the click executes
 via xdotool and transfers xterm focus — completing the realtime
 live matrix (synthetic + portal + X11) with fake transports.
 
+## Loop 65 — live portal voice-stream early action (done, ongoing cycle)
+
+A gated portal test acts on the first actionable STT partial
+(fake STT process holds the final line 30s; never consumed) and
+the typed echo proof lands in foot via wlvirtual — F3 early
+action proven on a real desktop path, not only headless.
+
 ## Permanently out of scope (unchanged)
 
 macOS/Windows, proprietary OpenAI code/models/benchmark claims,
