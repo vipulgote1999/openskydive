@@ -139,6 +139,22 @@ Any decider exception, malformed reply, missing answer or invalid probability
 is logged as a redacted warning and fails open (the voice request is allowed);
 failed/invalid checks are not cached.
 
+### Endpoint URL policy (local loopback only, no remote opt-in)
+
+`OllayaDecider` is a local-daemon client: the base URL
+(`OPENSKYDIVE_OLLAYA_URL`, default `http://127.0.0.1:11435`) must use an
+explicit `http://` or `https://` scheme, resolve exclusively to loopback
+(`localhost`, `127.0.0.0/8`, or `::1`), have a valid port when specified,
+and carry no userinfo credentials (`user:pass@host`). Remote/LAN hosts and
+credentialed URLs are rejected before `urllib` opens a connection; there is
+no remote-endpoint opt-in. Transport-injected `decide()` tests continue to
+work because the policy is enforced in the real HTTP `_post` path.
+
+Policy rejections raise `DecisionError` with a fixed, generic message that
+never echoes the raw URL, API key, state, query tokens, or response bodies.
+HTTP/network errors keep the existing status/safe-code-only redaction, so
+key/state/URL credentials cannot leak through error text.
+
 ## Environment variables
 
 | Variable | Default | Meaning |
@@ -172,7 +188,7 @@ python -m openskydive --decider ollaya
 `--decider` help lists:
 `off|local|openai-compatible[:model]|ollaya[:model]`.
 
-Minimal manual daemon check (read-only until the model is installed):
+Minimal manual daemon check (read-only):
 
 ```bash
 curl -s http://127.0.0.1:11435/api/version
@@ -193,67 +209,78 @@ ollaya show laya:multilingual
   `OPENSKYDIVE_OLLAYA_TIMEOUT`.
 - No auto-pull, no daemon start, no retries.
 
-## Live verification status (2026-12-16, final verification)
+## Live verification status (2026-12-16 17:36 UTC, verified live)
 
-- Daemon: `ollaya.service` active; `GET /api/version` ->
+- Daemon: `ollaya.service` active; `GET /api/version` at 17:36:14Z ->
   `{"version":"0.12.0"}`.
-- Model availability: `GET /api/tags` -> `{"models":[]}`;
-  `ollaya show laya:multilingual` -> `Error: model "laya:multilingual" not
-  found, try pulling it first`.  The model is **not installed**.
-- Manifest/store state: `/usr/share/ollaya/.ollaya/models/manifests` is still
-  empty.  The `laya:multilingual` manifest (fetched read-only with curl,
-  HTTP 200, 3115 B) totals 683,339,997 B across config/ONNX/weights/tokenizer/
-  decision/calibration/license/arch layers.  Present blobs include the config,
-  both ONNX graphs, and small metadata layers.  The weights blob
-  (`sha256:9d628fd9...-partial`) has an apparent sparse size of 643,835,514 B
-  (matching the manifest) but only ~52 MB of the ~644 MB on disk; its partial
-  progress file reported 52,073,754 / 643,835,514 B completed across 10 chunks,
-  with 0 chunks complete.  The 34,363,188 B tokenizer blob
-  (`sha256:609d8f4c...`) is completely absent.  An unrelated partial blob
-  (`sha256:2bc43026...-partial`, ~55 MB on disk, sparse size 470,637,416 B)
-  is also present.
-- Network diagnostics (bounded, no system settings changed):
-  - `ollaya.dev` resolves via DNS to Cloudflare IPv4 `104.21.93.94` /
-    `172.67.208.127` and IPv6 `2606:4700:3035::ac43:d07f` /
-    `2606:4700:3036::6815:5d5e`.  No HTTP(S) proxy environment variables are
-    set (only `no_proxy`/`NO_PROXY`), and no local HTTP proxy is configured.
-  - `GET https://ollaya.dev/api/version` timed out after 15 s from `curl -4`
-    (HTTP/1.1 and HTTP/2) and `curl -6` (HTTP/1.1).
-  - Manifest endpoint
-    `https://ollaya.dev/v2/library/laya/manifests/multilingual`: IPv4
-    HTTP/1.1 timed out at 30 s; IPv4 HTTP/2 succeeded in 6.36 s (3115 B) and
-    IPv6 HTTP/1.1 succeeded in 8.37 s (3115 B).  A `curl --retry 3` run
-    failed once then returned HTTP 200 in 6.92 s.  Thus the endpoint is
-    intermittently reachable, but unreliable.
-  - Blob throughput is severely degraded: Hugging Face range requests to the
-    manifest's weights URL returned 423,829 B in 16.5 s (~26 KB/s) and
-    626,905 B in 15 s (~42 KB/s); `ollaya.dev/blobs/...` returned 686,897 B in
-    20 s (~34 KB/s) on IPv4 HTTP/2 and only 1,360 B in 20 s on IPv6 HTTP/2.
-- Pull attempt: the earlier `ollaya pull laya:multilingual` process (pid
-  188536, log `/tmp/opencode/ollaya-pull-laya.log`) has **exited/stalled and
-  is no longer running**; no `ollaya pull` process is currently running.
-  The log ends with `Error: download stalled:
-  https://huggingface.co/.../model.safetensors` after severe network
-  throttling (~20–40 KB/s).  Its weights partial file grew from ~35 MB to
-  ~52 MB completed over ~5 minutes (~20 KB/s aggregate); the remaining ~590 MB
-  of weights plus 34 MB tokenizer would take many hours at that throughput.
-  Partial blobs were left in place; the model remains incomplete (missing
-  tokenizer/manifest).  An operator can resume with `ollaya pull
-  laya:multilingual` once the network recovers.
-- Live `POST /api/decide`: **not verified** — the model is not installed
-  (`GET /api/tags` empty), so no request was sent and no live success is
-  claimed.  Once `ollaya pull laya:multilingual` succeeds and `GET /api/tags`
-  lists the model, a tiny benign check can be run with state
-  `"User says: open the editor"` and a `noul` question, then through
-  `OllayaDecider`.
-- Live `OllayaDecider`: **not verified** for the same reason (model files
-  incomplete); unit tests with injected transport are the only verified
-  `OllayaDecider` behavior so far.  No complete `decima:small` model is
-  installed either; it remains the documented fallback choice.
+- Model availability: `GET /api/tags` lists both models; manifests are present
+  under `/usr/share/ollaya/.ollaya/models/manifests/ollaya.dev/library/`:
+  - `laya:multilingual`: 322M params, ONNX, F16/F32, size 683,340,362 B,
+    digest `2840506e1f978aeb696a6f84af43ecc7fca95754cb63a67bafe6132532d384eb`;
+    manifest `laya/multilingual` (3115 B).  `ollaya show laya:multilingual`
+    succeeded and reports context length 1024, multilingual, capabilities
+    `choice`, `score`, `noul`, `act`.
+  - `decima:small`: 122M params, ONNX, F32, size 510,021,184 B, digest
+    `ae8ba9b80ee181b6c10f8199870e5fca984f187d8ffa7880ab9cb728957a93a3`;
+    manifest `decima/small` (2758 B).
+- Pull/process state: no `ollaya pull` process remains; the
+  `laya:multilingual` pull completed with sha256 digest verification and
+  manifest written (the earlier stalled-attempt log under
+  `/tmp/opencode/ollaya-pull-laya.log` is stale).  The network pull took a
+  long time with intermittent throttling; that is the main remaining
+  operational caveat, not an availability issue.
+- Live `POST /api/decide`, state `"User says: open the editor"`, question
+  `{"open_app":{"type":"noul","instructions":"Is the user asking to open an
+  app?"}}`:
+  - `laya:multilingual`: cold HTTP 200, `noul=0.9773`,
+    `input_tokens=41`, `state_truncated=false`, `total_duration=1.7017s`
+    (`load_duration=1.6860s`, `eval_duration=0.0156s`); warm HTTP 200,
+    `noul=0.9773`, `total_duration=5.405ms` (curl total 0.0058s).
+  - `decima:small`: cold HTTP 200, `noul=0.7467`, `input_tokens=48`,
+    `state_truncated=false`, `total_duration=1.0392s`
+    (`load_duration=1.0339s`, `eval_duration=0.0053s`); warm HTTP 200,
+    `noul=0.7467`, `total_duration=6.085ms` (curl total 0.0066s).
+- Live typed `choice` + `score` on the same state (warm):
+  - `laya:multilingual`: choice `app` -> `"editor"` with
+    `confidence=0.943`, `probabilities={"editor":0.962,"browser":0.0176,"terminal":0.0204}`;
+    score `specificity` -> `2.4419` with `confidence=0.151` and 5-level
+    probabilities/legend; total 10.8ms.
+  - `decima:small`: choice `app` -> `"editor"` with
+    `confidence=0.9916`, `probabilities={"editor":0.9944,"browser":0.0014,"terminal":0.0042}`;
+    score `specificity` -> `1.6113` with `confidence=0.4041` and 5-level
+    probabilities/legend; total 9.0ms.
+- Live `OllayaDecider` via `/home/vipul/.local/share/openskydive/venv/bin/python`
+  at 17:36:32Z on `text="open the editor"` with
+  `[addressed_to_agent(), intent_complete()]` (warm daemon):
+  - `model="laya:multilingual"` (`backend="ollaya:laya:multilingual"`):
+    `addressed_to_agent=0.0248`, `intent_complete=0.0815`,
+    `latency_ms=15.674`.
+  - `model="decima:small"` (`backend="ollaya:decima:small"`):
+    `addressed_to_agent=0.5278`, `intent_complete=0.5118`,
+    `latency_ms=13.062`.
+  No errors or redaction leaks; only parsed probabilities/backend/latency were
+  emitted.  Note these raw model probabilities are not calibrated voice
+  thresholds yet; the voice gate's `>= 0.5` cutoff should be validated on real
+  transcripts before relying on either model.
+- Remaining caveats: models are text-only (no screenshot/vision, not a
+  `step_done` verifier); context limits are 1024 tokens (`laya:multilingual`)
+  and 512 tokens (`decima:small`), with server-side truncation reported via
+  `state_truncated`; thresholds are uncalibrated; initial model load takes
+  ~1.0–1.7 s while warm calls are ~6–16 ms; the network pull was slow and
+  flaky.
 
 ## Test evidence
 
-Fresh run:
+Fresh Ollaya-only run (2026-12-16 17:36 UTC):
+
+```bash
+env -u DISPLAY -u WAYLAND_DISPLAY /home/vipul/.local/share/openskydive/venv/bin/python \
+  -m unittest tests.test_ollaya -q
+```
+
+Result: `Ran 22 tests in 5.030s` — `OK`.
+
+Earlier broader suite run:
 
 ```bash
 env -u DISPLAY -u WAYLAND_DISPLAY /home/vipul/.local/share/openskydive/venv/bin/python \
