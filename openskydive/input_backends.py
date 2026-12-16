@@ -14,15 +14,63 @@ independently here:
 from __future__ import annotations
 
 import json
+import logging
 
 import os
 import shutil
 import re
 import subprocess
 import time
+import webbrowser
 
-from .actions import Action
+from . import logging_utils as _logging_utils
+from .actions import Action, validate_url
 from .frames import BackendUnavailable
+
+
+def _logging_active() -> bool:
+    try:
+        return _logging_utils.get_logging_state() is not None
+    except Exception:
+        return False
+
+
+def _error_text(exc) -> str:
+    try:
+        text = _logging_utils.redact(
+            f"{type(exc).__name__}: {exc}" if isinstance(exc, BaseException)
+            else str(exc))
+    except Exception:
+        text = type(exc).__name__ if isinstance(exc, BaseException) else str(exc)
+    return " ".join(str(text).split())[:300]
+
+
+def _safe_url_for_log(url, limit: int = 500) -> str:
+    try:
+        text = _logging_utils.redact(str(url))
+    except Exception:
+        text = str(url)
+    if "?" in text:
+        text = text.split("?", 1)[0] + "?[redacted]"
+    if "#" in text:
+        text = text.split("#", 1)[0] + "#[redacted]"
+    return text[:limit]
+
+
+def _log_action_event(event: str, data=None, *,
+                      level: int = logging.DEBUG,
+                      component: str = "action") -> None:
+    if not _logging_active():
+        return
+    try:
+        _logging_utils.log_event(
+            "action", event, data or {}, level=level, component=component)
+    except Exception:
+        pass
+
+
+def _backend_label(backend) -> str:
+    return str(getattr(backend, "name", "") or type(backend).__name__)
 
 
 def _run(argv: list[str], stdin_text: str | None = None,
@@ -48,6 +96,9 @@ def _run(argv: list[str], stdin_text: str | None = None,
 _APP_ID_MAP = {
     "google chrome": "google-chrome", "chrome": "google-chrome",
     "chromium": "chromium", "chromium browser": "chromium",
+    "brave": "brave-browser", "brave browser": "brave-browser",
+    "microsoft edge": "microsoft-edge", "ms edge": "microsoft-edge",
+    "edge": "microsoft-edge",
     "libreoffice calc": "libreoffice-calc",
     "libreoffice writer": "libreoffice-writer",
     "libreoffice impress": "libreoffice-impress",
@@ -59,6 +110,45 @@ _APP_ID_MAP = {
     "calculator": "org.gnome.Calculator",
     "gnome calculator": "org.gnome.Calculator",
 }
+
+# Preferred browser binaries for URL opening / browser app fallback.
+_BROWSER_CANDIDATES = (
+    "google-chrome", "chromium", "chromium-browser",
+    "brave-browser", "microsoft-edge",
+)
+_BROWSER_APP_ALIASES = frozenset({
+    "chrome", "google chrome", "chromium", "chromium browser",
+    "brave", "brave browser", "microsoft edge", "ms edge", "edge",
+})
+# Extra desktop ids to try when gtk-launch does not know a browser's
+# primary id (e.g. google-chrome vs chromium naming).
+_BROWSER_EXTRA_CANDIDATES = {
+    "google-chrome": ("google-chrome-stable", "chromium",
+                      "chromium-browser", "brave-browser", "microsoft-edge"),
+    "chromium": ("chromium-browser", "google-chrome", "brave-browser"),
+    "brave-browser": ("brave", "chromium", "google-chrome"),
+    "microsoft-edge": ("microsoft-edge-stable", "google-chrome"),
+}
+_WEB_SERVICE_URLS = {
+    "youtube": "https://www.youtube.com",
+    "google": "https://www.google.com",
+    "gmail": "https://mail.google.com",
+    "maps": "https://maps.google.com",
+    "google maps": "https://maps.google.com",
+    "github": "https://github.com",
+    "twitter": "https://x.com",
+    "x": "https://x.com",
+    "netflix": "https://www.netflix.com",
+    "spotify": "https://open.spotify.com",
+}
+_DOMAIN_RE = re.compile(
+    r"^(?!.*\.desktop$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+"
+    r"(?P<tld>[a-z]{2,24})(?::\d{1,5})?(?:[/?#][^\s]*)?$",
+    re.I,
+)
+_APP_TASK_WORDS = frozenset({
+    "navigate", "click", "type", "search", "watch", "then", "play",
+})
 
 
 def _app_candidates(app) -> list[str]:
@@ -74,7 +164,312 @@ def _app_candidates(app) -> list[str]:
     for cand in (mapped, base, norm):
         if cand and cand not in out:
             out.append(cand)
+    extras = _BROWSER_EXTRA_CANDIDATES.get((mapped or norm).lower(), ())
+    for cand in extras:
+        if cand and cand not in out:
+            out.append(cand)
     return out or [raw]
+
+
+def _app_url_target(app, *, allow_known: bool = False) -> str | None:
+    """Return a safe http(s) URL when *app* is a URL, domain, or (with
+    allow_known) a known web-service name; otherwise None."""
+    raw = str(app).strip().strip('"\'')
+    if not raw:
+        return None
+    # Any explicit scheme: only http(s) is allowed; reject javascript:,
+    # file:, data:, etc. instead of feeding them to the browser.
+    if re.match(r"^[a-z][a-z0-9+.-]*:", raw, re.I):
+        if not re.match(r"^https?://", raw, re.I):
+            return None
+        try:
+            return validate_url(raw)
+        except (TypeError, ValueError):
+            return None
+    low = re.sub(r"\s+", " ", raw.lower()).strip()
+    if allow_known:
+        mapped = _WEB_SERVICE_URLS.get(low)
+        if mapped:
+            return mapped
+    if _DOMAIN_RE.match(low):
+        url = "https://" + low
+        try:
+            return validate_url(url)
+        except (TypeError, ValueError):
+            return None
+    return None
+
+
+def _validate_app_launch_name(app: str) -> str:
+    raw = str(app).strip()
+    if not raw:
+        raise BackendUnavailable("open_app needs a non-empty app name.")
+    if len(raw) > 80:
+        raise BackendUnavailable(
+            "app name too long to launch; use open_url with a website URL "
+            "- never pass a whole instruction as an app name")
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw):
+        raise BackendUnavailable(
+            "app name contains control characters; use open_url with a "
+            "website URL instead")
+    words = re.findall(r"[a-z]+", raw.lower())
+    if len(raw.split()) > 6 or any(w in _APP_TASK_WORDS for w in words):
+        raise BackendUnavailable(
+            f"app name {raw[:60]!r} looks like a sentence, not an app; "
+            "use open_url with a website URL instead")
+    return raw
+
+
+def _spawn_detached(argv: list[str]) -> None:
+    """Start a GUI program detached without a shell; never wait on it."""
+    try:
+        subprocess.Popen(
+            argv,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+    except FileNotFoundError as exc:
+        _log_action_event(
+            "spawn_failed", {"program": argv[0] if argv else None,
+                             "error": _error_text(exc)},
+            level=logging.WARNING)
+        raise BackendUnavailable(
+            f"required program not found: {argv[0]}") from exc
+    except OSError as exc:
+        _log_action_event(
+            "spawn_failed", {"program": argv[0] if argv else None,
+                             "error": _error_text(exc)},
+            level=logging.WARNING)
+        raise BackendUnavailable(
+            f"could not launch {argv[0]}: {exc}") from exc
+    if _logging_active():
+        _log_action_event(
+            "process_spawned",
+            {"program": argv[0] if argv else None,
+             "argc": len(argv), "detached": True})
+
+
+def _open_url(url: str) -> None:
+    """Open *url* in a browser/launcher using argv only (never a shell).
+
+    Prefers Chrome/Chromium-family binaries with ``--new-window URL``;
+    falls back to xdg-open / gio open / webbrowser only when no preferred
+    browser binary is installed.
+    """
+    url = validate_url(url)
+    safe_url = _safe_url_for_log(url)
+    _log_action_event("open_url", {"url": safe_url})
+    browser = None
+    for name in _BROWSER_CANDIDATES:
+        path = shutil.which(name)
+        if path:
+            browser = path
+            break
+    if browser:
+        _log_action_event(
+            "browser_selected",
+            {"method": "chrome_binary", "binary": browser,
+             "url": safe_url})
+        try:
+            _spawn_detached([browser, "--new-window", url])
+        except BackendUnavailable as exc:
+            _log_action_event(
+                "open_url_failed",
+                {"method": "chrome_binary", "binary": browser,
+                 "url": safe_url, "error": _error_text(exc)},
+                level=logging.WARNING)
+            raise
+        _log_action_event(
+            "open_url_launched",
+            {"method": "chrome_binary", "binary": browser,
+             "url": safe_url, "status": "ok"})
+        return
+    _log_action_event(
+        "browser_fallback",
+        {"stage": "xdg-open",
+         "reason": "no preferred browser binary found",
+         "url": safe_url})
+    xdg_open = shutil.which("xdg-open")
+    if xdg_open:
+        _log_action_event(
+            "browser_selected",
+            {"method": "xdg-open", "binary": xdg_open, "url": safe_url})
+        try:
+            _spawn_detached([xdg_open, url])
+        except BackendUnavailable as exc:
+            _log_action_event(
+                "open_url_failed",
+                {"method": "xdg-open", "binary": xdg_open,
+                 "url": safe_url, "error": _error_text(exc)},
+                level=logging.WARNING)
+            raise
+        _log_action_event(
+            "open_url_launched",
+            {"method": "xdg-open", "binary": xdg_open,
+             "url": safe_url, "status": "ok"})
+        return
+    _log_action_event(
+        "browser_fallback",
+        {"stage": "gio", "reason": "xdg-open not found", "url": safe_url})
+    gio = shutil.which("gio")
+    if gio:
+        _log_action_event(
+            "browser_selected",
+            {"method": "gio", "binary": gio, "url": safe_url})
+        try:
+            _spawn_detached([gio, "open", url])
+        except BackendUnavailable as exc:
+            _log_action_event(
+                "open_url_failed",
+                {"method": "gio", "binary": gio, "url": safe_url,
+                 "error": _error_text(exc)},
+                level=logging.WARNING)
+            raise
+        _log_action_event(
+            "open_url_launched",
+            {"method": "gio", "binary": gio, "url": safe_url,
+             "status": "ok"})
+        return
+    _log_action_event(
+        "browser_fallback",
+        {"stage": "webbrowser",
+         "reason": "no chrome/xdg-open/gio launcher found",
+         "url": safe_url})
+    try:
+        opened = bool(webbrowser.open(url, new=2))
+    except Exception as exc:
+        _log_action_event(
+            "open_url_failed",
+            {"method": "webbrowser", "url": safe_url,
+             "error": _error_text(exc)},
+            level=logging.WARNING)
+        raise BackendUnavailable(
+            f"could not open URL in default browser: {exc}") from exc
+    if not opened:
+        _log_action_event(
+            "open_url_failed",
+            {"method": "webbrowser", "url": safe_url,
+             "error": "no browser or URL launcher found"},
+            level=logging.WARNING)
+        raise BackendUnavailable(
+            "no browser or URL launcher found (tried google-chrome, "
+            "chromium, chromium-browser, brave-browser, microsoft-edge, "
+            "xdg-open, gio)")
+    _log_action_event(
+        "open_url_launched",
+        {"method": "webbrowser", "url": safe_url, "status": "ok"})
+
+
+def _browser_binary_for_app(app: str) -> str | None:
+    if str(app).strip().lower() not in _BROWSER_APP_ALIASES:
+        return None
+    for name in _BROWSER_CANDIDATES:
+        path = shutil.which(name)
+        if path:
+            return path
+    return None
+
+
+def _launch_app(app, on_phase=None) -> str:
+    """Launch a desktop app or fall back to opening its website URL.
+
+    ``on_phase`` is called with "before" before any launch attempt and
+    "after" once an app or browser was started (for focus polling).
+    Returns "app" or "url"; raises BackendUnavailable with a concise
+    message listing tried candidates and suggesting open_url.
+    """
+    raw = str(app).strip()
+    if not raw:
+        raise BackendUnavailable("open_app needs a non-empty app name.")
+    direct_url = _app_url_target(raw, allow_known=False)
+    if direct_url:
+        _log_action_event(
+            "open_app",
+            {"app": raw, "route": "url", "url": _safe_url_for_log(direct_url)})
+        _open_url(direct_url)
+        return "url"
+    raw = _validate_app_launch_name(raw)
+    errors: list[str] = []
+    candidates = _app_candidates(raw)
+    if on_phase is not None:
+        on_phase("before")
+    if shutil.which("gtk-launch"):
+        _log_action_event(
+            "open_app",
+            {"app": raw, "route": "gtk-launch", "candidates": candidates})
+        try:
+            _gtk_launch(raw)
+            if on_phase is not None:
+                on_phase("after")
+            _log_action_event(
+                "open_app_launched",
+                {"app": raw, "route": "gtk-launch", "status": "ok"})
+            return "app"
+        except BackendUnavailable as exc:
+            errors.append(str(exc))
+            _log_action_event(
+                "open_app_fallback",
+                {"app": raw, "stage": "gtk-launch", "next": "browser_binary",
+                 "error": _error_text(exc)},
+                level=logging.WARNING)
+    else:
+        errors.append("gtk-launch not found")
+        _log_action_event(
+            "open_app_fallback",
+            {"app": raw, "stage": "gtk-launch", "next": "browser_binary",
+             "reason": "gtk-launch not found"})
+    # Browser app names: launch the browser binary directly when
+    # gtk-launch/desktop id is unavailable or failed.
+    browser = _browser_binary_for_app(raw)
+    if browser:
+        _log_action_event(
+            "browser_selected",
+            {"method": "app_browser_binary", "binary": browser, "app": raw})
+        try:
+            _spawn_detached([browser, "--new-window"])
+            if on_phase is not None:
+                on_phase("after")
+            _log_action_event(
+                "open_app_launched",
+                {"app": raw, "route": "browser_binary",
+                 "binary": browser, "status": "ok"})
+            return "app"
+        except BackendUnavailable as exc:
+            errors.append(str(exc))
+            _log_action_event(
+                "open_app_fallback",
+                {"app": raw, "stage": "browser_binary", "next": "url",
+                 "error": _error_text(exc)},
+                level=logging.WARNING)
+    url = _app_url_target(raw, allow_known=True)
+    if url:
+        _log_action_event(
+            "open_app_fallback",
+            {"app": raw, "route": "url",
+             "url": _safe_url_for_log(url)})
+        try:
+            _open_url(url)
+            if on_phase is not None:
+                on_phase("after")
+            return "url"
+        except BackendUnavailable as exc:
+            errors.append(f"browser fallback failed: {exc}")
+            _log_action_event(
+                "open_app_failed",
+                {"app": raw, "route": "url",
+                 "error": _error_text(exc)},
+                level=logging.WARNING)
+    detail = f" ({errors[-1]})" if errors else ""
+    _log_action_event(
+        "open_app_failed",
+        {"app": raw, "errors": [_error_text(e) for e in errors[-5:]],
+         "candidates": candidates},
+        level=logging.WARNING)
+    raise BackendUnavailable(
+        f"could not launch app {raw!r} (tried {', '.join(candidates)})"
+        f"{detail}; use open_url with a website URL instead")
 
 
 def _gtk_launch(app) -> None:
@@ -103,8 +498,11 @@ def _gtk_launch(app) -> None:
 _KEY_ALIASES = {
     "tab": "Tab", "enter": "Return", "return": "Return",
     "escape": "Escape", "esc": "Escape", "home": "Home", "end": "End",
-    "pageup": "Prior", "pagedown": "Next", "space": "space",
-    "backspace": "BackSpace", "delete": "Delete",
+    "pageup": "Prior", "pagedown": "Next",
+    "page_up": "Prior", "page_down": "Next",
+    "space": "space", "spacebar": "space",
+    "backspace": "BackSpace", "back_space": "BackSpace", "bksp": "BackSpace",
+    "delete": "Delete", "del": "Delete", "insert": "Insert", "ins": "Insert",
     "left": "Left", "right": "Right", "up": "Up", "down": "Down",
 }
 
@@ -118,9 +516,78 @@ def _normalize_key(name) -> str:
     low = s.lower()
     if low in _KEY_ALIASES:
         return _KEY_ALIASES[low]
-    if len(low) == 2 and low[0] == "f" and low[1].isdigit():
+    if re.match(r"^f([1-9]|1[0-9]|2[0-4])$", low):
         return low.upper()
     return s
+
+
+_X11_MOD_KEYSYMS = {
+    "shift": (0xFFE1, 0xFFE2),
+    "ctrl": (0xFFE3, 0xFFE4),
+    "alt": (0xFFE9, 0xFFEA),
+    "super": (0xFFEB, 0xFFEC),
+    "meta": (0xFFE7, 0xFFE8),
+    "altgr": (0xFE03, 0xFF7E),
+}
+
+
+def _x11_modifier_pressed(ignore_names=()) -> bool:
+    """Query X11's keyboard map for any pressed modifier key.
+
+    Returns False when X11/ctypes/display is unavailable (safe guard).
+    ``ignore_names`` lets an agent's own tracked held modifier not count as
+    user takeover.  Uses stdlib ctypes against libX11 (XQueryKeymap).
+    """
+    if not os.environ.get("DISPLAY"):
+        return False
+    try:
+        import ctypes
+        try:
+            x11 = ctypes.CDLL("libX11.so.6")
+        except OSError:
+            x11 = ctypes.CDLL("libX11.so")
+        x11.XOpenDisplay.restype = ctypes.c_void_p
+        x11.XOpenDisplay.argtypes = [ctypes.c_char_p]
+        dpy = x11.XOpenDisplay(None)
+        if not dpy:
+            return False
+        try:
+            x11.XKeysymToKeycode.restype = ctypes.c_ubyte
+            x11.XKeysymToKeycode.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
+            x11.XQueryKeymap.restype = ctypes.c_int
+            x11.XQueryKeymap.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+            keys = ctypes.create_string_buffer(32)
+            x11.XQueryKeymap(dpy, keys)
+            raw = keys.raw
+            ignored = {str(n).strip().lower() for n in ignore_names}
+            ignore_groups = set()
+            for name in ignored:
+                if "ctrl" in name or "control" in name:
+                    ignore_groups.add("ctrl")
+                elif "shift" in name:
+                    ignore_groups.add("shift")
+                elif "alt" in name or "option" in name or "level3" in name:
+                    ignore_groups.add("alt")
+                    ignore_groups.add("altgr")
+                elif any(tok in name for tok in ("super", "meta", "win", "cmd")):
+                    ignore_groups.add("super")
+                    ignore_groups.add("meta")
+            for group, syms in _X11_MOD_KEYSYMS.items():
+                if group in ignore_groups:
+                    continue
+                for sym in syms:
+                    code = int(x11.XKeysymToKeycode(dpy, sym))
+                    if code and (raw[code >> 3] & (1 << (code & 7))):
+                        return True
+            return False
+        finally:
+            try:
+                x11.XCloseDisplay.argtypes = [ctypes.c_void_p]
+                x11.XCloseDisplay(dpy)
+            except Exception:
+                pass
+    except Exception:
+        return False
 
 
 class SyntheticInputBackend:
@@ -136,6 +603,9 @@ class SyntheticInputBackend:
         # Optional fake-window fixture for tests: list of {"id","title"}
         # dicts (or plain title strings). Empty by default.
         self.windows = list(windows or [])
+        self.held_keys: list[str] = []
+        self.held_buttons: list[int] = []
+        self.last_cleanup_errors: list[Exception] = []
 
     def _record(self, action: Action) -> None:
         self.executed.append(action)
@@ -143,16 +613,94 @@ class SyntheticInputBackend:
             if "x" in action.args and "y" in action.args:
                 self.pointer = (action.args["x"], action.args["y"])
 
+    def key_down(self, key):
+        if key not in self.held_keys:
+            self.held_keys.append(key)
+
+    def key_up(self, key) -> bool:
+        if key in self.held_keys:
+            self.held_keys.remove(key)
+            return True
+        return False
+
+    def mouse_down(self, button=1):
+        if button not in self.held_buttons:
+            self.held_buttons.append(button)
+
+    def mouse_up(self, button=1) -> bool:
+        if button in self.held_buttons:
+            self.held_buttons.remove(button)
+            return True
+        return False
+
+    def release_all(self) -> list[tuple[str, object]]:
+        """Idempotently release any held buttons/keys (synthetic no-op)."""
+        released: list[tuple[str, object]] = []
+        for button in reversed(list(self.held_buttons)):
+            self.mouse_up(button)
+            released.append(("button", button))
+        for key in reversed(list(self.held_keys)):
+            self.key_up(key)
+            released.append(("key", key))
+        if _logging_active():
+            _log_action_event(
+                "release_all",
+                {"backend": self.name, "released": released,
+                 "error_count": 0},
+                component="input_backend")
+        return released
+
+    def let_go(self) -> list[tuple[str, object]]:
+        released = self.release_all()
+        if _logging_active():
+            _log_action_event(
+                "let_go",
+                {"backend": self.name, "released": released,
+                 "error_count": 0},
+                component="input_backend")
+        return released
+
+    def user_modifier_pressed(self) -> bool:
+        return False
+
+    def user_active(self) -> bool:
+        return bool(getattr(self, "user_moved", False))
+
     def move(self, x, y): self._record(Action("move", {"x": x, "y": y}, self.name))
     def click(self, x, y): self._record(Action("click", {"x": x, "y": y}, self.name))
     def double_click(self, x, y): self._record(Action("double_click", {"x": x, "y": y}, self.name))
     def right_click(self, x, y): self._record(Action("right_click", {"x": x, "y": y}, self.name))
-    def drag(self, x1, y1, x2, y2): self._record(Action("drag", {"x": x2, "y": y2}, self.name))
+    def drag(self, x1, y1, x2, y2):
+        self.mouse_down(1)
+        try:
+            self._record(Action("drag", {"x": x2, "y": y2}, self.name))
+        finally:
+            self.mouse_up(1)
     def scroll(self, direction, amount=3, x=None, y=None):
         self._record(Action("scroll", {"direction": direction, "amount": amount}, self.name))
     def type_text(self, text): self._record(Action("type", {"text": text}, self.name))
-    def press_key(self, keys): self._record(Action("key", {"keys": list(keys)}, self.name))
-    def open_app(self, app): self._record(Action("open_app", {"app": app}, self.name))
+    def press_key(self, keys):
+        pressed = []
+        try:
+            for key in keys:
+                self.key_down(key)
+                pressed.append(key)
+            self._record(Action("key", {"keys": list(keys)}, self.name))
+        finally:
+            for key in reversed(pressed):
+                self.key_up(key)
+    def open_app(self, app):
+        raw = str(app).strip()
+        target = _app_url_target(raw, allow_known=False)
+        if target:
+            self.open_url(target)
+            return
+        self._record(Action("open_app", {"app": app}, self.name))
+
+    def open_url(self, url):
+        normalized = validate_url(url)
+        self._record(Action("open_url", {"url": normalized}, self.name))
+
     def send_message(self, text):
         self._record(Action("send_message", {"text": text}, self.name))
     def delete_file(self, target):
@@ -190,11 +738,129 @@ class X11InputBackend:
             raise BackendUnavailable(
                 "xdotool not found — install it for X11 input, or use "
                 "--display-backend synthetic.")
+        self.held_keys: list[str] = []
+        self.held_buttons: list[int] = []
+        self.last_cleanup_errors: list[Exception] = []
+        self.user_moved = False
 
     # Window we believe should receive keyboard input (set by launch
     # focus / tracked after pointer clicks); type/key re-activate it
     # when another window came front mid-task (live focus drift).
     _expected_window = None
+
+    def _ensure_held_state(self) -> None:
+        # Tests construct via object.__new__ to bypass env checks.
+        if not hasattr(self, "held_keys"):
+            self.held_keys = []
+        if not hasattr(self, "held_buttons"):
+            self.held_buttons = []
+        if not hasattr(self, "last_cleanup_errors"):
+            self.last_cleanup_errors = []
+
+    def _track_key_down(self, key) -> None:
+        self._ensure_held_state()
+        if key not in self.held_keys:
+            self.held_keys.append(key)
+
+    def _track_key_up(self, key) -> None:
+        self._ensure_held_state()
+        if key in self.held_keys:
+            self.held_keys.remove(key)
+
+    def _track_button_down(self, button) -> None:
+        self._ensure_held_state()
+        if button not in self.held_buttons:
+            self.held_buttons.append(button)
+
+    def _track_button_up(self, button) -> None:
+        self._ensure_held_state()
+        if button in self.held_buttons:
+            self.held_buttons.remove(button)
+
+    def key_down(self, key):
+        norm = _normalize_key(key)
+        _run(["xdotool", "keydown", norm])
+        self._track_key_down(str(key))
+
+    def key_up(self, key) -> bool:
+        norm = _normalize_key(key)
+        try:
+            _run(["xdotool", "keyup", norm])
+        finally:
+            self._track_key_up(str(key))
+        return True
+
+    def mouse_down(self, button=1):
+        _run(["xdotool", "mousedown", str(int(button))])
+        self._track_button_down(int(button))
+
+    def mouse_up(self, button=1) -> bool:
+        try:
+            _run(["xdotool", "mouseup", str(int(button))])
+        finally:
+            self._track_button_up(int(button))
+        return True
+
+    def release_all(self) -> list[tuple[str, object]]:
+        """Idempotently release tracked held buttons/keys via xdotool.
+
+        Best-effort cleanup: attempts every release even if one fails and
+        clears held state so a second call is a safe no-op.  (Untracked
+        server-side grabs are not probed here; XTest/XQueryKeymap is used
+        only for the read-only user-modifier guard.)
+        """
+        self._ensure_held_state()
+        released: list[tuple[str, object]] = []
+        errors: list[Exception] = []
+        buttons = list(self.held_buttons)
+        keys = list(self.held_keys)
+        self.held_buttons.clear()
+        self.held_keys.clear()
+        for button in reversed(buttons):
+            try:
+                _run(["xdotool", "mouseup", str(int(button))])
+            except Exception as exc:
+                errors.append(exc)
+            released.append(("button", button))
+        for key in reversed(keys):
+            try:
+                _run(["xdotool", "keyup", _normalize_key(key)])
+            except Exception as exc:
+                errors.append(exc)
+            released.append(("key", key))
+        self.last_cleanup_errors = errors
+        if _logging_active():
+            _log_action_event(
+                "release_all",
+                {"backend": self.name, "released": released,
+                 "error_count": len(errors),
+                 "errors": [_error_text(e) for e in errors[:5]]},
+                level=(logging.WARNING if errors else logging.DEBUG),
+                component="input_backend")
+        return released
+
+    def let_go(self) -> list[tuple[str, object]]:
+        released = self.release_all()
+        if _logging_active():
+            _log_action_event(
+                "let_go",
+                {"backend": self.name, "released": released,
+                 "error_count": len(self.last_cleanup_errors),
+                 "errors": [_error_text(e)
+                            for e in self.last_cleanup_errors[:5]]},
+                component="input_backend")
+        return released
+
+    def user_modifier_pressed(self) -> bool:
+        """True if a human-held modifier is down (False if X unavailable)."""
+        self._ensure_held_state()
+        try:
+            return _x11_modifier_pressed(self.held_keys)
+        except Exception:
+            return False
+
+    def user_active(self) -> bool:
+        return bool(getattr(self, "user_moved", False)) or self.user_modifier_pressed()
 
     def _active_window_id(self):
         try:
@@ -241,23 +907,52 @@ class X11InputBackend:
         # OPENSKYDIVE_X11_DRAG_ALT=1 holds Alt during the drag for WMs
         # without a titlebar Move binding (Alt+client drag moves the
         # window); off by default to preserve in-app drag semantics.
+        # try/finally guarantees mouseup (and Alt keyup) even if a later
+        # motion/sleep fails or a preemption interrupts the drag.
         alt = os.environ.get("OPENSKYDIVE_X11_DRAG_ALT") == "1"
-        _run(["xdotool", "mousemove", str(x1), str(y1)])
-        time.sleep(0.3)
-        if alt:
-            _run(["xdotool", "keydown", "alt"])
-        _run(["xdotool", "mousedown", "1"])
-        time.sleep(0.1)
-        steps = max(1, max(abs(x2 - x1), abs(y2 - y1)) // 20)
-        for i in range(1, steps + 1):
-            _run(["xdotool", "mousemove",
-                  str(x1 + (x2 - x1) * i // steps),
-                  str(y1 + (y2 - y1) * i // steps)])
-            time.sleep(0.05)
-        time.sleep(0.3)
-        _run(["xdotool", "mouseup", "1"])
-        if alt:
-            _run(["xdotool", "keyup", "alt"])
+        self._ensure_held_state()
+        pressed_button = False
+        pressed_alt = False
+        failed = False
+        try:
+            _run(["xdotool", "mousemove", str(x1), str(y1)])
+            time.sleep(0.3)
+            if alt:
+                _run(["xdotool", "keydown", "alt"])
+                self._track_key_down("alt")
+                pressed_alt = True
+            _run(["xdotool", "mousedown", "1"])
+            self._track_button_down(1)
+            pressed_button = True
+            time.sleep(0.1)
+            steps = max(1, max(abs(x2 - x1), abs(y2 - y1)) // 20)
+            for i in range(1, steps + 1):
+                _run(["xdotool", "mousemove",
+                      str(x1 + (x2 - x1) * i // steps),
+                      str(y1 + (y2 - y1) * i // steps)])
+                time.sleep(0.05)
+            time.sleep(0.3)
+        except BaseException:
+            failed = True
+            raise
+        finally:
+            errors: list[Exception] = []
+            if pressed_button:
+                try:
+                    _run(["xdotool", "mouseup", "1"])
+                except Exception as exc:
+                    errors.append(exc)
+                self._track_button_up(1)
+            if pressed_alt:
+                try:
+                    _run(["xdotool", "keyup", "alt"])
+                except Exception as exc:
+                    errors.append(exc)
+                self._track_key_up("alt")
+            if errors:
+                self.last_cleanup_errors = errors
+                if not failed:
+                    raise errors[0]
         self._track_focus()
     def scroll(self, direction, amount=3, x=None, y=None):
         btn = "4" if direction == "up" else "5"
@@ -268,7 +963,18 @@ class X11InputBackend:
         _run(["xdotool", "type", "--clearmodifiers", "--", text])
     def press_key(self, keys):
         self._ensure_focus()
-        _run(["xdotool", "key", "+".join(_normalize_key(k) for k in keys)])
+        normalized = [_normalize_key(k) for k in keys]
+        try:
+            _run(["xdotool", "key", "+".join(normalized)])
+        except BaseException:
+            # xdotool normally sends press+release atomically; on a failed
+            # run best-effort lift any key that may have gone down.
+            for key in reversed(normalized):
+                try:
+                    _run(["xdotool", "keyup", key])
+                except Exception:
+                    pass
+            raise
     def _visible_window_ids(self) -> list[str]:
         try:
             r = subprocess.run(["xdotool", "search", "--onlyvisible", "."],
@@ -347,16 +1053,26 @@ class X11InputBackend:
             time.sleep(0.5)
         return False
 
+    def open_url(self, url):
+        _open_url(url)
+
     def open_app(self, app):
-        if not shutil.which("gtk-launch"):
-            raise BackendUnavailable("gtk-launch not found; cannot launch apps over X11 input.")
-        before = set(self._visible_window_ids())
-        _gtk_launch(app)
-        try:
-            self._focus_new_window(before, attempts=60)
-            self._track_focus()
-        except Exception:
-            pass  # focus is best-effort; launch already succeeded
+        state = {"before": None}
+
+        def on_phase(phase):
+            if phase == "before":
+                state["before"] = set(self._visible_window_ids())
+            else:
+                before = state["before"]
+                if before is not None:
+                    try:
+                        self._focus_new_window(before, attempts=60)
+                        self._track_focus()
+                    except Exception:
+                        pass  # focus is best-effort; launch already succeeded
+
+        _launch_app(app, on_phase)
+
     def send_message(self, text):
         self.type_text(text)
         self.press_key(("Return",))
@@ -396,6 +1112,111 @@ class WaylandInputBackend:
             # Pure-Python virtual-keyboard fallback (no external binary);
             # connects lazily on first use and needs libxkbcommon then.
             self.tool = "wlvirtual"
+        self.held_buttons: list[object] = []
+        self.held_keys: list[object] = []
+        self.last_cleanup_errors: list[Exception] = []
+        self.user_moved = False
+
+    def _ensure_held_state(self) -> None:
+        if not hasattr(self, "held_buttons"):
+            self.held_buttons = []
+        if not hasattr(self, "held_keys"):
+            self.held_keys = []
+        if not hasattr(self, "last_cleanup_errors"):
+            self.last_cleanup_errors = []
+
+    def _track_button_down(self, button) -> None:
+        self._ensure_held_state()
+        if button not in self.held_buttons:
+            self.held_buttons.append(button)
+
+    def _track_button_up(self, button) -> None:
+        self._ensure_held_state()
+        if button in self.held_buttons:
+            self.held_buttons.remove(button)
+
+    def _track_key_down(self, key) -> None:
+        self._ensure_held_state()
+        if key not in self.held_keys:
+            self.held_keys.append(key)
+
+    def _track_key_up(self, key) -> None:
+        self._ensure_held_state()
+        if key in self.held_keys:
+            self.held_keys.remove(key)
+
+    def release_all(self) -> list[tuple[str, object]]:
+        """Idempotently release tracked held buttons/keys/clients.
+
+        For ydotool releases tracked buttons/keys with ``mouseup``/``keyup``;
+        for the virtual pointer/keyboard clients delegates to their own
+        idempotent ``release_all`` when available.  Safe no-op when idle.
+        """
+        self._ensure_held_state()
+        released: list[tuple[str, object]] = []
+        errors: list[Exception] = []
+        buttons = list(self.held_buttons)
+        keys = list(self.held_keys)
+        self.held_buttons.clear()
+        self.held_keys.clear()
+        if self.tool == "ydotool":
+            for button in reversed(buttons):
+                try:
+                    self._ydotool("mouseup", str(button))
+                except Exception as exc:
+                    errors.append(exc)
+                released.append(("button", button))
+            for key in reversed(keys):
+                try:
+                    self._ydotool("keyup", str(key))
+                except Exception as exc:
+                    errors.append(exc)
+                released.append(("key", key))
+        else:
+            for button in reversed(buttons):
+                released.append(("button", button))
+            for key in reversed(keys):
+                released.append(("key", key))
+        for client_attr in ("_vk", "_ptr"):
+            client = getattr(self, client_attr, None)
+            if client is None:
+                continue
+            fn = getattr(client, "release_all", None)
+            if callable(fn):
+                try:
+                    fn()
+                except Exception as exc:
+                    errors.append(exc)
+        self.last_cleanup_errors = errors
+        if _logging_active():
+            _log_action_event(
+                "release_all",
+                {"backend": self.name, "tool": getattr(self, "tool", None),
+                 "released": released, "error_count": len(errors),
+                 "errors": [_error_text(e) for e in errors[:5]]},
+                level=(logging.WARNING if errors else logging.DEBUG),
+                component="input_backend")
+        return released
+
+    def let_go(self) -> list[tuple[str, object]]:
+        released = self.release_all()
+        if _logging_active():
+            _log_action_event(
+                "let_go",
+                {"backend": self.name, "tool": getattr(self, "tool", None),
+                 "released": released,
+                 "error_count": len(self.last_cleanup_errors),
+                 "errors": [_error_text(e)
+                            for e in self.last_cleanup_errors[:5]]},
+                component="input_backend")
+        return released
+
+    def user_modifier_pressed(self) -> bool:
+        # Wayland has no portable global keymap query without portal consent.
+        return False
+
+    def user_active(self) -> bool:
+        return bool(getattr(self, "user_moved", False))
 
     def _virtual(self):
         if self._vk is None:
@@ -463,6 +1284,10 @@ class WaylandInputBackend:
         return True
 
     def close(self) -> None:
+        try:
+            self.release_all()
+        except Exception:
+            pass
         if self._vk is not None:
             self._vk.close()
             self._vk = None
@@ -496,8 +1321,30 @@ class WaylandInputBackend:
             self._pointer().click_at(x, y, button=BTN_RIGHT)
     def drag(self, x1, y1, x2, y2):
         if self.tool == "ydotool":
+            self._ensure_held_state()
             self.move(x1, y1)
-            self._ydotool("mousedown", "0xC0"); self.move(x2, y2); self._ydotool("mouseup", "0xC0")
+            pressed = False
+            failed = False
+            try:
+                self._ydotool("mousedown", "0xC0")
+                self._track_button_down("0xC0")
+                pressed = True
+                self.move(x2, y2)
+            except BaseException:
+                failed = True
+                raise
+            finally:
+                errors: list[Exception] = []
+                if pressed:
+                    try:
+                        self._ydotool("mouseup", "0xC0")
+                    except Exception as exc:
+                        errors.append(exc)
+                    self._track_button_up("0xC0")
+                if errors:
+                    self.last_cleanup_errors = errors
+                    if not failed:
+                        raise errors[0]
         elif self._sway_drag(x1, y1, x2, y2):
             return
         else:
@@ -535,13 +1382,24 @@ class WaylandInputBackend:
         if self.tool == "wlvirtual":
             self._virtual().press_key(tuple(keys))
         elif self.tool == "ydotool":
-            self._ydotool("key", "+".join(str(k) for k in keys))
+            key_list = [str(k) for k in keys]
+            try:
+                self._ydotool("key", "+".join(key_list))
+            except BaseException:
+                for key in reversed(key_list):
+                    try:
+                        self._ydotool("keyup", key)
+                    except Exception:
+                        pass
+                raise
         else:
             _run(self._wtype_key_argv(keys))
+    def open_url(self, url):
+        _open_url(url)
+
     def open_app(self, app):
-        if not shutil.which("gtk-launch"):
-            raise BackendUnavailable("gtk-launch not found; cannot launch apps on Wayland.")
-        _gtk_launch(app)
+        _launch_app(app)
+
     def send_message(self, text):
         self.type_text(text); self.press_key(("Return",))
     def delete_file(self, target):
@@ -586,7 +1444,7 @@ def resolve_input_backend(kind: str):
 _BASE_DELAY = {"move": 0.01, "click": 0.02, "double_click": 0.03,
                "right_click": 0.02, "drag": 0.05, "scroll": 0.015,
                "type": 0.01, "key": 0.015, "open_app": 0.05,
-               "activate_window": 0.02, "wait": 0.0}
+               "open_url": 0.05, "activate_window": 0.02, "wait": 0.0}
 
 
 class ActionPreempted(Exception):
@@ -622,27 +1480,110 @@ class ActionExecutor:
             if self._poll():
                 raise ActionPreempted("pacing preempted by poll callback")
 
+    def _release_backend(self) -> None:
+        """Best-effort release of held backend input after an exception or
+        preemption; backends without release hooks are left alone."""
+        backend = self.backend
+        released_any = False
+        hooks_tried = []
+        for name in ("release_all", "let_go"):
+            fn = getattr(backend, name, None)
+            if name == "let_go" and released_any:
+                break
+            if callable(fn):
+                released_any = True
+                hooks_tried.append(name)
+                try:
+                    fn()
+                except Exception:
+                    pass
+        if _logging_active():
+            _log_action_event(
+                "release_input",
+                {"backend": _backend_label(backend), "hooks": hooks_tried,
+                 "released_any": released_any},
+                component="input_backend")
+
     def execute(self, action: Action) -> float:
         b, a = self.backend, action.args
         kind = action.kind
-        if kind == "move": b.move(a["x"], a["y"])
-        elif kind == "click": b.click(a.get("x", 0), a.get("y", 0))
-        elif kind == "double_click": b.double_click(a.get("x", 0), a.get("y", 0))
-        elif kind == "right_click": b.right_click(a.get("x", 0), a.get("y", 0))
-        elif kind == "drag":
-            b.drag(a.get("x1", a.get("x", 0)), a.get("y1", a.get("y", 0)), a["x"], a["y"])
-        elif kind == "scroll": b.scroll(a.get("direction", "down"), int(a.get("amount", 3)))
-        elif kind == "type": b.type_text(str(a.get("text", "")))
-        elif kind == "key": b.press_key(tuple(a.get("keys", [])) or ("Return",))
-        elif kind == "open_app": b.open_app(str(a.get("app", "")))
-        elif kind == "activate_window": b.activate_window(str(a.get("title", "")))
-        elif kind == "send_message": b.send_message(str(a.get("text", "")))
-        elif kind == "delete_file": b.delete_file(str(a.get("target", "")))
-        elif kind in ("wait", "annotate", "overlay_text", "speak"):
-            pass  # handled by session/overlay, no desktop input
-        else:  # pragma: no cover - Action validates kinds
-            raise ValueError(f"cannot execute kind {kind!r}")
-        delay = _BASE_DELAY.get(kind, 0.02) / self.cursor_speed
-        if delay > 0:
-            self._pace(delay)
-        return delay
+        active = _logging_active()
+        start = time.perf_counter() if active else 0.0
+        planned_delay = _BASE_DELAY.get(kind, 0.02) / self.cursor_speed
+        delay = None
+        status = "ok"
+        error_text = None
+        preempted = False
+        if active:
+            _log_action_event(
+                "action_start",
+                {"kind": kind, "args": dict(a) if isinstance(a, dict) else a,
+                 "source": getattr(action, "source", ""),
+                 "backend": _backend_label(b),
+                 "cursor_speed": self.cursor_speed},
+                component="action")
+        try:
+            if kind == "move": b.move(a["x"], a["y"])
+            elif kind == "click": b.click(a.get("x", 0), a.get("y", 0))
+            elif kind == "double_click": b.double_click(a.get("x", 0), a.get("y", 0))
+            elif kind == "right_click": b.right_click(a.get("x", 0), a.get("y", 0))
+            elif kind == "drag":
+                b.drag(a.get("x1", a.get("x", 0)), a.get("y1", a.get("y", 0)), a["x"], a["y"])
+            elif kind == "scroll": b.scroll(a.get("direction", "down"), int(a.get("amount", 3)))
+            elif kind == "type": b.type_text(str(a.get("text", "")))
+            elif kind == "key": b.press_key(tuple(a.get("keys", [])) or ("Return",))
+            elif kind == "open_app": b.open_app(str(a.get("app", "")))
+            elif kind == "open_url":
+                url = validate_url(a.get("url"))
+                opener = getattr(b, "open_url", None)
+                if callable(opener):
+                    opener(url)
+                else:
+                    _open_url(url)
+            elif kind == "activate_window": b.activate_window(str(a.get("title", "")))
+            elif kind == "send_message": b.send_message(str(a.get("text", "")))
+            elif kind == "delete_file": b.delete_file(str(a.get("target", "")))
+            elif kind in ("wait", "annotate", "overlay_text", "speak"):
+                pass  # handled by session/overlay, no desktop input
+            else:  # pragma: no cover - Action validates kinds
+                raise ValueError(f"cannot execute kind {kind!r}")
+            delay = _BASE_DELAY.get(kind, 0.02) / self.cursor_speed
+            if delay > 0:
+                self._pace(delay)
+            return delay
+        except ActionPreempted as exc:
+            preempted = True
+            status = "preempted"
+            error_text = _error_text(exc)
+            self._release_backend()
+            raise
+        except BaseException as exc:
+            status = "error"
+            error_text = _error_text(exc)
+            self._release_backend()
+            raise
+        finally:
+            if active:
+                try:
+                    delay_value = (delay if delay is not None
+                                   else planned_delay)
+                    data = {
+                        "kind": kind,
+                        "args": (dict(a) if isinstance(a, dict) else a),
+                        "source": getattr(action, "source", ""),
+                        "backend": _backend_label(b),
+                        "status": status,
+                        "duration_ms": (
+                            time.perf_counter() - start) * 1000.0,
+                        "delay_s": delay_value,
+                        "delay": delay_value,
+                        "planned_delay_s": planned_delay,
+                        "preempted": preempted,
+                        "error": error_text,
+                    }
+                    _log_action_event(
+                        "action_end", data, component="action",
+                        level=(logging.WARNING if status == "error"
+                               else logging.DEBUG))
+                except Exception:
+                    pass

@@ -398,5 +398,418 @@ class TestSwayDragFallback(unittest.TestCase):
             self.assertIn("[con_id=5] move down 80 px", calls)
 
 
+class TestHeldInputCleanup(unittest.TestCase):
+    def test_synthetic_drag_and_press_release_on_failure_and_idempotent(self):
+        b = SyntheticInputBackend()
+        orig = b._record
+        def boom(action):
+            raise OSError("simulated input failure")
+        b._record = boom
+        with self.assertRaises(OSError):
+            b.drag(1, 2, 3, 4)
+        self.assertEqual(b.held_buttons, [])
+        with self.assertRaises(OSError):
+            b.press_key(("ctrl", "c"))
+        self.assertEqual(b.held_keys, [])
+        b.mouse_down(1)
+        b.key_down("shift")
+        self.assertTrue(b.user_active() is False)
+        b.simulate_user_move(5, 6)
+        self.assertTrue(b.user_active())
+        self.assertEqual(b.release_all(), [("button", 1), ("key", "shift")])
+        self.assertEqual(b.release_all(), [])
+        self.assertEqual(b.let_go(), [])
+        self.assertEqual(b.held_buttons, [])
+        self.assertEqual(b.held_keys, [])
+        self.assertFalse(b.user_modifier_pressed())
+        b._record = orig
+
+    def test_x11_drag_releases_mouse_and_alt_on_exception(self):
+        import openskydive.input_backends as ib
+        from unittest.mock import patch
+        backend = object.__new__(ib.X11InputBackend)
+        backend._expected_window = None
+        calls = []
+        move_count = {"n": 0}
+        def fake_run(argv, **kw):
+            calls.append(list(argv))
+            if argv[1] == "mousemove":
+                move_count["n"] += 1
+                if move_count["n"] >= 2:
+                    raise OSError("motion failed")
+        saved = os.environ.get("OPENSKYDIVE_X11_DRAG_ALT")
+        os.environ["OPENSKYDIVE_X11_DRAG_ALT"] = "1"
+        try:
+            with patch.object(ib, "_run", side_effect=fake_run), \
+                 patch.object(ib.time, "sleep", lambda s: None):
+                with self.assertRaises(OSError):
+                    backend.drag(0, 0, 100, 100)
+        finally:
+            if saved is None:
+                os.environ.pop("OPENSKYDIVE_X11_DRAG_ALT", None)
+            else:
+                os.environ["OPENSKYDIVE_X11_DRAG_ALT"] = saved
+        self.assertIn(["xdotool", "mouseup", "1"], calls)
+        self.assertIn(["xdotool", "keyup", "alt"], calls)
+        self.assertLess(calls.index(["xdotool", "mouseup", "1"]),
+                        calls.index(["xdotool", "keyup", "alt"]))
+        self.assertEqual(backend.held_buttons, [])
+        self.assertEqual(backend.held_keys, [])
+
+    def test_x11_release_all_idempotent_and_safe_on_error(self):
+        import openskydive.input_backends as ib
+        from unittest.mock import patch
+        backend = object.__new__(ib.X11InputBackend)
+        backend.held_buttons = [1, 3]
+        backend.held_keys = ["alt"]
+        calls = []
+        def fake_run(argv, **kw):
+            calls.append(list(argv))
+            raise OSError("display gone")
+        with patch.object(ib, "_run", side_effect=fake_run):
+            released = backend.release_all()
+        self.assertEqual(released,
+                         [("button", 3), ("button", 1), ("key", "alt")])
+        self.assertEqual(len(backend.last_cleanup_errors), 3)
+        self.assertEqual(backend.held_buttons, [])
+        self.assertEqual(backend.held_keys, [])
+        n = len(calls)
+        self.assertEqual(backend.release_all(), [])
+        self.assertEqual(backend.let_go(), [])
+        self.assertEqual(len(calls), n)
+
+    def test_x11_user_modifier_guard_returns_false_without_display(self):
+        import openskydive.input_backends as ib
+        backend = object.__new__(ib.X11InputBackend)
+        saved = os.environ.pop("DISPLAY", None)
+        try:
+            self.assertFalse(backend.user_modifier_pressed())
+            backend.user_moved = True
+            self.assertTrue(backend.user_active())
+        finally:
+            if saved is not None:
+                os.environ["DISPLAY"] = saved
+
+    def test_executor_calls_release_on_exception_and_preemption(self):
+        from openskydive.input_backends import ActionExecutor, ActionPreempted
+        from unittest.mock import patch
+        import openskydive.input_backends as ib
+        class FakeBackend:
+            def __init__(self, fail=False):
+                self.releases = 0
+                self.fail = fail
+            def drag(self, *a):
+                if self.fail:
+                    raise OSError("drag broke")
+            def click(self, *a):
+                return None
+            def release_all(self):
+                self.releases += 1
+                return []
+        b = FakeBackend(fail=True)
+        ex = ActionExecutor(b, sleep=lambda s: None)
+        with self.assertRaises(OSError):
+            ex.execute(Action("drag", {"x1": 1, "y1": 2, "x": 3, "y": 4}))
+        self.assertEqual(b.releases, 1)
+        b2 = FakeBackend()
+        ex2 = ActionExecutor(b2, sleep=lambda s: None,
+                             poll=lambda: True)
+        with self.assertRaises(ActionPreempted):
+            ex2.execute(Action("click", {"x": 1, "y": 2}))
+        self.assertEqual(b2.releases, 1)
+
+    def test_wayland_ydotool_drag_releases_button_on_exception(self):
+        import openskydive.input_backends as ib
+        backend = object.__new__(ib.WaylandInputBackend)
+        backend.tool = "ydotool"
+        backend._vk = None
+        backend._ptr = None
+        backend.held_buttons = []
+        backend.held_keys = []
+        calls = []
+        def fake_ydotool(*args, stdin_text=None):
+            calls.append(args)
+            if args == ("mousemove", "-x", "20", "-y", "30"):
+                raise OSError("move failed")
+        backend._ydotool = fake_ydotool
+        with self.assertRaises(OSError):
+            backend.drag(10, 10, 20, 30)
+        self.assertIn(("mousedown", "0xC0"), calls)
+        self.assertEqual(calls[-1], ("mouseup", "0xC0"))
+        self.assertEqual(backend.held_buttons, [])
+        self.assertEqual(backend.release_all(), [])
+        self.assertEqual(backend.let_go(), [])
+        self.assertFalse(backend.user_modifier_pressed())
+        self.assertFalse(backend.user_active())
+        backend.user_moved = True
+        self.assertTrue(backend.user_active())
+
+    def test_wayland_release_all_idempotent(self):
+        import openskydive.input_backends as ib
+        backend = object.__new__(ib.WaylandInputBackend)
+        backend.tool = "ydotool"
+        backend._vk = None
+        backend._ptr = None
+        backend.held_buttons = ["0xC0"]
+        backend.held_keys = ["ctrl"]
+        calls = []
+        backend._ydotool = lambda *a, stdin_text=None: calls.append(a)
+        released = backend.release_all()
+        self.assertEqual(released, [("button", "0xC0"), ("key", "ctrl")])
+        self.assertEqual(calls, [("mouseup", "0xC0"), ("keyup", "ctrl")])
+        n = len(calls)
+        self.assertEqual(backend.release_all(), [])
+        self.assertEqual(backend.let_go(), [])
+        self.assertEqual(len(calls), n)
+
+    def test_wayland_ydotool_drag_mock_subprocess_releases_button(self):
+        import subprocess
+        from unittest.mock import patch
+        import openskydive.input_backends as ib
+        backend = object.__new__(ib.WaylandInputBackend)
+        backend.tool = "ydotool"
+        backend._vk = None
+        backend._ptr = None
+        backend.held_buttons = []
+        backend.held_keys = []
+        backend.last_cleanup_errors = []
+        calls = []
+        def fake_run(argv, **kw):
+            calls.append(list(argv))
+            # args: ydotool mousemove -x 20 -y 30 fails; everything else ok
+            if argv[:5] == ["ydotool", "mousemove", "-x", "20", "-y"]:
+                raise subprocess.CalledProcessError(1, argv, stderr="no")
+            return None
+        with patch.object(ib.subprocess, "run", side_effect=fake_run):
+            with self.assertRaises(ib.BackendUnavailable):
+                backend.drag(10, 10, 20, 30)
+        self.assertIn(["ydotool", "mousedown", "0xC0"], calls)
+        self.assertEqual(calls[-1], ["ydotool", "mouseup", "0xC0"])
+        self.assertEqual(backend.held_buttons, [])
+
+    def test_wayland_ydotool_press_key_attempts_keyup_on_error(self):
+        import openskydive.input_backends as ib
+        backend = object.__new__(ib.WaylandInputBackend)
+        backend.tool = "ydotool"
+        backend._vk = None
+        backend._ptr = None
+        calls = []
+        def fake(*args, stdin_text=None):
+            calls.append(args)
+            if args[0] == "key":
+                raise OSError("key failed")
+        backend._ydotool = fake
+        with self.assertRaises(OSError):
+            backend.press_key(("ctrl", "c"))
+        self.assertIn(("keyup", "c"), calls)
+        self.assertIn(("keyup", "ctrl"), calls)
+
+
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestOpenUrlAndAppFallback(unittest.TestCase):
+    def test_executor_dispatches_open_url_with_delay(self):
+        from openskydive.input_backends import _BASE_DELAY
+        backend = SyntheticInputBackend()
+        sleeps = []
+        ex = ActionExecutor(backend, sleep=sleeps.append)
+        action = Action("open_url", {"url": "https://www.youtube.com"}, "p")
+        delay = ex.execute(action)
+        self.assertEqual([a.kind for a in backend.executed], ["open_url"])
+        self.assertEqual(backend.executed[0].args,
+                         {"url": "https://www.youtube.com"})
+        self.assertAlmostEqual(delay, _BASE_DELAY["open_url"])
+        self.assertEqual(sleeps, [_BASE_DELAY["open_url"]])
+
+    def test_open_url_prefers_chrome_argv_no_shell(self):
+        from unittest.mock import patch
+        import openskydive.input_backends as ib
+        calls = []
+        which = {
+            "google-chrome": "/usr/bin/google-chrome",
+            "chromium": "/usr/bin/chromium",
+        }
+        with patch.object(ib.shutil, "which",
+                          side_effect=lambda name: which.get(name)), \
+             patch.object(ib.subprocess, "Popen",
+                          side_effect=lambda *a, **kw: calls.append((a, kw))):
+            ib._open_url("https://www.youtube.com/watch?v=abc&t=1")
+        self.assertEqual(len(calls), 1)
+        args, kw = calls[0]
+        self.assertEqual(args[0],
+                         ["/usr/bin/google-chrome", "--new-window",
+                          "https://www.youtube.com/watch?v=abc&t=1"])
+        self.assertNotIn("shell", kw)
+        self.assertTrue(kw.get("start_new_session"))
+        self.assertIs(kw.get("stdout"), ib.subprocess.DEVNULL)
+        self.assertIs(kw.get("stderr"), ib.subprocess.DEVNULL)
+
+    def test_open_url_browser_fallbacks(self):
+        from unittest.mock import patch
+        import openskydive.input_backends as ib
+        url = "https://example.com/a?b=1"
+        cases = [
+            ({"chromium": "/usr/bin/chromium"},
+             ["/usr/bin/chromium", "--new-window", url]),
+            ({"xdg-open": "/usr/bin/xdg-open"},
+             ["/usr/bin/xdg-open", url]),
+            ({"gio": "/usr/bin/gio"},
+             ["/usr/bin/gio", "open", url]),
+        ]
+        for which, expected in cases:
+            with self.subTest(expected=expected[0]):
+                calls = []
+                with patch.object(ib.shutil, "which",
+                                  side_effect=lambda name, w=which: w.get(name)), \
+                     patch.object(ib.subprocess, "Popen",
+                                  side_effect=lambda *a, **kw: calls.append((a, kw))):
+                    ib._open_url(url)
+                self.assertEqual(len(calls), 1)
+                self.assertEqual(calls[0][0][0], expected)
+                self.assertNotIn("shell", calls[0][1])
+
+    def test_open_url_webbrowser_last_resort_and_total_failure(self):
+        from unittest.mock import patch
+        import openskydive.input_backends as ib
+        url = "https://example.com"
+        with patch.object(ib.shutil, "which", return_value=None), \
+             patch.object(ib.webbrowser, "open", return_value=True) as wb, \
+             patch.object(ib.subprocess, "Popen") as popen:
+            ib._open_url(url)
+        wb.assert_called_once_with(url, new=2)
+        popen.assert_not_called()
+        with patch.object(ib.shutil, "which", return_value=None), \
+             patch.object(ib.webbrowser, "open", return_value=False):
+            with self.assertRaises(ib.BackendUnavailable) as cm:
+                ib._open_url(url)
+        self.assertIn("no browser", str(cm.exception))
+        self.assertIn("xdg-open", str(cm.exception))
+
+    def test_open_url_popen_error_becomes_backend_unavailable(self):
+        from unittest.mock import patch
+        import openskydive.input_backends as ib
+        with patch.object(ib.shutil, "which",
+                          side_effect=lambda n: "/usr/bin/google-chrome"
+                          if n == "google-chrome" else None), \
+             patch.object(ib.subprocess, "Popen",
+                          side_effect=OSError("spawn failed")):
+            with self.assertRaises(ib.BackendUnavailable) as cm:
+                ib._open_url("https://example.com")
+        self.assertIn("could not launch", str(cm.exception))
+
+    def test_open_app_url_or_domain_routes_to_open_url(self):
+        from unittest.mock import patch
+        import openskydive.input_backends as ib
+        backend = object.__new__(ib.WaylandInputBackend)
+        opened = []
+        with patch.object(ib, "_open_url", side_effect=opened.append), \
+             patch.object(ib, "_gtk_launch",
+                          side_effect=AssertionError("must not gtk-launch URL")), \
+             patch.object(ib.subprocess, "Popen",
+                          side_effect=AssertionError("must not spawn directly")):
+            backend.open_app("https://example.com/path?q=1")
+            backend.open_app("youtube.com/watch?v=123")
+        self.assertEqual(opened, [
+            "https://example.com/path?q=1",
+            "https://youtube.com/watch?v=123",
+        ])
+
+    def test_open_app_known_web_service_falls_back_to_browser_url(self):
+        from unittest.mock import patch
+        import openskydive.input_backends as ib
+        backend = object.__new__(ib.WaylandInputBackend)
+        expected = {
+            "youtube": "https://www.youtube.com",
+            "google": "https://www.google.com",
+            "gmail": "https://mail.google.com",
+            "maps": "https://maps.google.com",
+            "github": "https://github.com",
+            "twitter": "https://x.com",
+            "x": "https://x.com",
+            "netflix": "https://www.netflix.com",
+        }
+        for app, url in expected.items():
+            with self.subTest(app=app):
+                opened = []
+                with patch.object(ib.shutil, "which",
+                                  side_effect=lambda n: "/usr/bin/gtk-launch"
+                                  if n == "gtk-launch" else None), \
+                     patch.object(ib, "_gtk_launch",
+                                  side_effect=ib.BackendUnavailable(
+                                      "gtk-launch: no such application")), \
+                     patch.object(ib, "_open_url", side_effect=opened.append):
+                    backend.open_app(app)
+                self.assertEqual(opened, [url])
+
+    def test_open_app_browser_alias_launches_browser_binary_detached(self):
+        from unittest.mock import patch
+        import openskydive.input_backends as ib
+        backend = object.__new__(ib.WaylandInputBackend)
+        calls = []
+        def which(name):
+            if name == "gtk-launch":
+                return "/usr/bin/gtk-launch"
+            if name == "google-chrome":
+                return "/usr/bin/google-chrome"
+            return None
+        with patch.object(ib.shutil, "which", side_effect=which), \
+             patch.object(ib, "_gtk_launch",
+                          side_effect=ib.BackendUnavailable("no such app")), \
+             patch.object(ib.subprocess, "Popen",
+                          side_effect=lambda *a, **kw: calls.append((a, kw))):
+            backend.open_app("Chrome")
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0][0][0],
+                         ["/usr/bin/google-chrome", "--new-window"])
+        self.assertTrue(calls[0][1].get("start_new_session"))
+        self.assertNotIn("shell", calls[0][1])
+
+    def test_open_app_unknown_failure_is_clear_and_suggests_open_url(self):
+        from unittest.mock import patch
+        import openskydive.input_backends as ib
+        backend = object.__new__(ib.WaylandInputBackend)
+        with patch.object(ib.shutil, "which",
+                          side_effect=lambda n: "/usr/bin/gtk-launch"
+                          if n == "gtk-launch" else None), \
+             patch.object(ib, "_gtk_launch",
+                          side_effect=ib.BackendUnavailable(
+                              "gtk-launch: no such application")):
+            with self.assertRaises(ib.BackendUnavailable) as cm:
+                backend.open_app("nope")
+        msg = str(cm.exception)
+        self.assertIn("nope", msg)
+        self.assertIn("open_url", msg)
+        self.assertIn("tried", msg)
+        self.assertLess(len(msg), 300)
+
+    def test_open_app_rejects_sentence_and_long_names_before_gtk_launch(self):
+        from unittest.mock import patch
+        import openskydive.input_backends as ib
+        backend = object.__new__(ib.WaylandInputBackend)
+        sentence = "Chrome navigate to YouTube and play video"
+        with patch.object(ib, "_gtk_launch",
+                          side_effect=AssertionError("must not launch sentence")), \
+             patch.object(ib.subprocess, "Popen",
+                          side_effect=AssertionError("must not spawn sentence")):
+            for bad in (sentence, "a" * 81):
+                with self.subTest(bad=bad[:20]):
+                    with self.assertRaises(ib.BackendUnavailable) as cm:
+                        backend.open_app(bad)
+                    self.assertIn("open_url", str(cm.exception))
+            # Spaces in legitimate app names are still accepted and reach
+            # the normal gtk-launch path.
+            with patch.object(ib.shutil, "which",
+                              side_effect=lambda n: "/usr/bin/gtk-launch"
+                              if n == "gtk-launch" else None), \
+                 patch.object(ib, "_gtk_launch") as gtk:
+                backend.open_app("Visual Studio Code")
+            gtk.assert_called_once_with("Visual Studio Code")
+
+    def test_synthetic_open_app_url_records_open_url(self):
+        b = SyntheticInputBackend()
+        b.open_app("youtube.com/watch?v=1")
+        self.assertEqual([a.kind for a in b.executed], ["open_url"])
+        self.assertEqual(b.executed[0].args["url"],
+                         "https://youtube.com/watch?v=1")
