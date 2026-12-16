@@ -24,3 +24,6 @@ openskydive = "openskydive.cli:main"
 
 [tool.setuptools.packages.find]
 include = ["openskydive*"]
+
+[tool.setuptools.package-data]
+openskydive = ["webui/static/*", "webui/static/assets/*"]
