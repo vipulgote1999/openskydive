@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=OpenSkydive
+GenericName=Computer-use agent
+Comment=Linux digital twin of OpenAI Skydive — tell it what to do by speaking or typing, watch it happen. Install with: pip install -e . (provides the `openskydive` command)
+Exec=openskydive
+Icon=utilities-terminal
+Terminal=true
+Categories=Utility;
+Keywords=agent;automation;accessibility;computer-use;
+StartupNotify=true
