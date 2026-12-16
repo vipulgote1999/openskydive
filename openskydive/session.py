@@ -39,6 +39,7 @@ class SessionResult:
     blocked: list[str] = field(default_factory=list)
     denied: list[str] = field(default_factory=list)
     stopped_by: str | None = None   # None | "stop" | "takeover" | "no-frame"
+    steered: list[str] = field(default_factory=list)  # mid-task steering texts applied
     frames_produced: int = 0
     frames_consumed: int = 0
     events: list[Event] = field(default_factory=list)
@@ -55,6 +56,7 @@ class SessionConfig:
     frame_wait_timeout: float = 0.5     # max wait for the feed to advance per step
     max_seconds: float | None = None    # per-instruction wall-clock budget
     usage_limit_s: float | None = None  # cumulative session budget (F13 local analogue)
+    max_steers: int = 10             # mid-task steering segments per instruction (F3)
     provider_timeout_s: float | None = None  # per-plan-call hang budget
     stream_frames: int = 8               # recent frames sent to plan_stream providers (F1)
     first_frame_timeout: float = 2.0     # initial frame wait (slow sources: portal)
@@ -102,6 +104,35 @@ class AgentSession:
         # listening while running). Local analogue of Skydive usage
         # limits drawn from a plan allowance (F13); see usage_report().
         self.usage_used_s = 0.0
+        # Conversational memory (F3 steering): rendered prior turns
+        # ("user: ..." / "agent: ...") fed to the planner alongside
+        # executed-action descriptions. In-memory only (F12).
+        self.conversation: list[str] = []
+        self._steer_queue: deque[str] = deque()
+        # Optional external queue (CLI type-ahead inbox): lines typed
+        # while a task runs are drained as steering between steps.
+        self.steer_inbox = None
+
+    def queue_steer(self, text: str) -> int:
+        """Queue a mid-task steering instruction; it takes effect
+        between steps of the currently running instruction (or at the
+        start of the next one). Returns the pending steer count."""
+        text = (text or "").strip()
+        if text:
+            self._steer_queue.append(text)
+        return len(self._steer_queue)
+
+    def _next_steer(self) -> str | None:
+        if self.steer_inbox is not None:
+            try:
+                line = self.steer_inbox.get_nowait()
+            except Exception:
+                line = None
+            if line and str(line).strip():
+                return str(line).strip()
+        if self._steer_queue:
+            return self._steer_queue.popleft()
+        return None
 
     def usage_report(self) -> dict:
         limit = self.config.usage_limit_s
@@ -328,6 +359,7 @@ class AgentSession:
         self._expected_pointer = self._safe_pointer()
         self._event(result, "instruction", instruction)
         self._event(result, "input_mode", input_mode)
+        self.conversation.append(f"user: {instruction}")
 
         buffer = LatestFrameBuffer()
         producer = FrameProducer(self.frame_source, buffer, self.config.fps)
@@ -348,7 +380,8 @@ class AgentSession:
             # frame, execute it, then wait for the live feed to advance
             # and re-plan from a fresher frame. The whole batch is never
             # executed blind from a single screenshot.
-            seen = list(self.history)
+            # Planner history = conversation turns so far + executed actions.
+            seen = list(self.conversation) + list(self.history)
             current = frame
             # Recent perceived frames (chronological) for plan_stream
             # providers: the model-facing stream (F1). In-memory only.
@@ -377,6 +410,18 @@ class AgentSession:
                                 f"({self.usage_report()['used_s']}s used, "
                                 f"limit {self.config.usage_limit_s}s)")
                     break
+                # Mid-task steering (F3): a queued steer changes the
+                # instruction between steps and resets the segment's
+                # step budget; stop/deadline/usage checks above win.
+                if len(result.steered) < self.config.max_steers:
+                    nxt = self._next_steer()
+                    if nxt is not None:
+                        instruction = nxt
+                        result.steered.append(nxt)
+                        self.conversation.append(f"user: {nxt}")
+                        seen.append(f"user: {nxt}")
+                        self._event(result, "steer", nxt)
+                        steps = 0
                 if self._takeover_detected():
                     abort = self._wait_out_takeover(result)
                     if abort:
@@ -471,5 +516,8 @@ class AgentSession:
             result.frames_produced = buffer.produced
             result.frames_consumed = buffer.consumed
             self.usage_used_s += time.monotonic() - start_t
+            self.conversation.append(
+                f"agent: executed={len(result.executed)} "
+                f"stopped_by={result.stopped_by or '-'}")
             if self.state == "running":
                 self.state = "idle"
