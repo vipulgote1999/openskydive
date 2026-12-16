@@ -97,5 +97,16 @@ class TestBenchmark(unittest.TestCase):
         self.assertIn("elapsed=12.5s", text)
 
 
+    def test_format_live_x11_http_session_report(self):
+        from openskydive.benchmark import (
+            format_live_x11_http_session_report)
+        text = format_live_x11_http_session_report({
+            "mode": "live-x11-http-session", "passed": True,
+            "elapsed_s": 3.25, "step_median_ms": 500.0,
+            "frames_consumed": 4, "executed": ["type text='echo x'"]})
+        self.assertIn("live-x11-http-session", text)
+        self.assertIn("PASS x11-http-session-loop", text)
+
+
 if __name__ == "__main__":
     unittest.main()
