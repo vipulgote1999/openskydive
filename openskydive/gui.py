@@ -89,10 +89,24 @@ def _result_summary(result) -> str:
     return f"Done: {result}"[:80]
 
 
-class ControlWindow:
-    """Tk window: instruction entry + Run/Stop + cursor-speed scale."""
+def _make_root(tk, parent=None):
+    """Hosting seam: with a host `parent` widget, build a Toplevel
+    inside the host's Tk root (host owns the mainloop — the in-app
+    embedding design); standalone, create our own Tk root."""
+    if parent is not None:
+        return tk.Toplevel(parent)
+    return tk.Tk()
 
-    def __init__(self, controller: GuiController):
+
+class ControlWindow:
+    """Tk window: instruction entry + Run/Stop + cursor-speed scale.
+
+    Standalone by default (own Tk root); pass `parent` (a host-app
+    widget) to embed as a Toplevel — the host then owns the mainloop
+    and lifecycle, we only own the toplevel's widgets/status polling.
+    """
+
+    def __init__(self, controller: GuiController, parent=None):
         try:
             import tkinter as tk
         except Exception as exc:
@@ -101,7 +115,7 @@ class ControlWindow:
             raise BackendUnavailable("GUI requires DISPLAY (X11/XWayland).")
         self._tk = tk
         self.controller = controller
-        self.root = tk.Tk()
+        self.root = _make_root(tk, parent)
         self.root.title("OpenSkydive")
         tk.Label(self.root, text="Instruction:").pack(anchor="w", padx=8, pady=(8, 0))
         self._entry = tk.Entry(self.root, width=64)
@@ -161,7 +175,10 @@ class ControlWindow:
             pass
 
 
-def run_gui(session) -> None:
-    """Open the control window for `session` and run its mainloop."""
-    window = ControlWindow(GuiController(session))
-    window.mainloop()
+def run_gui(session, parent=None) -> None:
+    """Open the control window for `session` and run its mainloop.
+    With `parent`, embeds as a Toplevel and returns after building
+    (the host's mainloop drives it from there)."""
+    window = ControlWindow(GuiController(session), parent=parent)
+    if parent is None:
+        window.mainloop()
