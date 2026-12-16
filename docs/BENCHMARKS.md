@@ -1069,3 +1069,23 @@ clear first): drags landed exactly at instructed coords
 ((800,650)->(1100,720) etc.), R/T shortcuts created three labeled
 boxes — Input Embedding (bottom), Multi-Head Attention (middle),
 Output (top) — screenshot-verified, 37.7 s, 1 LLM plan call.
+
+## Live D1-Omni desktop run — real clicks + native audio (recorded 2026-12-16)
+
+D1OmniProvider (llama.cpp :18080, Dexter co-resident), real X11
+frames, REAL xdotool input, visible TkOverlay, synthetic-free
+desktop. Independently re-verified this turn (server health ok,
+VRAM total 5,557 MiB both servers).
+
+```
+center-click @d1-omni: executed=[click 960,540 x3 -> repeat-limit] elapsed=1.2s mouse_after=(960,540) screenshot: click selected the Excalidraw Multi-Head Attention box at screen center
+icon-click @d1-omni:   executed=[] (present-gate judged target absent at <=960px downscale) elapsed=0.2s
+audio-tone @d1-omni:   1s 440Hz PCM via plan_from_audio elapsed=0.22s executed=[] (pipeline latency measured; tone carries no instruction)
+```
+
+Positioning: d1 = millisecond native-audio triage/coarse clicks
+(3x3 grid, ~1/3-screen precision, center cell exact here);
+Dexter remains the precise manipulator; chat LLM the planner.
+Token-level streaming remains unimplemented everywhere: d1 is a
+single-pass decision model (no token generation), Dexter is
+turn-based gesture chunks, chat providers are request/response.
