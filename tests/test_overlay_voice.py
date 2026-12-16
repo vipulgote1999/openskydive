@@ -135,6 +135,23 @@ class TestLayerShellAnnotationGeometry(unittest.TestCase):
         self.assertGreater(w, 0)
         self.assertGreater(h, 0)
 
+    def test_paint_annotations_draws_every_active_circle(self):
+        from openskydive.overlay import _paint_annotations
+
+        class FakeDraw:
+            def __init__(self):
+                self.circles = []
+
+            def circle(self, cx, cy, r):
+                self.circles.append((cx, cy, r))
+
+            def text(self, s, x, y):
+                pass
+
+        fake = FakeDraw()
+        _paint_annotations(fake, [(300, 250, 40, "one"), (700, 450, 30, "two")])
+        self.assertEqual(fake.circles, [(300, 250, 40), (700, 450, 30)])
+
     def test_paint_annotation_draws_circle_and_label(self):
         from openskydive.overlay import _paint_annotation
 
