@@ -231,6 +231,84 @@ class TestSession(unittest.TestCase):
         self.assertEqual([a.split()[0] for a in r.executed],
                          ["open_app", "type"])
 
+    def test_post_action_frame_request_shortens_wait_below_fps_interval(self):
+        # A 1 fps stream would make the next 1/fps tick take a full second;
+        # after an action the session gives a short settle then requests an
+        # early capture, so the next plan sees a newer frame promptly.
+        import time as _time
+
+        class OnceProvider:
+            name = "once"
+
+            def __init__(self):
+                self.seen = []
+                self.calls = 0
+
+            def plan(self, instruction, frame, history):
+                self.seen.append(frame.seq)
+                self.calls += 1
+                if self.calls == 1:
+                    return [Action("click", {"x": 10, "y": 10}, "once")]
+                return []
+
+        provider = OnceProvider()
+        s, _ = make_session(provider=provider, fps=1.0,
+                            frame_wait_timeout=0.5,
+                            post_action_settle_s=0.02,
+                            instant_commands=False)
+        t0 = _time.monotonic()
+        r = s.run_instruction("click the thing")
+        elapsed = _time.monotonic() - t0
+        self.assertEqual(len(r.executed), 1)
+        self.assertGreaterEqual(len(provider.seen), 2)
+        self.assertGreater(provider.seen[1], provider.seen[0])
+        self.assertLess(elapsed, 0.4,
+                        f"frame request did not beat 1 fps interval: {elapsed:.2f}s")
+
+    def test_plan_stream_collapses_identical_static_frames(self):
+        # Change-gated model stream: a static screen must not send N copies
+        # of the same PNG; the newest frame replaces the identical tail.
+        import time as _time
+        from openskydive.frames import Frame
+
+        class StaticSource:
+            name = "static"
+
+            def __init__(self):
+                inner = SyntheticFrameSource(32, 20)
+                self._pixels = inner.grab(0).pixels
+
+            def grab(self, seq):
+                return Frame(seq=seq, timestamp=_time.monotonic(),
+                             width=32, height=20, source=self.name,
+                             pixels=self._pixels)
+
+        class StreamProvider:
+            name = "stream"
+
+            def __init__(self):
+                self.calls = []
+
+            def plan_stream(self, instruction, frames, history):
+                self.calls.append([f.seq for f in frames])
+                if len(self.calls) < 3:
+                    return [Action("click", {"x": 5, "y": 5}, "stream")]
+                return []
+
+        provider = StreamProvider()
+        session = AgentSession(
+            StaticSource(), SyntheticInputBackend(), provider,
+            guard=SafetyGuard(), overlay=HeadlessOverlay(),
+            config=SessionConfig(fps=50, frame_wait_timeout=0.05,
+                                 post_action_settle_s=0.0,
+                                 instant_commands=False))
+        r = session.run_instruction("click it twice")
+        self.assertEqual(len(r.executed), 2)
+        self.assertEqual([len(c) for c in provider.calls], [1, 1, 1])
+        newest = [c[-1] for c in provider.calls]
+        self.assertTrue(all(b > a for a, b in zip(newest, newest[1:])),
+                        f"stream must keep newest seq: {newest}")
+
     def test_steer_preempts_frame_wait(self):
         # During-action steering (2/3): a steer arriving from another
         # thread while waiting for the next frame (long timeout,
