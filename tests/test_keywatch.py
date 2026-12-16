@@ -65,5 +65,79 @@ class TestKeyWatcher(unittest.TestCase):
             os.close(w_fd)
 
 
+class TestKeyWatcherStatusAndTags(unittest.TestCase):
+    def test_handle_key_source_and_agent_tag_suppression(self):
+        from openskydive.stop import EVENT_TAG, STOP_REASON
+
+        class KwSession:
+            def __init__(self):
+                self.calls = []
+                self.stopped = False
+            def handle_key(self, key, source="", tag=0):
+                self.calls.append((key, source, tag))
+                return False
+            def stop(self):
+                self.stopped = True
+
+        s = KwSession()
+        w = KeyWatcher(s, fd=-1, source="tty-test")
+        self.assertFalse(w.handle_key("Escape", tag=EVENT_TAG))
+        self.assertEqual(s.calls, [])
+        self.assertFalse(w.handle_key("Escape"))
+        self.assertFalse(s.stopped)
+        self.assertTrue(w.handle_key("Escape", source="tty-test"))
+        self.assertTrue(s.stopped)
+        self.assertEqual(w.reason, STOP_REASON)
+        self.assertEqual(w.stop_source, "tty-test")
+        self.assertEqual(s.calls[0], ("Escape", "tty-test", 0))
+        self.assertEqual(s.stop_reason, STOP_REASON)
+
+    def test_ctrl_c_stops_with_reason(self):
+        stub = StubSession()
+        r_fd, w_fd = os.pipe()
+        watcher = KeyWatcher(stub, fd=r_fd, source="tty")
+        watcher.start_watching()
+        try:
+            os.write(w_fd, b"\x03")
+            deadline = time.time() + 2.0
+            while time.time() < deadline and not stub.stopped:
+                time.sleep(0.02)
+            self.assertTrue(stub.stopped)
+            self.assertEqual(watcher.reason, "Ctrl-C")
+            self.assertEqual(watcher.stop_source, "tty")
+        finally:
+            watcher.stop_watching()
+            os.close(r_fd)
+            os.close(w_fd)
+
+    def test_eof_exposes_status(self):
+        r_fd, w_fd = os.pipe()
+        watcher = KeyWatcher(StubSession(), fd=r_fd)
+        try:
+            self.assertTrue(watcher.start_watching())
+            self.assertIsNone(watcher.last_error)
+            os.close(w_fd)
+            w_fd = None
+            deadline = time.time() + 2.0
+            while time.time() < deadline and not watcher.eof:
+                time.sleep(0.02)
+            self.assertTrue(watcher.eof)
+            self.assertFalse(watcher.running)
+        finally:
+            watcher.stop_watching()
+            os.close(r_fd)
+            if w_fd is not None:
+                os.close(w_fd)
+
+    def test_stop_watching_before_start_is_safe(self):
+        r_fd, w_fd = os.pipe()
+        try:
+            watcher = KeyWatcher(StubSession(), fd=r_fd)
+            watcher.stop_watching()  # must not raise RuntimeError
+        finally:
+            os.close(r_fd)
+            os.close(w_fd)
+
+
 if __name__ == "__main__":
     unittest.main()
