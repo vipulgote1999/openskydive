@@ -20,6 +20,7 @@ import ctypes
 import os
 import select
 import threading
+import time as _time
 
 from .frames import BackendUnavailable
 
@@ -68,8 +69,15 @@ class ListenToggleStateMachine:
     callbacks and the machine tracks state itself.
     """
 
+    # X auto-repeat emits release+press pairs while a key is held
+    # (live-verified on :0: PTT flickered ~1x/s). A press within
+    # this grace after a release is the same hold, not a new tap;
+    # the PTT stop is deferred until tick() sees grace expiry.
+    REPEAT_GRACE_S = 0.25
+
     def __init__(self, session=None, *, mode: str = "toggle",
-                 on_start=None, on_stop=None):
+                 on_start=None, on_stop=None, clock=None,
+                 repeat_grace_s: float = REPEAT_GRACE_S):
         if mode not in ("toggle", "ptt"):
             raise ValueError(f"unknown listen mode: {mode!r} "
                              "(expected 'toggle' or 'ptt')")
@@ -79,6 +87,10 @@ class ListenToggleStateMachine:
         self._on_stop = on_stop
         self._active = False
         self._down = False
+        self._clock = clock or _time.monotonic
+        self._repeat_grace_s = float(repeat_grace_s)
+        self._last_release_at: float | None = None
+        self._pending_stop = False
 
     @property
     def active(self) -> bool:
@@ -112,10 +124,23 @@ class ListenToggleStateMachine:
 
     def on_press(self) -> bool:
         """Handle a key press; returns the new listening state.
-        Auto-repeat presses (key already down) are ignored."""
+        Auto-repeat presses (key already down, or a repeat-pair
+        press within the grace after a synthetic release) are
+        ignored — they are the same hold, not a new tap."""
         if self._down:
             return self.active
+        now = self._clock()
+        if (self._last_release_at is not None
+                and now - self._last_release_at < self._repeat_grace_s):
+            # Auto-repeat pair: cancel any deferred PTT stop and
+            # stay in the current state (no toggle flip/start).
+            self._down = True
+            self._pending_stop = False
+            self._last_release_at = None
+            return self.active
         self._down = True
+        self._last_release_at = None
+        self._pending_stop = False
         if self.mode == "ptt":
             if not self.active:
                 self._start()
@@ -128,11 +153,29 @@ class ListenToggleStateMachine:
 
     def on_release(self) -> bool:
         """Handle a key release; returns the listening state.
-        Toggle mode: release only clears the down-tracking. PTT:
-        release stops listening, but a stray release is ignored."""
+        Toggle mode: release only clears the down-tracking (and
+        arms repeat-grace). PTT: release defers the stop by the
+        repeat grace — tick() applies it once grace expires with
+        no intervening press, so auto-repeat pairs never flicker.
+        A stray release is ignored."""
         was_down = self._down
         self._down = False
-        if self.mode == "ptt" and was_down:
+        if was_down:
+            self._last_release_at = self._clock()
+            if self.mode == "ptt":
+                self._pending_stop = True
+        return self.active
+
+    def tick(self) -> bool:
+        """Apply a deferred PTT stop once the repeat grace has
+        expired since the release. Called periodically by the
+        watcher poll loop. Returns the listening state."""
+        if (self._pending_stop
+                and self._last_release_at is not None
+                and self._clock() - self._last_release_at
+                >= self._repeat_grace_s):
+            self._pending_stop = False
+            self._last_release_at = None
             self._stop()
         return self.active
 
@@ -140,7 +183,13 @@ class ListenToggleStateMachine:
         """Clear down-tracking; in PTT mode also stop listening
         (used when the watcher ends while the key is still held,
         so listening can never stick on)."""
-        return self.on_release()
+        was_down = self._down
+        self._down = False
+        self._pending_stop = False
+        self._last_release_at = None
+        if self.mode == "ptt" and (was_down or self.active):
+            self._stop()
+        return self.active
 
 
 class GlobalGrabWatcher(threading.Thread):
@@ -235,7 +284,7 @@ class GlobalGrabWatcher(threading.Thread):
         sm = getattr(self, "state_machine", None)
         if sm is not None:
             try:
-                sm.on_release()
+                sm.reset()  # immediate (no grace) so PTT can't stick
             except Exception:
                 pass
         self._halt.set()
@@ -289,6 +338,12 @@ class GlobalGrabWatcher(threading.Thread):
                 ready, _, _ = select.select([fd], [], [], 0.1)
                 if not ready:
                     self._poll_ptt_release(x11)
+                    _sm = getattr(self, "state_machine", None)
+                    if _sm is not None:
+                        try:
+                            _sm.tick()  # apply deferred PTT stop
+                        except Exception:
+                            pass
                     continue
                 while x11.XPending(self._dpy) > 0:
                     x11.XNextEvent(self._dpy, buf)
