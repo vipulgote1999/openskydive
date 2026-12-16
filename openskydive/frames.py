@@ -395,18 +395,21 @@ class FrameProducer(threading.Thread):
     def __init__(self, source, buffer: LatestFrameBuffer, fps: float = 5.0):
         super().__init__(daemon=True, name="openskydive-frame-producer")
         self.source, self.buffer, self.fps = source, buffer, max(0.1, fps)
-        self._stop = threading.Event()
+        # NB: named _stop_event, NOT _stop — threading.Thread defines a
+        # _stop() method that join() calls internally; an instance
+        # attribute of that name would shadow it (TypeError on join()).
+        self._stop_event = threading.Event()
         self.error: str | None = None
 
     def stop(self) -> None:
-        self._stop.set()
+        self._stop_event.set()
 
     def run(self) -> None:
         seq, delay = 0, 1.0 / self.fps
-        while not self._stop.is_set():
+        while not self._stop_event.is_set():
             try:
                 self.buffer.put(self.source.grab(seq))
                 seq += 1
             except Exception as exc:  # keep the stream alive on transient errors
                 self.error = str(exc)
-            self._stop.wait(delay)
+            self._stop_event.wait(delay)
