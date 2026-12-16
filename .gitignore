@@ -5,6 +5,8 @@ __pycache__/
 dist/
 build/
 *.egg-info/
+web/node_modules/
+web/.vite/
 frames/
 *.wav
 .env
