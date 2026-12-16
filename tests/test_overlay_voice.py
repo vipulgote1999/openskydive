@@ -771,5 +771,43 @@ print(json.dumps({"version": 6, "status": "transcript",
             self.assertIn("OPENSKYDIVE_STT_CMD", note)
 
 
+class TestSpeechInputStreamPrecedence(unittest.TestCase):
+    def test_record_stream_cmd_is_documented_not_used_for_wav_capture(self):
+        import sys
+        saved = {k: os.environ.get(k) for k in (
+            "OPENSKYDIVE_STT_CMD", "OPENSKYDIVE_RECORD_CMD",
+            "OPENSKYDIVE_RECORD_STREAM_CMD")}
+        with tempfile.TemporaryDirectory() as d:
+            tmp = Path(d)
+            stt = tmp / "stt.py"
+            stt.write_text(
+                "import sys\n"
+                "print('open:' + open(sys.argv[1], 'rb').read().decode())\n")
+            rec = tmp / "rec.py"
+            rec.write_text(
+                "import sys\n"
+                "open(sys.argv[1], 'wb').write(b'wavdata')\n")
+            os.environ["OPENSKYDIVE_STT_CMD"] = (
+                f'"{sys.executable}" "{stt}" {{audio}}')
+            os.environ["OPENSKYDIVE_RECORD_CMD"] = (
+                f'"{sys.executable}" "{rec}" {{out}}')
+            os.environ["OPENSKYDIVE_RECORD_STREAM_CMD"] = "cat /dev/zero"
+            try:
+                inp, note = resolve_speech_input()
+                self.assertIsInstance(inp, MicSpeechInput)
+                self.assertIn("OPENSKYDIVE_RECORD_STREAM_CMD is streaming-only",
+                              note)
+                self.assertIn("audio deleted after transcription", note)
+                self.assertEqual(inp.transcribe(), "open:wavdata")
+                self.assertIsNotNone(inp.last_audio_path)
+                self.assertFalse(os.path.exists(inp.last_audio_path))
+            finally:
+                for key, value in saved.items():
+                    if value is None:
+                        os.environ.pop(key, None)
+                    else:
+                        os.environ[key] = value
+
+
 if __name__ == "__main__":
     unittest.main()
