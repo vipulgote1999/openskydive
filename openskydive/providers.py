@@ -16,6 +16,7 @@ import json
 import os
 import re
 import urllib.request
+import uuid
 
 from .actions import Action
 from .frames import Frame, frame_png
@@ -134,6 +135,9 @@ class OpenAICompatibleProvider:
                  model: str = "gpt-4o-mini", timeout: float = 30.0, transport=None):
         self.api_key, self.base_url = api_key, base_url.rstrip("/")
         self.model, self.timeout, self.transport = model, timeout, transport
+        # Stable per-provider routing id (required by OpenCode Go/Zen
+        # endpoints: HTTP 400 MissingSessionID without it).
+        self._session_id = uuid.uuid4().hex
 
     @classmethod
     def from_env(cls) -> "OpenAICompatibleProvider":
@@ -160,6 +164,10 @@ class OpenAICompatibleProvider:
             f"{self.base_url}/chat/completions",
             data=json.dumps(payload).encode(),
             headers={"Content-Type": "application/json",
+                     "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) "
+                                   "AppleWebKit/537.36 (KHTML, like Gecko) "
+                                   "Chrome/126.0 Safari/537.36",
+                     "x-opencode-session": self._session_id,
                      "Authorization": f"Bearer {self.api_key}"})
         with urllib.request.urlopen(req, timeout=self.timeout) as resp:
             return json.loads(resp.read().decode())
