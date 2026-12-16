@@ -59,6 +59,7 @@ class SessionConfig:
     max_steers: int = 10             # mid-task steering segments per instruction (F3)
     interruptible_plans: bool = True  # run plans on the chunked-join thread so steers can abandon them (F3)
     max_identical_repeats: int = 3   # stop after N identical consecutive executions (loop backstop); <=0 disables
+    execute_chunk: bool = False      # execute full provider chunks per plan (Dexter auto-enables)
     provider_timeout_s: float | None = None  # per-plan-call hang budget
     stream_frames: int = 8               # recent frames sent to plan_stream providers (F1)
     first_frame_timeout: float = 2.0     # initial frame wait (slow sources: portal)
@@ -512,6 +513,7 @@ class AgentSession:
             steps = 0
             last_desc: str | None = None
             repeat_count = 0
+            pending: deque = deque()  # unexecuted chunk actions
             while steps < self.config.max_steps:
                 if self._stop.is_set():
                     result.stopped_by = "stop"
@@ -547,33 +549,47 @@ class AgentSession:
                         steps = 0
                         last_desc = None
                         repeat_count = 0
+                        pending.clear()  # stale chunk actions must not fire
                 if self._takeover_detected():
                     abort = self._wait_out_takeover(result)
                     if abort:
                         result.stopped_by = abort
                         break
                     self.state = "running"
-                try:
-                    actions, timed_out, terr = self._plan_with_timeout(
-                        instruction, current, list(seen), frames=list(recent))
-                except Exception as exc:
-                    result.stopped_by = "stop"
-                    self._event(result, "provider-error", str(exc))
-                    break
-                if timed_out:
-                    if terr == "steered":
-                        # In-flight plan abandoned for a queued steer;
-                        # loop top applies it and replans.
-                        continue
-                    result.stopped_by = "provider-timeout"
-                    self._event(result, "provider-timeout", terr or "")
-                    break
-                result.planned += len(actions)
-                if not actions:
-                    self._event(result, "planner-done",
-                                "planner returned no further actions")
-                    break
-                action = actions[0]  # one step, then re-perceive
+                if pending:
+                    # Gesture chunk still executing (Dexter-style):
+                    # no replan until the chunk is consumed.
+                    action = pending.popleft()
+                else:
+                    try:
+                        actions, timed_out, terr = self._plan_with_timeout(
+                            instruction, current, list(seen), frames=list(recent))
+                    except Exception as exc:
+                        result.stopped_by = "stop"
+                        self._event(result, "provider-error", str(exc))
+                        break
+                    if timed_out:
+                        if terr == "steered":
+                            # In-flight plan abandoned for a queued steer;
+                            # loop top applies it and replans.
+                            continue
+                        result.stopped_by = "provider-timeout"
+                        self._event(result, "provider-timeout", terr or "")
+                        break
+                    result.planned += len(actions)
+                    if not actions:
+                        self._event(result, "planner-done",
+                                    "planner returned no further actions")
+                        break
+                    # Chunk mode (DexterProvider.execute_chunk or config):
+                    # execute the provider's whole returned chunk
+                    # guard-checked per action before replanning;
+                    # otherwise one step then re-perceive (default).
+                    chunk_mode = (self.config.execute_chunk
+                                  or getattr(self.provider, "execute_chunk", False))
+                    run_list = list(actions) if chunk_mode else actions[:1]
+                    pending.extend(run_list[1:])
+                    action = run_list[0]
                 _clamp_coords(action, current.width, current.height)
                 preempted = False
                 repeat_hit = False
@@ -662,6 +678,10 @@ class AgentSession:
                 if steps >= self.config.max_steps:
                     self._event(result, "max-steps", f"stopped after {steps} steps")
                     break
+                if pending:
+                    # Chunk still executing: frames keep streaming in
+                    # the producer thread; replan only when consumed.
+                    continue
                 if preempted:
                     # Pacing was cut by a steer: skip the frame wait and
                     # let the loop top apply it against the last frame.

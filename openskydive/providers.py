@@ -464,6 +464,9 @@ class DexterProvider:
     """
 
     name = "dexter"
+    # Dexter predicts gesture chunks (4 mouse states per prediction);
+    # the session executes the whole chunk before replanning.
+    execute_chunk = True
 
     def __init__(self, url: str | None = None, transport=None, ws_connect=None):
         self.url = url or os.environ.get("OPENSKYDIVE_DEXTER_WS_URL",
