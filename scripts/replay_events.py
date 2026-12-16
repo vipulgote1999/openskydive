@@ -10,14 +10,25 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from openskydive.replay import format_replay, replay_events
+from openskydive.replay import ReplayError, format_replay, replay_events
 
 
 def main() -> int:
     if len(sys.argv) < 2:
-        print("usage: replay_events.py <events.jsonl>")
+        print("usage: replay_events.py <events.jsonl>", file=sys.stderr)
         return 2
-    results = replay_events(sys.argv[1])
+    if len(sys.argv) > 2:
+        print(
+            "replay failed: unexpected extra arguments "
+            f"(expected 1 events file, got {len(sys.argv) - 1})",
+            file=sys.stderr)
+        print("usage: replay_events.py <events.jsonl>", file=sys.stderr)
+        return 2
+    try:
+        results = replay_events(sys.argv[1])
+    except ReplayError as exc:
+        print(f"replay failed: {exc}", file=sys.stderr)
+        return 2
     print(format_replay(results))
     return 0 if all(r["matched"] for r in results) else 1
 
