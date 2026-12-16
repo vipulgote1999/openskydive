@@ -107,7 +107,7 @@ class TestAddressedToAgent(unittest.TestCase):
         self.assertEqual(d.calls[0]["names"],
                          ["addressed_to_agent", "intent_complete"])
         self.assertEqual(d.calls[0]["text"], "Open the editor")
-        self.assertEqual(d.calls[0]["state"], {"mode": "drive"})
+        self.assertIsNone(d.calls[0]["state"])
 
     def test_threshold_and_valid_low_blocks(self):
         s = make_session(FakeDecider(addressed=0.49))
@@ -252,7 +252,7 @@ class TestAddressedToAgent(unittest.TestCase):
         )
         self.assertEqual(
             payload["state"],
-            {"text": "Open the editor", "state": {"mode": "drive"}},
+            "User says: Open the editor",
         )
 
         def low_transport(payload):
@@ -338,6 +338,70 @@ class TestAddressedToAgent(unittest.TestCase):
         # Each stream is a fresh utterance, so the decider is called once per
         # stream rather than shared across streams.
         self.assertEqual(len(d.calls), 2)
+
+
+class TestOllayaCalibrationAndTrailingVeto(unittest.TestCase):
+    @staticmethod
+    def _transport(addressed, intent):
+        def transport(payload):
+            return {"answers": {
+                "addressed_to_agent": {"type": "noul", "noul": addressed},
+                "intent_complete": {"type": "noul", "noul": intent},
+            }}
+        return transport
+
+    def test_laya_threshold_is_060_generic_stays_050(self):
+        session = make_session(OllayaDecider(
+            transport=self._transport(0.55, 0.55)))
+        self.assertEqual(session.config.decider.addressed_threshold, 0.60)
+        self.assertFalse(_addressed_to_agent(session, "Open the editor"))
+        session_ok = make_session(OllayaDecider(
+            transport=self._transport(0.70, 0.70)))
+        self.assertTrue(_addressed_to_agent(session_ok, "Open the editor"))
+        generic = make_session(FakeDecider(addressed=0.55, intent=0.55))
+        self.assertTrue(_addressed_to_agent(generic, "Open the editor"))
+
+    def test_decima_fallback_threshold_is_030(self):
+        decider = OllayaDecider(model="decima:small",
+                                transport=self._transport(0.35, 0.35))
+        self.assertEqual(decider.addressed_threshold, 0.30)
+        session = make_session(decider)
+        self.assertTrue(_addressed_to_agent(session, "Open the editor"))
+        low = make_session(OllayaDecider(
+            model="decima:small", transport=self._transport(0.25, 0.25)))
+        self.assertFalse(_addressed_to_agent(low, "Open the editor"))
+
+    def test_threshold_env_override(self):
+        import os
+        from unittest import mock
+        with mock.patch.dict(os.environ,
+                             {"OPENSKYDIVE_OLLAYA_ADDRESSED_THRESHOLD": "0.75"}):
+            self.assertEqual(OllayaDecider().addressed_threshold, 0.75)
+        with mock.patch.dict(os.environ,
+                             {"OPENSKYDIVE_OLLAYA_ADDRESSED_THRESHOLD": "bad"}):
+            self.assertEqual(OllayaDecider().addressed_threshold, 0.60)
+
+    def test_trailing_partial_veto_blocks_even_with_high_scores(self):
+        session = make_session(FakeDecider(addressed=0.99, intent=0.99))
+        for text in ("open the", "click the save button and", "open"):
+            with self.subTest(text=text):
+                self.assertFalse(_addressed_to_agent(session, text))
+        session_o = make_session(OllayaDecider(
+            transport=self._transport(0.99, 0.99)))
+        self.assertFalse(_addressed_to_agent(session_o, "open the"))
+        # A full command still passes.
+        self.assertTrue(_addressed_to_agent(session_o, "Open the editor"))
+
+    def test_voice_stream_ignores_high_probability_partial(self):
+        d = FakeDecider(addressed=0.99, intent=0.99)
+        session = make_session(d)
+        stream = ScriptedStream(["click the save button and"])
+        out = io.StringIO()
+        with redirect_stdout(out):
+            partials, final = _run_voice_stream(session, stream, global_esc=False)
+        self.assertEqual(partials, [])
+        self.assertIsNone(final)
+        self.assertEqual(session.history, [])
 
 
 if __name__ == "__main__":
