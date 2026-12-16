@@ -13,11 +13,13 @@ from openskydive.session import AgentSession, EscEscDetector, SessionConfig
 
 def make_session(guard=None, provider=None, **cfg):
     backend = SyntheticInputBackend()
+    cfg.setdefault("fps", 50)
+    cfg.setdefault("takeover_pause_timeout", 0.15)
+    cfg.setdefault("frame_wait_timeout", 0.1)
     session = AgentSession(
         SyntheticFrameSource(320, 200), backend, provider or MockProvider(),
         guard=guard or SafetyGuard(), overlay=HeadlessOverlay(),
-        config=SessionConfig(fps=50, takeover_pause_timeout=0.15,
-                             frame_wait_timeout=0.1, **cfg))
+        config=SessionConfig(**cfg))
     return session, backend
 
 
@@ -157,6 +159,128 @@ class TestSession(unittest.TestCase):
                         f"prior user turn missing from history: {flat}")
         self.assertTrue(any(h.startswith("agent:") for h in flat),
                         f"agent summary missing from history: {flat}")
+
+    def test_steer_preempts_executor_pacing_delay(self):
+        # During-action steering (1/3): a steer queued before execute
+        # preempts the long pacing sleep (open_app at cursor_speed 0.1
+        # would otherwise sleep 2.5 s) — the action still happened,
+        # the steer applies immediately after.
+        import time as _time
+
+        class PacingProvider:
+            name = "pacing"
+
+            def __init__(self):
+                self.calls = 0
+                self.session = None
+
+            def plan(self, instruction, frame, history):
+                self.calls += 1
+                if self.calls == 1:
+                    self.session.queue_steer("type hello")
+                    return [Action("open_app", {"app": "editor"}, "pacing")]
+                if instruction == "type hello" and self.calls == 2:
+                    return [Action("type", {"text": "hello\n"}, "pacing")]
+                return []
+
+        provider = PacingProvider()
+        s, _ = make_session(provider=provider, cursor_speed=0.1)
+        provider.session = s
+        t0 = _time.monotonic()
+        r = s.run_instruction("open editor")
+        elapsed = _time.monotonic() - t0
+        self.assertLess(elapsed, 1.5,
+                        f"pacing preempt failed: took {elapsed:.2f}s")
+        self.assertEqual(r.steered, ["type hello"])
+        self.assertEqual([a.split()[0] for a in r.executed],
+                         ["open_app", "type"])
+
+    def test_steer_preempts_frame_wait(self):
+        # During-action steering (2/3): a steer arriving from another
+        # thread while waiting for the next frame (long timeout,
+        # source stops producing newer frames) breaks the wait and
+        # applies at the top of the loop instead of timing out.
+        import threading as _threading
+        import time as _time
+
+        class OneFrameSource:
+            name = "one-frame"
+
+            def __init__(self):
+                self._inner = SyntheticFrameSource(320, 200)
+
+            def grab(self, seq):
+                if seq == 0:
+                    return self._inner.grab(0)
+                _time.sleep(0.4)
+                raise RuntimeError("source exhausted")
+
+        class WaitingProvider:
+            name = "waiting"
+
+            def __init__(self):
+                self.calls = 0
+
+            def plan(self, instruction, frame, history):
+                self.calls += 1
+                if self.calls == 1:
+                    return [Action("click", {"x": 10, "y": 10}, "waiting")]
+                if instruction == "type hello" and self.calls == 2:
+                    return [Action("type", {"text": "hello\n"}, "waiting")]
+                return []
+
+        s, _backend = make_session(provider=WaitingProvider(),
+                                   cursor_speed=10.0, frame_wait_timeout=2.0)
+        s.frame_source = OneFrameSource()
+        _threading.Timer(0.3, s.queue_steer, args=("type hello",)).start()
+        t0 = _time.monotonic()
+        r = s.run_instruction("click at 10,10")
+        elapsed = _time.monotonic() - t0
+        # The property under test: the steer is applied ~0.3 s in,
+        # not after the 2 s frame-wait timeout. (Total elapsed also
+        # includes the final re-perception wait after the last
+        # action, since this stub source never produces seq>0.)
+        start_ts = r.events[0].ts
+        steer_ev = next(e for e in r.events if e.kind == "steer")
+        self.assertLess(steer_ev.ts - start_ts, 1.5,
+                        f"frame-wait preempt failed: steer at "
+                        f"{steer_ev.ts - start_ts:.2f}s, total {elapsed:.2f}s")
+        self.assertEqual(r.steered, ["type hello"])
+        self.assertEqual([a.split()[0] for a in r.executed],
+                         ["click", "type"])
+
+    def test_steer_abandons_inflight_plan_thread(self):
+        # During-action steering (3/3): with a provider timeout
+        # configured (plan runs on a thread), a steer arriving while
+        # the plan is in flight abandons that plan — its click is
+        # never executed — and the steered instruction plans instead.
+        import threading as _threading
+        import time as _time
+
+        class SlowProvider:
+            name = "slow"
+
+            def __init__(self):
+                self.calls = 0
+
+            def plan(self, instruction, frame, history):
+                self.calls += 1
+                if self.calls == 1:
+                    _time.sleep(3.0)
+                    return [Action("click", {"x": 10, "y": 10}, "slow")]
+                if instruction == "type hello" and self.calls == 2:
+                    return [Action("type", {"text": "hello\n"}, "slow")]
+                return []
+
+        s, _ = make_session(provider=SlowProvider(), provider_timeout_s=10.0)
+        _threading.Timer(0.3, s.queue_steer, args=("type hello",)).start()
+        t0 = _time.monotonic()
+        r = s.run_instruction("click at 10,10")
+        elapsed = _time.monotonic() - t0
+        self.assertLess(elapsed, 2.0,
+                        f"plan abandon failed: took {elapsed:.2f}s")
+        self.assertEqual(r.steered, ["type hello"])
+        self.assertEqual([a.split()[0] for a in r.executed], ["type"])
 
     def test_streaming_reperception_between_steps(self):
         seen_seqs = []
