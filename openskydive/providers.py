@@ -1,26 +1,49 @@
 """Planner providers: turn (instruction, latest frame) into Actions.
 
-Providers never execute anything and never retain frames. Three backends:
+Providers never execute anything and never retain :class:`Frame` references
+across calls.  ``plan_stream`` passes its frame sequence explicitly to a
+single call's internal path (no shared cross-call frame buffer), and any
+transient encoded payloads live only in local variables for that call.
+The only cross-call state is bounded, content-keyed encoded-image byte
+caches (for latency) and, for the legacy Dexter command bridge only, the
+previous encoded PNG used for change detection.  All of it is cleared by
+``clear_caches()`` and ``close()`` on every provider and wrapper, and a
+provider closed while a call is in flight discards/refuses later writes.
+
+Backends and wrappers in this module:
 
 - ``MockProvider`` — deterministic, offline, no key (default/demo/CI).
 - ``OpenAICompatibleProvider`` — any OpenAI-compatible chat endpoint the
   user configures with *their own* key (env ``OPENAI_API_KEY`` etc.).
 - ``DexterProvider`` — optional Steelman Labs Dexter-1 0.8B VLA server
-  speaking binary ``vla_protocol`` (default ``ws://127.0.0.1:8765/ws``);
-  ActionsMessage rows are mapped to Actions and still pass the safety
-  guard. See ``docs/DEXTER.md``.
+  speaking binary ``vla_protocol`` (default ``ws://127.0.0.1:8765/ws``)
+  or an injectable/legacy command bridge; ActionsMessage rows are mapped
+  to Actions and still pass the safety guard. See ``docs/DEXTER.md``.
+- ``RealtimeAudioProvider`` — experimental Realtime-style audio/text
+  event adapter over an injectable transport or websocket endpoint.
 - ``D1OmniProvider`` — optional LiquidAI d1-Omni-2B quantized GGUF
   served by llama.cpp ``/v1/systemone`` (default
   ``http://127.0.0.1:18080/v1/systemone``): one-pass text+picture
   (+audio) decisions mapped to grid clicks. See ``docs/D1-OMNI.md``.
+- ``FallbackProvider`` — ordered provider chain; first success wins and
+  failures are collected.
+- ``HybridProvider`` — Dexter-first routing with chat-LLM fallback for
+  semantic steps or when Dexter fails before progress.
+- ``PlannedHybridProvider`` — chat LLM plans the task once; Dexter
+  grounds pointer steps live with planned-coordinate fallback.
+
+``resolve_provider`` builds these from CLI/env configuration.
 """
 from __future__ import annotations
 
 import base64
-from collections import deque
+import hashlib
+import io
+from collections import OrderedDict, deque
 import json
 import os
 import re
+import threading
 import urllib.request
 import uuid
 
@@ -56,6 +79,33 @@ def _downscaled_png(frame: Frame, max_width: int):
     return encode_png(new_w, oy, bytes(out)), w / new_w
 
 
+def _frame_content_digest(frame: Frame, *extra) -> bytes:
+    """Deterministic content-based cache key for a frame.
+
+    Hashes the actual pixels or encoded bytes plus frame dimensions (and
+    any extra cache parameters such as max width / view geometry) so two
+    frames that reuse seq/timestamp/dimensions but differ in content never
+    collide.  Never retains a reference to the Frame object."""
+    h = hashlib.blake2b(digest_size=16)
+    for tag, blob in ((b"pixels", frame.pixels), (b"encoded", frame.encoded)):
+        if blob is None:
+            h.update(b"-")
+        else:
+            h.update(b"+")
+            h.update(tag)
+            h.update(len(blob).to_bytes(8, "big"))
+            h.update(blob)
+    h.update(b"|dims:")
+    h.update(int(frame.width or 0).to_bytes(8, "big", signed=True))
+    h.update(int(frame.height or 0).to_bytes(8, "big", signed=True))
+    for part in extra:
+        encoded = str(part).encode("utf-8", "surrogatepass")
+        h.update(b"|")
+        h.update(len(encoded).to_bytes(8, "big"))
+        h.update(encoded)
+    return h.digest()
+
+
 def _scale_actions(actions, factor: float):
     """Scale action coordinates from sent-image space back to the
     original frame space (no-op at factor 1)."""
@@ -75,6 +125,19 @@ class ProviderError(RuntimeError):
     pass
 
 
+_LINE_BREAK_RE = re.compile(r"[\r\n\v\f\x85\u2028\u2029]+")
+
+
+def _redact_error(value, extra=()) -> str:
+    """Redact credentials and flatten line/control breaks in error text.
+
+    Provider/server/transport errors are embedded in single-line
+    ``ProviderError`` messages; raw newlines could forge extra status lines.
+    """
+    text = redact(str(value), extra=extra) if value is not None else ""
+    return _LINE_BREAK_RE.sub(" ", text)
+
+
 def _centre(frame: Frame) -> tuple[int, int]:
     return (max(0, frame.width // 2), max(0, frame.height // 2)) if frame.width else (640, 400)
 
@@ -83,6 +146,12 @@ class MockProvider:
     """Deterministic keyword planner for demos/tests (no vision, no network)."""
 
     name = "mock"
+
+    def clear_caches(self) -> None:
+        """No-op: the mock planner retains no image cache."""
+
+    def close(self) -> None:
+        """No-op: the mock planner holds no sockets or caches."""
 
     def plan_stream(self, instruction: str, frames: list[Frame],
                     history: list[str]) -> list[Action]:
@@ -314,6 +383,50 @@ class OpenAICompatibleProvider:
         # Optional control-mode hint ("dry-run" / "guide") injected by
         # AgentSession; empty in normal drive mode.
         self.mode_hint = ""
+        # Bounded in-memory cache of downscaled/base64 frames. plan_stream
+        # resends overlapping recent frames every step; re-encoding the same
+        # 1080p PNG 8x per step cost ~30 ms/frame on the CPU before this.
+        # Keys are content digests (no Frame references); cleared by
+        # clear_caches()/close().
+        self._image_cache: OrderedDict = OrderedDict()
+        self._lock = threading.RLock()
+        self._closed = False
+
+    def clear_caches(self) -> None:
+        """Drop cached encoded image payloads (no Frame references are kept)."""
+        with self._lock:
+            self._image_cache.clear()
+
+    def close(self) -> None:
+        """Mark closed and drop all cached encoded image payloads."""
+        with self._lock:
+            self._closed = True
+            self._image_cache.clear()
+
+    def _ensure_open(self) -> None:
+        with self._lock:
+            if self._closed:
+                raise ProviderError("provider is closed")
+
+    def _image_b64(self, frame: Frame):
+        """Return (base64 PNG string, downscale factor), cached by content."""
+        self._ensure_open()
+        key = _frame_content_digest(frame, self.image_max_width)
+        with self._lock:
+            hit = self._image_cache.get(key)
+            if hit is not None:
+                self._image_cache.move_to_end(key)
+                return hit
+        png, factor = _downscaled_png(frame, self.image_max_width)
+        value = (base64.b64encode(png).decode(), factor)
+        with self._lock:
+            if self._closed:
+                raise ProviderError("provider is closed")
+            self._image_cache[key] = value
+            self._image_cache.move_to_end(key)
+            while len(self._image_cache) > 16:
+                self._image_cache.popitem(last=False)
+        return value
 
     @classmethod
     def from_env(cls) -> "OpenAICompatibleProvider":
@@ -365,7 +478,8 @@ class OpenAICompatibleProvider:
         except ProviderError:
             raise
         except Exception as exc:
-            raise ProviderError(f"provider request/parse failed: {redact(str(exc))}") from exc
+            raise ProviderError(
+                f"provider request/parse failed: {_redact_error(exc)}") from exc
         # Tolerant parse (live models occasionally emit malformed
         # entries like {"wait": 2} or junk): skip bad entries, keep
         # valid ones — one bad action must not kill the whole plan.
@@ -391,8 +505,7 @@ class OpenAICompatibleProvider:
         return {"type": "text", "text": hint}
 
     def plan(self, instruction: str, frame: Frame, history: list[str]) -> list[Action]:
-        png, factor = _downscaled_png(frame, self.image_max_width)
-        image = base64.b64encode(png).decode()
+        image, factor = self._image_b64(frame)
         content: list[dict] = [{"type": "text", "text": instruction}]
         mode_part = self._mode_part()
         if mode_part:
@@ -418,8 +531,7 @@ class OpenAICompatibleProvider:
         """Plan the COMPLETE task in one call (ordered step list).
         Used by PlannedHybridProvider so the expensive chat model is
         called once per task instead of once per step."""
-        png, factor = _downscaled_png(frame, self.image_max_width)
-        image = base64.b64encode(png).decode()
+        image, factor = self._image_b64(frame)
         content: list[dict] = [{"type": "text", "text": instruction}]
         mode_part = self._mode_part()
         if mode_part:
@@ -488,8 +600,7 @@ class OpenAICompatibleProvider:
             content.append({"type": "text", "text": done})
         factor = 1.0
         for f in frames:
-            png, factor = _downscaled_png(f, self.image_max_width)
-            image = base64.b64encode(png).decode()
+            image, factor = self._image_b64(f)
             content.append({"type": "image_url",
                             "image_url": {"url": f"data:image/png;base64,{image}"}})
         dims = _dims_context(frames[-1], factor)
@@ -541,6 +652,24 @@ DEXTER_PROTOCOL_VERSION = 106  # vla_protocol (Steelman-Labs/dexter src/interfac
 _DEXTER_BUTTON_THRESHOLD = 0.5
 _DEXTER_SCROLL_THRESHOLD = 0.5
 _DEXTER_OBS_FRAMES = 12  # obs sent per plan (upstream test client sends 12)
+_DEXTER_JPEG_QUALITY = 88
+_DEXTER_CACHE_MAX = 16
+_UNSET = object()
+
+
+class _DexterConn:
+    """One owned Dexter websocket plus its negotiated view state.
+
+    A connection is leased exclusively to a single plan call: it is either
+    the idle reusable connection or a fresh per-call connection.  Concurrent
+    calls never share a socket or mutate each other's view state."""
+
+    __slots__ = ("ws", "view_key", "view_state")
+
+    def __init__(self):
+        self.ws = None
+        self.view_key: tuple[int, int] | None = None
+        self.view_state: dict | None = None
 
 
 def dexter_rows_to_actions(rows, capture, frame_width: int,
@@ -647,49 +776,446 @@ class DexterProvider:
         except ValueError:
             self.timeout = 30.0
         self.transport = transport
+        self._command_bridge = False
         if self.transport is None and os.environ.get("OPENSKYDIVE_DEXTER_CMD"):
             self.transport = self._command_transport
+            self._command_bridge = True
         self._ws_connect = ws_connect  # callable(url, **kw) -> conn; tests
         self._key = os.environ.get("OPENSKYDIVE_DEXTER_KEY") or None
         self.server_model: str | None = None
         self._cursor_norm = (0.5, 0.5)
         self._done_instruction: str | None = None  # complete/impossible latch
+        # Legacy placeholder (always None): plan_stream no longer hands
+        # frames to a later plan() through shared mutable state. Kept so
+        # clear_caches()/close() remain compatible with prior introspection.
         self._stream_frames: list[Frame] | None = None
-        self._prev_png: bytes | None = None  # in-memory only (200 ms-earlier frame)
+        # Previous encoded PNG for the legacy command bridge's change
+        # detection only; vla_protocol never writes it. Command calls are
+        # serialized and pass/update this explicitly under _command_lock.
+        self._prev_png: bytes | None = None
+        self._command_lock = threading.Lock()
+        # Persistent vla_protocol connection: websocket connect + config +
+        # view negotiation + warmup are connection-level setup, so one idle
+        # connection is reused across sequential grounding calls. Calls are
+        # leased exclusively: a concurrent/abandoned call opens its own fresh
+        # socket instead of sharing, and any exception closes that local
+        # socket. A stale/broken connection is dropped and retried once fresh;
+        # resolution changes reconnect too. All state is lock-protected.
+        self._lock = threading.RLock()
+        self._closed = False
+        self._idle_conn: _DexterConn | None = None
+        self._active_conns: set[_DexterConn] = set()
+        self._jpeg_cache: OrderedDict = OrderedDict()
+
+    def clear_caches(self) -> None:
+        """Drop cached JPEG bytes and command-bridge previous PNG state."""
+        with self._lock:
+            self._jpeg_cache.clear()
+            self._prev_png = None
+            self._stream_frames = None
+
+    def close(self) -> None:
+        """Close idle and active Dexter sockets and clear all caches."""
+        with self._lock:
+            self._closed = True
+            idle = self._idle_conn
+            self._idle_conn = None
+            active = list(self._active_conns)
+            self._active_conns.clear()
+            self._jpeg_cache.clear()
+            self._prev_png = None
+            self._stream_frames = None
+        seen = set()
+        for conn in ([idle] if idle is not None else []) + active:
+            if id(conn) in seen:
+                continue
+            seen.add(id(conn))
+            self._close_conn(conn)
+
+    def _ensure_open(self) -> None:
+        with self._lock:
+            if self._closed:
+                raise ProviderError("dexter provider is closed")
+
+    def _close_conn(self, conn: _DexterConn) -> None:
+        with self._lock:
+            ws = conn.ws
+            conn.ws = None
+            conn.view_key = None
+            conn.view_state = None
+        if ws is not None:
+            try:
+                ws.close()
+            except Exception:
+                pass
+
+    @staticmethod
+    def _ws_is_open(conn: _DexterConn) -> bool:
+        ws = conn.ws
+        if ws is None:
+            return False
+        if getattr(ws, "closed", False):
+            return False
+        state = getattr(ws, "state", None)
+        if state is not None:
+            name = getattr(state, "name", None)
+            if name is None:
+                name = str(state)
+            if str(name).upper().rsplit(".", 1)[-1] != "OPEN":
+                return False
+        if getattr(ws, "close_code", None) is not None:
+            return False
+        return True
 
     def set_pointer_norm(self, nx: float, ny: float) -> None:
         """Real cursor position (normalized 0..1) from the session —
         feeds the observation state sent to Dexter (previously it
         always saw the initial (0.5, 0.5))."""
         try:
-            self._cursor_norm = (min(max(float(nx), 0.0), 1.0),
-                                 min(max(float(ny), 0.0), 1.0))
+            value = (min(max(float(nx), 0.0), 1.0),
+                     min(max(float(ny), 0.0), 1.0))
         except (TypeError, ValueError):
-            pass
+            return
+        with self._lock:
+            self._cursor_norm = value
 
-    def _command_transport(self, instruction: str, png: bytes) -> dict:
+    def _frame_jpeg(self, frame: Frame, Image, view_state, image=None):
+        """Encode one frame at the negotiated capture size (content-cached)
+        and return (jpeg_bytes, capture_mapping).  The frame is decoded
+        lazily, only on a cache miss."""
+        state = view_state
+        if state is None:
+            raise ProviderError("dexter capture view is not negotiated")
+        cap_rect = state["cap_rect"]
+        stretch = state["stretch"]
+        fw, fh = state["fw"], state["fh"]
+        mapping = state["mapping"]
+        key = _frame_content_digest(
+            frame, "dexter-jpeg", fw, fh, cap_rect, stretch,
+            _DEXTER_JPEG_QUALITY)
+        with self._lock:
+            if self._closed:
+                raise ProviderError("dexter provider is closed")
+            hit = self._jpeg_cache.get(key)
+            if hit is not None:
+                self._jpeg_cache.move_to_end(key)
+                return hit, mapping
+        img = image if image is not None else self._frame_image(frame, Image)
+        if stretch:
+            region = img
+        else:
+            x0, y0 = cap_rect[0], cap_rect[1]
+            box = (min(max(x0, 0), fw), min(max(y0, 0), fh),
+                   min(x0 + cap_rect[2], fw), min(y0 + cap_rect[3], fh))
+            region = img.crop(box)
+        buf = io.BytesIO()
+        region.resize((cap_rect[2], cap_rect[3]),
+                      Image.LANCZOS).save(buf, "JPEG",
+                                          quality=_DEXTER_JPEG_QUALITY)
+        jpeg = buf.getvalue()
+        with self._lock:
+            if self._closed:
+                raise ProviderError("dexter provider is closed")
+            self._jpeg_cache[key] = jpeg
+            self._jpeg_cache.move_to_end(key)
+            while len(self._jpeg_cache) > _DEXTER_CACHE_MAX:
+                self._jpeg_cache.popitem(last=False)
+        return jpeg, mapping
+
+    @staticmethod
+    def _frame_size(frame: Frame, Image):
+        """Frame dimensions without a full pixel decode when already known."""
+        if frame.width and frame.height:
+            return int(frame.width), int(frame.height)
+        if frame.encoded:
+            with Image.open(io.BytesIO(frame.encoded)) as img:
+                return img.size
+        raise ProviderError(
+            "dexter backend needs a frame with pixels or encoded image data")
+
+    def _release_conn(self, conn: _DexterConn, ok: bool) -> None:
+        close_me = False
+        with self._lock:
+            self._active_conns.discard(conn)
+            if ok and not self._closed and self._ws_is_open(conn):
+                if self._idle_conn is None or self._idle_conn is conn:
+                    self._idle_conn = conn
+                else:
+                    close_me = True
+            else:
+                close_me = True
+        if close_me:
+            self._close_conn(conn)
+
+    def _lease_conn(self, Image, frames, fw, fh, msgpack) -> tuple[_DexterConn, bool]:
+        close_me: list[_DexterConn] = []
+        reused = False
+        with self._lock:
+            if self._closed:
+                raise ProviderError("dexter provider is closed")
+            conn = self._idle_conn
+            if conn is not None:
+                self._idle_conn = None
+                if conn.view_key == (fw, fh) and self._ws_is_open(conn):
+                    self._active_conns.add(conn)
+                    reused = True
+                else:
+                    close_me.append(conn)
+                    conn = None
+                    self._jpeg_cache.clear()
+            if conn is None:
+                conn = _DexterConn()
+                self._active_conns.add(conn)
+                reused = False
+        for old in close_me:
+            self._close_conn(old)
+        if not reused:
+            try:
+                self._connect_fresh(conn, Image, frames, fw, fh, msgpack)
+            except BaseException:
+                self._release_conn(conn, ok=False)
+                raise
+        return conn, reused
+
+    def _connect_fresh(self, conn: _DexterConn, Image, frames, fw, fh,
+                       msgpack) -> None:
+        """Open + configure a private websocket, negotiate view, warm up."""
+        with self._lock:
+            if self._closed:
+                raise ProviderError("dexter provider is closed")
+            # Reconnect/resolution change: cached JPEGs may target an old view.
+            self._jpeg_cache.clear()
+        # On-demand reload: the model may have been unloaded after the
+        # app was idle (or on low memory); bring the managed service
+        # back before connecting (the port only opens after weights
+        # load). No-op for externally managed servers.
+        life = _dexter_lifecycle_for(self.url)
+        if life is not None:
+            mgr, port_ready = life
+            try:
+                mgr.ensure_loaded(ready=lambda: port_ready(self.url),
+                                  timeout_s=120.0)
+                mgr.start_monitor()
+            except Exception:
+                pass
+        with self._lock:
+            if self._closed:
+                raise ProviderError("dexter provider is closed")
+        ws = self._connect()
+        with self._lock:
+            if self._closed:
+                closed = True
+                conn.ws = None
+            else:
+                closed = False
+                conn.ws = ws
+        if closed:
+            try:
+                ws.close()
+            except Exception:
+                pass
+            raise ProviderError("dexter provider is closed")
+        self._vla_send(ws, msgpack, {
+            "type": "config", "protocol_version": DEXTER_PROTOCOL_VERSION,
+            "package_version": "openskydive-0.2.0", "platform": "linux",
+            "features": []})
+        cfg = self._vla_recv(ws, msgpack)
+        if cfg.get("type") != "server_config":
+            raise ProviderError(
+                f"expected server_config from dexter server, got "
+                f"{cfg.get('type')!r} — is a Dexter-1 server on "
+                f"{_redact_error(self.url)}?")
+        with self._lock:
+            if self._closed:
+                raise ProviderError("dexter provider is closed")
+            self.server_model = str(cfg.get("model") or "unknown")
+        view = {"type": "view",
+                "display": {"x": 0, "y": 0, "w": fw, "h": fh},
+                "wanted": {"x": 0, "y": 0, "w": fw, "h": fh}}
+        self._vla_send(ws, msgpack, view)
+        reply = self._vla_recv(ws, msgpack)
+        stretch = False
+        if reply.get("type") == "view_refused":
+            # Frame too small for any served grid (e.g. synthetic):
+            # claim a served-size virtual display and stretch to it.
+            virtual = {"x": 0, "y": 0, "w": 1366, "h": 768}
+            self._vla_send(ws, msgpack, {"type": "view",
+                                         "display": virtual,
+                                         "wanted": virtual})
+            reply = self._vla_recv(ws, msgpack)
+            stretch = True
+        if reply.get("type") != "view_set":
+            raise ProviderError(
+                f"dexter server refused the view: "
+                f"{_redact_error(reply.get('reason') or reply.get('type'))!r}")
+        cap = reply["capture"]
+        cap_rect = (int(cap["x"]), int(cap["y"]),
+                    int(cap["w"]), int(cap["h"]))
+        if stretch:
+            mapping = (0, 0, fw, fh)
+        else:
+            box = (min(max(cap_rect[0], 0), fw),
+                   min(max(cap_rect[1], 0), fh),
+                   min(cap_rect[0] + cap_rect[2], fw),
+                   min(cap_rect[1] + cap_rect[3], fh))
+            mapping = (box[0], box[1], box[2] - box[0], box[3] - box[1])
+        view_state = {"fw": fw, "fh": fh, "stretch": stretch,
+                      "cap_rect": cap_rect, "mapping": mapping}
+        with self._lock:
+            if self._closed:
+                raise ProviderError("dexter provider is closed")
+            conn.view_state = view_state
+            conn.view_key = (fw, fh)
+        jpeg0, _ = self._frame_jpeg(frames[-1], Image, view_state)
+        self._vla_send(ws, msgpack, {"type": "warmup", "frame": jpeg0})
+        done = self._vla_recv(ws, msgpack)
+        if done.get("type") != "warmup_done":
+            raise ProviderError(
+                f"expected warmup_done from dexter server, got "
+                f"{done.get('type')!r}")
+
+    def _vla_plan_attempt(self, conn: _DexterConn, instruction, frames,
+                          Image, msgpack, fw, fh):
+        ws = conn.ws
+        if ws is None:
+            raise ProviderError("dexter connection is not open")
+        view_state = conn.view_state
+        if view_state is None:
+            raise ProviderError("dexter capture view is not negotiated")
+        session_id = "osd-" + uuid.uuid4().hex[:12]
+        self._vla_send(ws, msgpack, {"type": "session_begin",
+                                     "session_id": session_id})
+        ready = self._vla_recv(ws, msgpack)
+        if ready.get("type") != "session_ready":
+            raise ProviderError(
+                f"expected session_ready, got {ready.get('type')!r}")
+        self._vla_send(ws, msgpack, {"type": "instruction",
+                                     "session_id": session_id,
+                                     "text": instruction, "frame_id": 0})
+
+        jpegs = [self._frame_jpeg(f, Image, view_state)[0] for f in frames]
+        jpegs = jpegs[-_DEXTER_OBS_FRAMES:]
+        while len(jpegs) < _DEXTER_OBS_FRAMES:
+            jpegs.append(jpegs[-1])
+        with self._lock:
+            nx, ny = self._cursor_norm
+        state = [float(nx), float(ny), 0.0, 0.0, 0.0]
+        actions_msg = None
+        # Replay the frame stream first, then ask for a prediction on
+        # the newest frame. Requesting on every obs (as this used to)
+        # makes the server start a model call on the OLDEST frame in
+        # the stream; a multi-step task then grounds its clicks
+        # against the previous page. Only the last obs carries
+        # request=True, so the server's history window has the stream
+        # and the returned action refers to the current frame.
+        last_i = len(jpegs) - 1
+        for i, jpeg in enumerate(jpegs):
+            self._vla_send(ws, msgpack, {
+                "type": "obs", "session_id": session_id, "frame": jpeg,
+                "state": state, "frame_id": i, "t": i / 30.0,
+                "request": i == last_i})
+            while actions_msg is None:
+                msg = self._vla_recv(ws, msgpack)
+                if msg.get("type") == "actions":
+                    actions_msg = msg
+                    break
+                if (msg.get("type") == "obs_ack"
+                        and msg.get("frame_id") == i):
+                    break
+            if actions_msg is not None:
+                break
+        while actions_msg is None:
+            msg = self._vla_recv(ws, msgpack)
+            if msg.get("type") == "actions":
+                actions_msg = msg
+        rows = actions_msg.get("rows") or []
+        if rows:
+            try:
+                value = (
+                    min(max(float(rows[-1][0]), 0.0), 1.0),
+                    min(max(float(rows[-1][1]), 0.0), 1.0))
+                with self._lock:
+                    if self._closed:
+                        raise ProviderError("dexter provider is closed")
+                    self._cursor_norm = value
+            except ProviderError:
+                raise
+            except Exception:
+                pass
+        status = str(actions_msg.get("step_status") or "").lower()
+        acts = dexter_rows_to_actions(
+            rows, view_state["mapping"], fw, fh, self.name)
+        self._vla_send(ws, msgpack, {"type": "session_end",
+                                     "session_id": session_id})
+        ended = self._vla_recv(ws, msgpack)
+        if ended.get("type") != "session_ended":
+            raise ProviderError(
+                f"expected session_ended from dexter server, got "
+                f"{ended.get('type')!r}")
+        ended_sid = ended.get("session_id")
+        if ended_sid is not None and ended_sid != session_id:
+            raise ProviderError(
+                "dexter server ended the wrong session "
+                f"(expected {session_id!r}, got {ended_sid!r})")
+        return acts, status
+
+    def _vla_plan(self, instruction: str, frames: list[Frame]):
+        """Plan through the vla_protocol transport.  One idle connection is
+        reused sequentially (config/view/warmup kept); a concurrent call leases
+        its own fresh socket.  Retries once fresh if a reused connection went
+        stale; any failure/abandonment closes only this call's local socket."""
+        self._ensure_open()
+        msgpack, Image = self._dexter_imports()
+        fw, fh = self._frame_size(frames[-1], Image)
+        for attempt in range(2):
+            conn, reused = self._lease_conn(Image, frames, fw, fh, msgpack)
+            try:
+                result = self._vla_plan_attempt(
+                    conn, instruction, frames, Image, msgpack, fw, fh)
+            except BaseException as exc:
+                self._release_conn(conn, ok=False)
+                if isinstance(exc, ProviderError) and reused and attempt == 0:
+                    continue
+                raise
+            else:
+                self._release_conn(conn, ok=True)
+                return result
+        raise ProviderError("dexter plan failed after reconnect")  # pragma: no cover
+
+    def _command_transport(self, instruction: str, png: bytes,
+                           prev_png=_UNSET) -> dict:
         """Bridge to a real Dexter client process (OPENSKYDIVE_DEXTER_CMD):
         JSON {instruction, frame_png_b64, prev_frame_png_b64} on stdin,
         JSON {gestures|actions, status} on stdout. This is how the
-        Steelman client/MCP is attached without bundling their code."""
+        Steelman client/MCP is attached without bundling their code.
+
+        ``prev_png`` is passed explicitly by the internal plan path so
+        concurrent calls never swap shared previous-frame buffers; the
+        fallback read keeps direct external calls working."""
         import shlex
         import subprocess
         argv = shlex.split(os.environ["OPENSKYDIVE_DEXTER_CMD"])
+        if prev_png is _UNSET:
+            with self._lock:
+                prev_png = self._prev_png
         payload = {
             "instruction": instruction,
             "frame_png_b64": base64.b64encode(png).decode(),
-            "prev_frame_png_b64": (base64.b64encode(self._prev_png).decode()
-                                   if self._prev_png else None),
+            "prev_frame_png_b64": (base64.b64encode(prev_png).decode()
+                                   if prev_png else None),
         }
         r = subprocess.run(argv, input=json.dumps(payload), capture_output=True,
                            text=True, timeout=self.timeout or 60)
         if r.returncode != 0:
             raise ProviderError(
-                f"dexter command failed ({r.returncode}): {redact((r.stderr or '').strip())[:200]}")
+                f"dexter command failed ({r.returncode}): "
+                f"{_redact_error((r.stderr or '').strip())[:200]}")
         try:
             return json.loads(r.stdout)
         except Exception as exc:
-            raise ProviderError(f"dexter command returned non-JSON: {redact(str(exc))}") from exc
+            raise ProviderError(
+                f"dexter command returned non-JSON: {_redact_error(exc)}"
+            ) from exc
 
     # -- real vla_protocol transport (default) -------------------------
 
@@ -737,7 +1263,7 @@ class DexterProvider:
                                      open_timeout=self.timeout)
         except Exception as exc:
             raise ProviderError(
-                f"dexter server unreachable at {redact(self.url)} ({redact(str(exc))}); start it "
+                f"dexter server unreachable at {_redact_error(self.url)} ({_redact_error(exc)}); start it "
                 "per docs/DEXTER.md. Note: another application may be "
                 "holding this port — pick a free one with "
                 "OPENSKYDIVE_DEXTER_WS_URL=ws://127.0.0.1:<port>/ws") from exc
@@ -748,7 +1274,7 @@ class DexterProvider:
         except Exception as exc:
             raise ProviderError(
                 f"dexter server connection failed while sending "
-                f"{payload.get('type')}: {redact(str(exc))}") from exc
+                f"{payload.get('type')}: {_redact_error(exc)}") from exc
 
     def _vla_recv(self, ws, msgpack) -> dict:
         try:
@@ -756,7 +1282,7 @@ class DexterProvider:
         except TimeoutError as exc:
             raise ProviderError(
                 f"timed out after {self.timeout:g}s waiting for the dexter "
-                f"server at {self.url} (CPU inference is slow: raise "
+                f"server at {_redact_error(self.url)} (CPU inference is slow: raise "
                 "OPENSKYDIVE_PROVIDER_TIMEOUT)") from exc
         except Exception as exc:
             code = getattr(getattr(exc, "rcvd", None), "code", None)
@@ -764,20 +1290,21 @@ class DexterProvider:
             extra = {"busy": " (server busy: another client is connected)",
                      "key-refused": " (set OPENSKYDIVE_DEXTER_KEY)"}.get(verdict, "")
             raise ProviderError(
-                f"dexter server at {redact(self.url)} closed the connection "
-                f"(code={code}){extra}: {redact(str(exc))}") from exc
+                f"dexter server at {_redact_error(self.url)} closed the connection "
+                f"(code={code}){extra}: {_redact_error(exc)}") from exc
         if isinstance(data, str):
             raise ProviderError(
-                f"dexter server at {self.url} sent text, expected binary "
+                f"dexter server at {_redact_error(self.url)} sent text, expected binary "
                 "vla_protocol — is a Dexter-1 server really on this port?")
         try:
             msg = msgpack.unpackb(data, raw=False)
         except Exception as exc:
             raise ProviderError(
-                f"dexter server at {self.url} sent non-msgpack data ({redact(str(exc))}); "
+                f"dexter server at {_redact_error(self.url)} sent non-msgpack data "
+                f"({_redact_error(exc)}); "
                 "is a Dexter-1 server really on this port?") from exc
         if not isinstance(msg, dict) or "type" not in msg:
-            raise ProviderError(f"dexter server sent a malformed message: {redact(repr(msg))}")
+            raise ProviderError(f"dexter server sent a malformed message: {_redact_error(repr(msg))}")
         return msg
 
     @staticmethod
@@ -791,196 +1318,124 @@ class DexterProvider:
         raise ProviderError(
             "dexter backend needs a frame with pixels or encoded image data")
 
-    def _vla_plan(self, instruction: str, frames: list[Frame]):
-        """One-shot vla_protocol session: returns (actions, status)."""
-        import io
-        msgpack, Image = self._dexter_imports()
-        # On-demand reload: the model may have been unloaded after the
-        # app was idle (or on low memory); bring the managed service
-        # back before connecting (the port only opens after weights
-        # load). No-op for externally managed servers.
-        life = _dexter_lifecycle_for(self.url)
-        if life is not None:
-            mgr, port_ready = life
-            try:
-                mgr.ensure_loaded(ready=lambda: port_ready(self.url),
-                                  timeout_s=120.0)
-                mgr.start_monitor()
-            except Exception:
-                pass
-        ws = self._connect()
+    def _is_command_bridge(self) -> bool:
+        if getattr(self, "_command_bridge", False):
+            return True
+        transport = self.transport
+        if transport is None:
+            return False
+        return (getattr(transport, "__func__", None)
+                is DexterProvider._command_transport)
+
+    def _transport_request(self, instruction, png, prev_png=_UNSET):
         try:
-            session_id = "osd-" + uuid.uuid4().hex[:12]
-            self._vla_send(ws, msgpack, {
-                "type": "config", "protocol_version": DEXTER_PROTOCOL_VERSION,
-                "package_version": "openskydive-0.2.0", "platform": "linux",
-                "features": []})
-            cfg = self._vla_recv(ws, msgpack)
-            if cfg.get("type") != "server_config":
-                raise ProviderError(
-                    f"expected server_config from dexter server, got "
-                    f"{cfg.get('type')!r} — is a Dexter-1 server on {self.url}?")
-            self.server_model = str(cfg.get("model") or "unknown")
-
-            image0 = self._frame_image(frames[-1], Image)
-            fw, fh = image0.size
-            view = {"type": "view",
-                    "display": {"x": 0, "y": 0, "w": fw, "h": fh},
-                    "wanted": {"x": 0, "y": 0, "w": fw, "h": fh}}
-            self._vla_send(ws, msgpack, view)
-            reply = self._vla_recv(ws, msgpack)
-            stretch = False
-            if reply.get("type") == "view_refused":
-                # Frame too small for any served grid (e.g. synthetic):
-                # claim a served-size virtual display and stretch to it.
-                virtual = {"x": 0, "y": 0, "w": 1366, "h": 768}
-                self._vla_send(ws, msgpack, {"type": "view",
-                                             "display": virtual,
-                                             "wanted": virtual})
-                reply = self._vla_recv(ws, msgpack)
-                stretch = True
-            if reply.get("type") != "view_set":
-                raise ProviderError(
-                    f"dexter server refused the view: "
-                    f"{redact(str(reply.get('reason') or reply.get('type')))!r}")
-            cap = reply["capture"]
-            cap_rect = (int(cap["x"]), int(cap["y"]), int(cap["w"]), int(cap["h"]))
-
-            def to_jpeg(img):
-                if stretch:
-                    region = img
-                    mapping = (0, 0, fw, fh)
-                else:
-                    x0, y0 = cap_rect[0], cap_rect[1]
-                    box = (min(max(x0, 0), fw), min(max(y0, 0), fh),
-                           min(x0 + cap_rect[2], fw), min(y0 + cap_rect[3], fh))
-                    region = img.crop(box)
-                    mapping = (box[0], box[1], box[2] - box[0], box[3] - box[1])
-                buf = io.BytesIO()
-                region.resize((cap_rect[2], cap_rect[3]),
-                              Image.LANCZOS).save(buf, "JPEG", quality=88)
-                return buf.getvalue(), mapping
-
-            jpeg0, mapping = to_jpeg(image0)
-            self._vla_send(ws, msgpack, {"type": "warmup", "frame": jpeg0})
-            done = self._vla_recv(ws, msgpack)
-            if done.get("type") != "warmup_done":
-                raise ProviderError(
-                    f"expected warmup_done from dexter server, got "
-                    f"{done.get('type')!r}")
-            self._vla_send(ws, msgpack, {"type": "session_begin",
-                                         "session_id": session_id})
-            ready = self._vla_recv(ws, msgpack)
-            if ready.get("type") != "session_ready":
-                raise ProviderError(
-                    f"expected session_ready, got {ready.get('type')!r}")
-            self._vla_send(ws, msgpack, {"type": "instruction",
-                                         "session_id": session_id,
-                                         "text": instruction, "frame_id": 0})
-
-            jpegs = [to_jpeg(self._frame_image(f, Image))[0] for f in frames]
-            jpegs = jpegs[-_DEXTER_OBS_FRAMES:]
-            while len(jpegs) < _DEXTER_OBS_FRAMES:
-                jpegs.append(jpegs[-1])
-            state = [float(self._cursor_norm[0]), float(self._cursor_norm[1]),
-                     0.0, 0.0, 0.0]
-            actions_msg = None
-            # Replay the frame stream first, then ask for a prediction on
-            # the newest frame. Requesting on every obs (as this used to)
-            # makes the server start a model call on the OLDEST frame in
-            # the stream; a multi-step task then grounds its clicks
-            # against the previous page. Only the last obs carries
-            # request=True, so the server's history window has the stream
-            # and the returned action refers to the current frame.
-            last_i = len(jpegs) - 1
-            for i, jpeg in enumerate(jpegs):
-                self._vla_send(ws, msgpack, {
-                    "type": "obs", "session_id": session_id, "frame": jpeg,
-                    "state": state, "frame_id": i, "t": i / 30.0,
-                    "request": i == last_i})
-                while actions_msg is None:
-                    msg = self._vla_recv(ws, msgpack)
-                    if msg.get("type") == "actions":
-                        actions_msg = msg
-                        break
-                    if (msg.get("type") == "obs_ack"
-                            and msg.get("frame_id") == i):
-                        break
-                if actions_msg is not None:
-                    break
-            while actions_msg is None:
-                msg = self._vla_recv(ws, msgpack)
-                if msg.get("type") == "actions":
-                    actions_msg = msg
-            rows = actions_msg.get("rows") or []
-            if rows:
-                try:
-                    self._cursor_norm = (
-                        min(max(float(rows[-1][0]), 0.0), 1.0),
-                        min(max(float(rows[-1][1]), 0.0), 1.0))
-                except Exception:
-                    pass
-            status = str(actions_msg.get("step_status") or "").lower()
-            acts = dexter_rows_to_actions(rows, mapping, fw, fh, self.name)
-            try:
-                self._vla_send(ws, msgpack, {"type": "session_end",
-                                             "session_id": session_id})
-                self._vla_recv(ws, msgpack)
-            except Exception:
-                pass  # session end is best-effort; actions already received
-            return acts, status
-        finally:
-            try:
-                ws.close()
-            except Exception:
-                pass
-
-    def plan(self, instruction: str, frame: Frame, history: list[str]) -> list[Action]:
-        if self.transport is not None:
-            png = frame_png(frame)
-            try:
+            if prev_png is _UNSET:
                 resp = self.transport(instruction, png)
-                gestures = resp.get("gestures") or resp.get("actions") or []
-                acts = gestures_to_actions(gestures, self.name)
-            except ProviderError:
-                raise
-            except Exception as exc:
-                raise ProviderError(f"dexter request failed: {redact(str(exc))}") from exc
-            self._prev_png = png
+            else:
+                resp = self._command_transport(instruction, png, prev_png)
+            gestures = resp.get("gestures") or resp.get("actions") or []
+            acts = gestures_to_actions(gestures, self.name)
             status = str(resp.get("status", "")).lower()
+        except ProviderError:
+            raise
+        except Exception as exc:
+            raise ProviderError(
+                f"dexter request failed: {_redact_error(exc)}") from exc
+        return acts, status
+
+    def _plan_with_frames(self, instruction: str, frame: Frame,
+                          frames: list[Frame], history: list[str]) -> list[Action]:
+        """Run one plan with explicit per-call frames.
+
+        ``plan_stream`` hands its exact frame list here; ``plan`` passes
+        ``[frame]``.  No shared ``_stream_frames`` handoff exists, so
+        concurrent streams cannot steal each other's observations and a
+        plain ``plan()`` never consumes another call's stream."""
+        self._ensure_open()
+        call_frames = list(frames) if frames else [frame]
+        if self.transport is not None:
+            newest = call_frames[-1] if call_frames else frame
+            png = frame_png(newest)
+            if self._is_command_bridge():
+                with self._command_lock:
+                    self._ensure_open()
+                    if len(call_frames) >= 2:
+                        prev_png = frame_png(call_frames[-2])
+                    else:
+                        with self._lock:
+                            if self._closed:
+                                raise ProviderError("dexter provider is closed")
+                            prev_png = self._prev_png
+                    acts, status = self._transport_request(
+                        instruction, png, prev_png)
+                    with self._lock:
+                        if self._closed:
+                            raise ProviderError("dexter provider is closed")
+                        self._prev_png = png
+            else:
+                acts, status = self._transport_request(instruction, png)
         else:
-            frames = self._stream_frames or [frame]
-            self._stream_frames = None
-            acts, status = self._vla_plan(instruction, frames)
-            try:
-                self._prev_png = frame_png(frame)
-            except Exception:
-                pass
+            acts, status = self._vla_plan(instruction, call_frames)
+        with self._lock:
+            if self._closed:
+                raise ProviderError("dexter provider is closed")
+            already_done = self._done_instruction == instruction
+            if already_done and status in ("complete", "impossible"):
+                return []
+            if status in ("complete", "impossible"):
+                self._done_instruction = instruction
         if status == "complete":
-            if self._done_instruction == instruction:
-                return []  # completing actions already executed last step
-            self._done_instruction = instruction
             return acts
         if status == "impossible":
-            if self._done_instruction == instruction:
-                return []
-            self._done_instruction = instruction
             acts.append(Action("overlay_text",
                                {"text": "Dexter reports this task is impossible"},
                                self.name))
         return acts
 
+    def plan(self, instruction: str, frame: Frame, history: list[str]) -> list[Action]:
+        return self._plan_with_frames(instruction, frame, [frame], history)
+
     def plan_stream(self, instruction: str, frames: list[Frame],
                     history: list[str]) -> list[Action]:
-        """Dexter reads a frame stream: seed prev from the second-newest
-        streamed frame (legacy bridge) and pass the whole stream as the
-        observation sequence (vla_protocol transport)."""
+        """Dexter reads a frame stream: pass the whole stream as the
+        observation sequence (vla_protocol) or as previous/current PNGs
+        (legacy command bridge), all scoped to this call."""
+        self._ensure_open()
         if not frames:
             raise ProviderError("plan_stream needs at least one frame")
-        if len(frames) >= 2:
-            self._prev_png = frame_png(frames[-2])
-        self._stream_frames = list(frames)
-        return self.plan(instruction, frames[-1], history)
+        return self._plan_with_frames(
+            instruction, frames[-1], list(frames), history)
+
+
+def _unique_providers(providers):
+    seen = set()
+    out = []
+    for provider in providers:
+        if provider is None or id(provider) in seen:
+            continue
+        seen.add(id(provider))
+        out.append(provider)
+    return out
+
+
+def _clear_caches_of(providers) -> None:
+    for provider in _unique_providers(providers):
+        fn = getattr(provider, "clear_caches", None)
+        if callable(fn):
+            try:
+                fn()
+            except Exception:
+                pass
+
+
+def _close_providers(providers) -> None:
+    for provider in _unique_providers(providers):
+        fn = getattr(provider, "close", None)
+        if callable(fn):
+            try:
+                fn()
+            except Exception:
+                pass
 
 
 class FallbackProvider:
@@ -994,6 +1449,16 @@ class FallbackProvider:
     def __init__(self, providers):
         self.providers = list(providers)
         self.errors: list[str] = []
+        self._closed = False
+
+    def clear_caches(self) -> None:
+        _clear_caches_of(self.providers)
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        _close_providers(self.providers)
 
     def plan(self, instruction: str, frame: Frame, history: list[str]) -> list[Action]:
         errors = []
@@ -1002,7 +1467,8 @@ class FallbackProvider:
                 return provider.plan(instruction, frame, history)
             except Exception as exc:
                 errors.append(
-                    f"{getattr(provider, 'name', type(provider).__name__)}: {exc}")
+                    f"{getattr(provider, 'name', type(provider).__name__)}: "
+                    f"{_redact_error(exc)}")
         self.errors = errors
         raise ProviderError(
             "all fallback providers failed: " + "; ".join(errors))
@@ -1022,7 +1488,8 @@ class FallbackProvider:
                 return provider.plan(instruction, frames[-1], history)
             except Exception as exc:
                 errors.append(
-                    f"{getattr(provider, 'name', type(provider).__name__)}: {exc}")
+                    f"{getattr(provider, 'name', type(provider).__name__)}: "
+                    f"{_redact_error(exc)}")
         self.errors = errors
         raise ProviderError(
             "all fallback providers failed: " + "; ".join(errors))
@@ -1051,6 +1518,16 @@ class HybridProvider:
         self.realtime = realtime
         self.llm = llm
         self.errors: list[str] = []
+        self._closed = False
+
+    def clear_caches(self) -> None:
+        _clear_caches_of((self.realtime, self.llm))
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        _close_providers((self.realtime, self.llm))
 
     def _route(self, instruction):
         text = instruction or ""
@@ -1082,7 +1559,8 @@ class HybridProvider:
         try:
             acts = self._delegate(primary, instruction, frame, frames, history)
         except Exception as exc:
-            errors.append(f"{getattr(primary, 'name', 'primary')}: {exc}")
+            errors.append(
+                f"{getattr(primary, 'name', 'primary')}: {_redact_error(exc)}")
             acts = None
         if acts:
             return acts
@@ -1094,7 +1572,8 @@ class HybridProvider:
                                       frames, history)
             except Exception as exc:
                 errors.append(
-                    f"{getattr(secondary, 'name', 'secondary')}: {exc}")
+                    f"{getattr(secondary, 'name', 'secondary')}: "
+                    f"{_redact_error(exc)}")
                 if acts is None:
                     self.errors = errors
                     raise ProviderError(
@@ -1165,6 +1644,16 @@ class PlannedHybridProvider:
         self._dexter_pending: deque = deque()
         self._exhausted = False
         self.errors: list[str] = []
+        self._closed = False
+
+    def clear_caches(self) -> None:
+        _clear_caches_of((self.realtime, self.llm))
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        _close_providers((self.realtime, self.llm))
 
     def _refill(self, instruction, frame, history):
         if self.llm is None or not hasattr(self.llm, "plan_task"):
@@ -1210,7 +1699,8 @@ class PlannedHybridProvider:
                     self.realtime, _pointer_instruction(step, instruction),
                     frame, frames, history)
             except Exception as exc:
-                self.errors.append(f"dexter grounding failed: {exc}")
+                self.errors.append(
+                    f"dexter grounding failed: {_redact_error(exc)}")
                 return [step]  # planned coordinates as fallback
             if grounded:
                 # Dexter often grounds a planned click to a motion-only
@@ -1307,19 +1797,20 @@ def _probe_dexter_ws(url: str, timeout: float = 5.0) -> str:
         status = getattr(getattr(exc, "response", None), "status_code", None)
         if verdict == "busy":
             raise ProviderError(
-                f"dexter server at {url} is busy (another client is "
+                f"dexter server at {_redact_error(url)} is busy (another client is "
                 "connected); only one session holds it at a time") from exc
         if verdict == "key-refused":
             raise ProviderError(
-                f"dexter server at {url} refused the key; set "
+                f"dexter server at {_redact_error(url)} refused the key; set "
                 "OPENSKYDIVE_DEXTER_KEY") from exc
         if status:
             raise ProviderError(
-                f"something answers HTTP {status} at {url} but it is not "
-                "a Dexter-1 server; pick a free port with "
+                f"something answers HTTP {status} at {_redact_error(url)} but it is "
+                "not a Dexter-1 server; pick a free port with "
                 "OPENSKYDIVE_DEXTER_WS_URL=ws://127.0.0.1:<port>/ws") from exc
         raise ProviderError(
-            f"no Dexter-1 server at {url} (code={code}: {exc}); start it "
+            f"no Dexter-1 server at {_redact_error(url)} (code={code}: "
+            f"{_redact_error(exc)}); start it "
             "per docs/DEXTER.md (a non-Dexter process may be holding this "
             "port) or use --backend fallback/mock") from exc
     finally:
@@ -1332,12 +1823,12 @@ def _probe_dexter_ws(url: str, timeout: float = 5.0) -> str:
         msg = msgpack.unpackb(data, raw=False)
     except Exception as exc:
         raise ProviderError(
-            f"something at {url} answered non-msgpack data; it is not a "
+            f"something at {_redact_error(url)} answered non-msgpack data; it is not a "
             "Dexter-1 server") from exc
     if not isinstance(msg, dict) or msg.get("type") != "server_config":
         raise ProviderError(
-            f"something at {url} answered {msg!r}; it is not a Dexter-1 "
-            "server (expected a vla_protocol server_config)")
+            f"something at {_redact_error(url)} answered {_redact_error(repr(msg))}; it is "
+            "not a Dexter-1 server (expected a vla_protocol server_config)")
     return str(msg.get("model") or "dexter-1-0.8b")
 
 
@@ -1350,6 +1841,12 @@ class RealtimeAudioProvider:
     Frame content is ignored (text/audio only) — see SPEC F2."""
 
     name = "realtime-audio"
+
+    def clear_caches(self) -> None:
+        """No-op: no encoded-image cache is retained."""
+
+    def close(self) -> None:
+        """No-op: connections are per-call, not persistent."""
 
     def __init__(self, transport=None, url: str | None = None):
         self.transport = transport
@@ -1387,7 +1884,16 @@ class RealtimeAudioProvider:
                         break
             return out
 
-        return asyncio.run(_call())
+        try:
+            return asyncio.run(_call())
+        except ProviderError:
+            raise
+        except Exception as exc:
+            detail = _redact_error(exc, extra=(key,))
+            target = _redact_error(self.url, extra=(key,))
+            raise ProviderError(
+                f"realtime-audio server unreachable at {target} "
+                f"({detail})") from exc
 
     def _actions_from_events(self, events: list[dict]) -> list[Action]:
         actions = []
@@ -1429,8 +1935,18 @@ class RealtimeAudioProvider:
         events.append({"type": "input_audio_buffer.commit"})
         events.append({"type": "response.create",
                        "response": {"modalities": ["text"]}})
-        responses = (self.transport or self._ws_transport)(events)
+        responses = self._request_events(events)
         return self._actions_from_events(responses)
+
+    def _request_events(self, events: list[dict]) -> list[dict]:
+        try:
+            return (self.transport or self._ws_transport)(events)
+        except ProviderError:
+            raise
+        except Exception as exc:
+            raise ProviderError(
+                f"realtime-audio request failed: {_redact_error(exc)}"
+            ) from exc
 
     def plan(self, instruction: str, frame: Frame, history: list[str]) -> list[Action]:
         events = []
@@ -1443,7 +1959,7 @@ class RealtimeAudioProvider:
                                            "text": instruction}]}},
                   {"type": "response.create",
                    "response": {"modalities": ["text"]}}]
-        responses = (self.transport or self._ws_transport)(events)
+        responses = self._request_events(events)
         return self._actions_from_events(responses)
 
 
@@ -1558,6 +2074,12 @@ class D1OmniProvider:
 
     name = "d1-omni"
 
+    def clear_caches(self) -> None:
+        """No-op: frames are downscaled per call, not cached."""
+
+    def close(self) -> None:
+        """No-op: connections are per-call, not persistent."""
+
     def __init__(self, url: str | None = None, transport=None,
                  timeout: float | None = None, max_width: int = 960,
                  zoom: bool | None = None):
@@ -1588,14 +2110,15 @@ class D1OmniProvider:
                 body = resp.read().decode("utf-8", "replace")
         except Exception as exc:
             raise ProviderError(
-                f"d1-omni server unreachable at {self.url} ({redact(str(exc))}); "
+                f"d1-omni server unreachable at {_redact_error(self.url)} "
+                f"({_redact_error(exc)}); "
                 "serve the quantized GGUF per docs/D1-OMNI.md, e.g. "
                 "llama-server -m model-Paretrix-Compact-33pc.gguf "
                 "--mmproj mmproj-Paretrix-Balanced.gguf --port 18080") from exc
         try:
             return json.loads(body)
         except Exception as exc:
-            raise ProviderError(f"d1-omni reply is not JSON: {redact(str(exc))}") from exc
+            raise ProviderError(f"d1-omni reply is not JSON: {_redact_error(exc)}") from exc
 
     def _ask(self, instruction: str, frame: Frame | None,
              history: list[str], audio_wav: bytes | None = None) -> list[Action]:
@@ -1657,7 +2180,13 @@ class D1OmniProvider:
         if audio_wav is not None:
             payload["files"] = [
                 f"data:audio/wav;base64,{base64.b64encode(audio_wav).decode()}"]
-        answers = (self.transport or self._http_transport)(payload)
+        try:
+            answers = (self.transport or self._http_transport)(payload)
+        except ProviderError:
+            raise
+        except Exception as exc:
+            raise ProviderError(
+                f"d1-omni request failed: {_redact_error(exc)}") from exc
         if self.zoom and frame is not None and images is not None:
             refined = self._zoom_refine(
                 answers, payload, png, frame, scale)
@@ -1784,8 +2313,10 @@ def resolve_provider(kind: str):
                     pass
             model = _probe_dexter_ws(provider.url)
             provider.server_model = model
-            return provider, f"dexter provider ({provider.url}, model={model})"
-        return provider, f"dexter provider ({provider.url} via OPENSKYDIVE_DEXTER_CMD)"
+            return provider, (f"dexter provider ({redact(provider.url)}, "
+                              f"model={model})")
+        return provider, (f"dexter provider ({redact(provider.url)} via "
+                          "OPENSKYDIVE_DEXTER_CMD)")
     if kind == "hybrid":
         realtime = None
         notes = []
@@ -1794,14 +2325,14 @@ def resolve_provider(kind: str):
             realtime = dex
             notes.append(note)
         except Exception as exc:
-            notes.append(f"dexter unavailable ({exc})")
+            notes.append(f"dexter unavailable ({_redact_error(exc)})")
         llm = None
         if os.environ.get("OPENAI_API_KEY"):
             try:
                 llm = OpenAICompatibleProvider.from_env()
                 notes.append("chat LLM (OPENAI_API_KEY set)")
             except ProviderError as exc:
-                notes.append(f"chat LLM unavailable ({exc})")
+                notes.append(f"chat LLM unavailable ({_redact_error(exc)})")
         if realtime is None and llm is None:
             raise ProviderError(
                 "hybrid needs a Dexter server (OPENSKYDIVE_DEXTER_WS_URL) "
@@ -1816,14 +2347,14 @@ def resolve_provider(kind: str):
             realtime = dex
             notes.append(note)
         except Exception as exc:
-            notes.append(f"dexter unavailable ({exc})")
+            notes.append(f"dexter unavailable ({_redact_error(exc)})")
         llm = None
         if os.environ.get("OPENAI_API_KEY"):
             try:
                 llm = OpenAICompatibleProvider.from_env()
                 notes.append("chat LLM planner (OPENAI_API_KEY set)")
             except ProviderError as exc:
-                notes.append(f"chat LLM unavailable ({exc})")
+                notes.append(f"chat LLM unavailable ({_redact_error(exc)})")
         if realtime is None and llm is None:
             raise ProviderError(
                 "planned hybrid needs a Dexter server "
@@ -1840,7 +2371,8 @@ def resolve_provider(kind: str):
     if kind == "d1-omni":
         provider = D1OmniProvider()
         return provider, (f"d1-omni provider (quantized GGUF via llama.cpp "
-                          f"/v1/systemone at {provider.url}; see docs/D1-OMNI.md)")
+                          f"/v1/systemone at {redact(provider.url)}; "
+                          "see docs/D1-OMNI.md)")
     if kind == "fallback":
         chain = []
         if os.environ.get("OPENAI_API_KEY"):
