@@ -125,8 +125,35 @@ _SYSTEM = (
     "JSON: {\"actions\":[{\"kind\":..., ...args}]}. Allowed kinds: move, "
     "click, double_click, right_click, drag, scroll, type, key, wait, "
     "open_app, annotate, overlay_text. Coordinates are integer pixels. "
+    "Arg schemas: move/click/double_click/right_click {x,y}; "
+    "drag {x1,y1,x,y}; scroll {direction:up|down, amount}; "
+    "type {text}; key {keys:[...]}; wait {seconds}; "
+    "open_app {app}; annotate {x,y,radius,label}; "
+    "overlay_text {text}; speak {text}. "
+    "Return at most ONE action per reply: the single next step. "
+    "You are re-asked after every action with a fresh frame and a list "
+    "of already executed actions. If the task is already complete — "
+    "the requested action was already executed and the screen "
+    "confirms it — reply with an empty actions list "
+    "({\"actions\": []}) to finish. Do not repeat an already executed "
+    "action unless the screen clearly shows it had no effect. "
     "Never ask for passwords or credentials."
 )
+
+
+def _done_context(history) -> str | None:
+    """'Already executed' text part for plan payloads (termination
+    teaching): lists recent executed actions for the model.
+    Conversation renderings ('user:'/'agent:' prefixes in the shared
+    history list) are excluded — they are not executed actions."""
+    done = [str(h) for h in list(history)[-10:]
+            if str(h) and not str(h).startswith(("user:", "agent:"))]
+    if not done:
+        return None
+    return ("Already executed actions (do not repeat these unless the "
+            "screen clearly shows they had no effect; if the task is "
+            "complete reply with an empty actions list): "
+            + "; ".join(done))
 
 
 class OpenAICompatibleProvider:
@@ -195,13 +222,15 @@ class OpenAICompatibleProvider:
 
     def plan(self, instruction: str, frame: Frame, history: list[str]) -> list[Action]:
         image = base64.b64encode(frame_png(frame)).decode()
+        content: list[dict] = [{"type": "text", "text": instruction}]
+        done = _done_context(history)
+        if done:
+            content.append({"type": "text", "text": done})
+        content.append({"type": "image_url",
+                        "image_url": {"url": f"data:image/png;base64,{image}"}})
         messages = ([{"role": "system", "content": _SYSTEM}]
                     + self._history_messages(history)
-                    + [{"role": "user", "content": [
-                        {"type": "text", "text": instruction},
-                        {"type": "image_url",
-                         "image_url": {"url": f"data:image/png;base64,{image}"}},
-                    ]}])
+                    + [{"role": "user", "content": content}])
         return self._call_messages(messages)
 
     def plan_stream(self, instruction: str, frames: list[Frame],
@@ -225,6 +254,9 @@ class OpenAICompatibleProvider:
              "Recent desktop frames in chronological order "
              f"(oldest first, newest last):\n{timing}"},
         ]
+        done = _done_context(history)
+        if done:
+            content.append({"type": "text", "text": done})
         for f in frames:
             image = base64.b64encode(frame_png(f)).decode()
             content.append({"type": "image_url",
