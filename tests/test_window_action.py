@@ -247,5 +247,33 @@ class TestMockFocusParsing(unittest.TestCase):
         self.assertEqual(acts[0].args, {"title": "Terminal"})
 
 
+class TestSessionWindowWiring(unittest.TestCase):
+    def test_session_wires_window_lister_recursively(self):
+        # Session construction assigns backend.list_windows to the
+        # provider (and nested llm/realtime/providers children), so
+        # planner payloads can list open windows. Backends lacking
+        # the attribute must not break construction.
+        from openskydive.session import AgentSession
+        from openskydive.frames import SyntheticFrameSource
+        from openskydive.input_backends import SyntheticInputBackend
+        from openskydive.providers import FallbackProvider, MockProvider
+
+        backend = SyntheticInputBackend(
+            windows=[{"id": "1", "title": "Calc"}])
+        inner = MockProvider()
+        outer = FallbackProvider([inner])
+        AgentSession(SyntheticFrameSource(64, 48), backend, outer)
+        self.assertEqual(outer.window_lister()[0]["title"], "Calc")
+        self.assertEqual(inner.window_lister()[0]["title"], "Calc")
+
+        class Bare:
+            name = "bare"
+
+            def __getattr__(self, k):
+                raise AttributeError(k)
+
+        AgentSession(SyntheticFrameSource(64, 48), Bare(), MockProvider())
+
+
 if __name__ == "__main__":
     unittest.main()
