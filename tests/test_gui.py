@@ -39,6 +39,34 @@ class TestMakeRoot(unittest.TestCase):
         self.assertEqual(_make_root(FakeTk(), None), "own-root")
 
 
+class TestRunGuiHosting(unittest.TestCase):
+    def test_run_gui_hosted_returns_window_without_mainloop(self):
+        # In-app hosting: with a parent, run_gui builds the panel as a
+        # Toplevel and returns it — the host mainloop drives it.
+        from unittest.mock import MagicMock, patch
+        import openskydive.gui as gui_mod
+
+        fake_win = MagicMock()
+        session = StubSession()
+        parent = object()
+        with patch.object(gui_mod, "ControlWindow",
+                          return_value=fake_win) as cls:
+            out = gui_mod.run_gui(session, parent=parent)
+        self.assertIs(out, fake_win)
+        self.assertEqual(cls.call_args.kwargs.get("parent"), parent)
+        fake_win.mainloop.assert_not_called()
+
+    def test_run_gui_standalone_runs_mainloop(self):
+        from unittest.mock import MagicMock, patch
+        import openskydive.gui as gui_mod
+
+        fake_win = MagicMock()
+        with patch.object(gui_mod, "ControlWindow", return_value=fake_win):
+            out = gui_mod.run_gui(StubSession())
+        self.assertIs(out, fake_win)
+        fake_win.mainloop.assert_called_once_with()
+
+
 class TestParseSpeed(unittest.TestCase):
     def test_parse_speed_clamps_to_session_range(self):
         self.assertEqual(parse_speed("2"), 2.0)
