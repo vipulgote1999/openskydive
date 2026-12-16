@@ -52,6 +52,12 @@ _APP_ID_MAP = {
     "libreoffice writer": "libreoffice-writer",
     "libreoffice impress": "libreoffice-impress",
     "visual studio code": "code", "vscode": "code",
+    # Live models ask for the app by binary/display name; gtk-launch
+    # needs the reverse-DNS desktop id (observed on Ubuntu 24.04:
+    # "open_app xed" failed while org.x.editor launches).
+    "xed": "org.x.editor", "text editor": "org.x.editor",
+    "calculator": "org.gnome.Calculator",
+    "gnome calculator": "org.gnome.Calculator",
 }
 
 
