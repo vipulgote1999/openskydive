@@ -134,6 +134,19 @@ def _caption_layout(text: str, measure, x0: int = 12
     return items
 
 
+def _char_cells(bb, text: str, widths) -> list[tuple[str, tuple]]:
+    """Split a multi-char text item bbox into per-char cells:
+    pen starts at bb_x+1 (probed Tk geometry), each char advances by
+    its measured width; whitespace yields no cell."""
+    pen = bb[0] + 1
+    cells = []
+    for ch, w in zip(text, widths):
+        if ch.strip():
+            cells.append((ch, (pen, bb[1], pen + w, bb[3])))
+        pen += w
+    return cells
+
+
 def _glyph_ink_rect(bb, ch: str, ascent: int, descent: int, pad: int = 1):
     """Approximate ink rectangle for one glyph inside its Tk cell bbox
     (F5 glyph shaping): whitespace -> None; horizontal trim by char
@@ -822,6 +835,7 @@ class TkOverlay:
         self.on_stop = on_stop or (lambda: None)
         self.bg, self.fg = bg, fg
         self._font_size = 13
+        self._tk_font = None
         self._glyph_ascent = 14
         self._glyph_descent = 3
         self._last_text = ""
@@ -946,6 +960,28 @@ class TkOverlay:
             try:
                 if self.canvas.type(item) == "text":
                     txt = str(self.canvas.itemcget(item, "text") or "")
+                    if len(txt) > 1 and getattr(self, "_tk_font", None) is not None:
+                        # Multi-char label: per-char ink rects (FT
+                        # fractions, else heuristic) over split cells.
+                        bb = self.canvas.bbox(item)
+                        if bb:
+                            widths = [self._tk_font.measure(ch) for ch in txt]
+                            for ch, cell in _char_cells(bb, txt, widths):
+                                ink = None
+                                fr = _ft_glyph_fractions(ch)
+                                if fr:
+                                    ink = _ink_rect_from_fractions(
+                                        cell, fr, self._glyph_ascent,
+                                        self._glyph_descent)
+                                if ink is None:
+                                    ink = _glyph_ink_rect(
+                                        cell, ch, self._glyph_ascent,
+                                        self._glyph_descent)
+                                if ink:
+                                    rects.append((ink[0], ink[1],
+                                                  ink[2] - ink[0],
+                                                  ink[3] - ink[1]))
+                            continue
                     if len(txt) == 1:
                         bb = self.canvas.bbox(item)
                         if bb:
@@ -1076,6 +1112,7 @@ class TkOverlay:
             font = tkfont.Font(root=self.root, family="TkDefaultFont",
                                size=self._font_size)
             layout = _caption_layout(self._last_text, font.measure, x0=12)
+            self._tk_font = font
             metrics = font.metrics()
             self._glyph_ascent = int(metrics.get("ascent", self._glyph_ascent))
             self._glyph_descent = int(metrics.get("descent", self._glyph_descent))
