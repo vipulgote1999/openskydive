@@ -473,6 +473,13 @@ events), tracks per-output sizes, and selects the extent from
 `OPENSKYDIVE_WAYLAND_OUTPUT` (or the first output) — absolute
 motion no longer assumes a single 1280x720 display.
 
+## Loop 52 — replay strictness v2 + realtime timeout (done, ongoing cycle)
+
+Replay matching now also compares denied/blocked structured
+`action_args` (tampering recorded denied args alone fails replay),
+and the realtime-audio WS transport honours
+`OPENSKYDIVE_PROVIDER_TIMEOUT` like the other providers.
+
 ## Permanently out of scope (unchanged)
 
 macOS/Windows, proprietary OpenAI code/models/benchmark claims,
