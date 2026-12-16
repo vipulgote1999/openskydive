@@ -69,6 +69,20 @@ safety guard and OpenSkydive's input backend; d1 never touches the
 desktop directly. Frames are sent downscaled to ≤960 px wide
 (`D1OmniProvider(max_width=...)`) to bound prefill latency.
 
+### Endpoint URL policy (local loopback only, no remote opt-in)
+
+The d1-Omni endpoint URL (`OPENSKYDIVE_D1_URL`, default
+`http://127.0.0.1:18080/v1/systemone`) must use `http://` or `https://`,
+resolve exclusively to a loopback address (`localhost`, `127.0.0.0/8`, or
+`::1`), have a valid port when specified, and carry no userinfo credentials
+(`user:pass@host`). Remote/LAN hosts and credentialed URLs are rejected
+before any HTTP request is made; there is no remote-endpoint opt-in. The
+same policy applies to the real `urllib` HTTP transport while injected fake
+transports remain usable in tests. Policy and transport errors surface as a
+`ProviderError` with a fixed redacted message — the raw URL, credentials,
+and query tokens are never echoed (query tokens in error context are shown
+as `[redacted]`).
+
 ## Measured on this host (2026-12-16, RTX 3050 6 GB, Vulkan b13361)
 
 Config: Paretrix Compact-33pc + Balanced mmproj, `-b 1024 -ub 512
