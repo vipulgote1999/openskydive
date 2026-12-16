@@ -15,15 +15,89 @@ are analysed in memory only — audio is never retained (F12).
 """
 from __future__ import annotations
 
+import importlib.util
+import logging
 import os
 import shlex
 import shutil
 import threading
 import time
 
+from . import logging_utils as _logging_utils
+
 _RECORD_RATE = 16000
 _BYTES_PER_SAMPLE = 2
 _GUI_HEX_TIMEOUT = 15.0
+DEFAULT_WHISPER_MODEL = "small.en"
+_BACKEND_LOG_LOCK = threading.Lock()
+_LAST_BACKEND_LOG: tuple | None = None
+_STATUS_LOG_LOCK = threading.Lock()
+_LAST_STATUS_LOG: tuple | None = None
+
+
+def _logging_active() -> bool:
+    try:
+        return _logging_utils.get_logging_state() is not None
+    except Exception:
+        return False
+
+
+def _bodies_enabled() -> bool:
+    try:
+        return bool(_logging_utils.bodies_enabled())
+    except Exception:
+        return True
+
+
+def _safe_log_text(value) -> str:
+    try:
+        return _logging_utils.redact(str(value))
+    except Exception:
+        return "<unprintable>"
+
+
+def _text_fields(text, key: str = "text") -> dict:
+    try:
+        length = len(text or "")
+    except Exception:
+        length = 0
+    fields = {f"{key}_chars": length}
+    if _bodies_enabled():
+        fields[key] = text
+    return fields
+
+
+def _argv0(argv) -> str:
+    try:
+        if argv:
+            return os.path.basename(str(argv[0]))
+    except Exception:
+        pass
+    return ""
+
+
+def _log_voice(event: str, data: dict | None = None, *,
+               level: int = logging.DEBUG) -> None:
+    if not _logging_active():
+        return
+    try:
+        _logging_utils.log_event(
+            "voice", event, data or {}, level=level, component="gui_voice")
+    except Exception:
+        pass
+
+
+def _decider_label(decider) -> str:
+    if decider is None:
+        return "none"
+    for attr in ("backend", "name"):
+        try:
+            value = getattr(decider, attr, None)
+            if isinstance(value, str) and value.strip():
+                return value.strip()
+        except Exception:
+            pass
+    return type(decider).__name__
 
 
 class VoiceTranscriber:
@@ -45,9 +119,61 @@ class VoiceTranscriber:
         self._lock = threading.Lock()
         self._log = log or (lambda _m: None)
         self.last_audio_path: str | None = None
+        _log_voice("transcriber_init", {
+            "model": self.model_name,
+            "backend": self._backend,
+            "has_model_factory": self._model_factory is not None,
+        })
 
     def _set_last_audio_path(self, path: str) -> None:
         self.last_audio_path = path
+
+    def backend_label(self) -> str:
+        """Human-readable STT backend label without loading any model."""
+        backend, _fallback = self._resolve_backend()
+        if backend == "hex":
+            try:
+                from . import hex_stt
+                label = hex_stt.backend_label()
+            except Exception:
+                label = "Hex"
+        else:
+            label = f"faster-whisper {self.model_name}"
+        _log_voice("backend_label", {
+            "backend": backend,
+            "model": self.model_name,
+            "label": label,
+        })
+        return label
+
+    @property
+    def backend(self) -> str:
+        """Effective backend name ("hex" or "whisper") without model load."""
+        backend, _fallback = self._resolve_backend()
+        return backend
+
+    def _log_backend_selection(self, requested, choice: str, backend: str,
+                               fallback: bool) -> None:
+        global _LAST_BACKEND_LOG
+        if not _logging_active():
+            return
+        sig = (str(requested), choice, backend, bool(fallback),
+               self.model_name)
+        with _BACKEND_LOG_LOCK:
+            if sig == _LAST_BACKEND_LOG:
+                return
+            _LAST_BACKEND_LOG = sig
+        label = (f"faster-whisper {self.model_name}" if backend == "whisper"
+                 else "Hex")
+        _log_voice("backend_select", {
+            "requested": _safe_log_text(requested),
+            "choice": choice,
+            "backend": backend,
+            "allow_whisper_fallback": bool(fallback),
+            "model": self.model_name,
+            "label": label,
+            "auto": choice == "auto",
+        })
 
     def _resolve_backend(self) -> tuple[str, bool]:
         """Return (backend, allow_whisper_fallback)."""
@@ -57,15 +183,24 @@ class VoiceTranscriber:
         raw_display = raw
         choice = (raw or "auto").strip().lower()
         if choice not in ("auto", "hex", "whisper"):
-            self._log(
-                f"unknown OPENSKYDIVE_GUI_STT={raw_display!r}; using auto")
+            message = f"unknown OPENSKYDIVE_GUI_STT={raw_display!r}; using auto"
+            self._log(message)
+            _log_voice("backend_warning", {
+                "reason": "unknown_backend",
+                "requested": _safe_log_text(raw_display),
+                "message": _safe_log_text(message),
+            }, level=logging.WARNING)
             choice = "auto"
         if choice == "whisper":
+            self._log_backend_selection(raw_display, choice, "whisper", False)
             return "whisper", False
         if choice == "hex":
+            self._log_backend_selection(raw_display, choice, "hex", False)
             return "hex", False
         from . import hex_stt
-        return ("hex" if hex_stt.is_available() else "whisper"), True
+        backend = "hex" if hex_stt.is_available() else "whisper"
+        self._log_backend_selection(raw_display, choice, backend, True)
+        return backend, True
 
     def _get_model(self):
         with self._lock:
@@ -98,11 +233,21 @@ class VoiceTranscriber:
             return [x / 32768.0 for x in a]
 
     def transcribe(self, pcm: bytes) -> str:
+        started = time.perf_counter()
         if not pcm:
+            _log_voice("transcribe_skip", {"reason": "empty_audio"})
             return ""
+        _log_voice("transcribe_start", {
+            "pcm_bytes": len(pcm),
+            "model": self.model_name,
+        })
         try:
             samples = self._decode(pcm)
             if len(samples) == 0:
+                _log_voice("transcribe_skip", {
+                    "reason": "no_samples",
+                    "pcm_bytes": len(pcm),
+                })
                 return ""
             # Silence gate: skip the model on near-silent chunks.
             try:
@@ -112,26 +257,379 @@ class VoiceTranscriber:
                 rms = (sum(float(x) * float(x) for x in samples)
                        / len(samples)) ** 0.5
             if rms < 1e-4:
+                _log_voice("silence_gate_skip", {
+                    "rms": round(float(rms), 8),
+                    "samples": len(samples),
+                    "threshold": 1e-4,
+                })
                 return ""
             backend, fallback = self._resolve_backend()
             if backend == "hex":
                 from . import hex_stt
+                hex_start = time.perf_counter()
                 try:
                     timeout = hex_stt.resolve_timeout(
                         default=_GUI_HEX_TIMEOUT)
-                    return hex_stt.transcribe_pcm(
+                    text = hex_stt.transcribe_pcm(
                         pcm, timeout=timeout,
                         on_temp_path=self._set_last_audio_path).strip()
+                    try:
+                        hex_label = hex_stt.backend_label()
+                    except Exception:
+                        hex_label = "Hex"
+                    _log_voice("transcribe_end", {
+                        "backend": "hex",
+                        "model": hex_label,
+                        "status": "ok" if text else "empty",
+                        "duration_ms": round(
+                            (time.perf_counter() - started) * 1000.0, 3),
+                        "backend_duration_ms": round(
+                            (time.perf_counter() - hex_start) * 1000.0, 3),
+                        "pcm_bytes": len(pcm),
+                        **_text_fields(text, key="transcript"),
+                    }, level=logging.INFO if text else logging.DEBUG)
+                    return text
                 except Exception as exc:
-                    self._log(f"hex stt error: {exc}")
+                    message = f"hex stt error: {exc}"
+                    self._log(message)
+                    error_text = _safe_log_text(
+                        f"{type(exc).__name__}: {exc}")
+                    _log_voice("backend_error", {
+                        "backend": "hex",
+                        "status": "error",
+                        "error_type": type(exc).__name__,
+                        "error": error_text,
+                        "fallback": bool(fallback),
+                        "duration_ms": round(
+                            (time.perf_counter() - hex_start) * 1000.0, 3),
+                        "message": _safe_log_text(message),
+                    }, level=logging.WARNING)
                     if not fallback:
+                        _log_voice("transcribe_end", {
+                            "backend": "hex",
+                            "model": self.model_name,
+                            "status": "error",
+                            "duration_ms": round(
+                                (time.perf_counter() - started) * 1000.0, 3),
+                            "error_type": type(exc).__name__,
+                            "error": error_text,
+                            "pcm_bytes": len(pcm),
+                        }, level=logging.WARNING)
                         return ""
+                    _log_voice("backend_fallback", {
+                        "from": "hex",
+                        "to": "whisper",
+                        "model": self.model_name,
+                        "reason": error_text,
+                        "duration_ms": round(
+                            (time.perf_counter() - hex_start) * 1000.0, 3),
+                    }, level=logging.INFO)
+            whisper_start = time.perf_counter()
             segments, _info = self._get_model().transcribe(
                 samples, language="en")
-            return " ".join(s.text.strip() for s in segments).strip()
+            text = " ".join(s.text.strip() for s in segments).strip()
+            _log_voice("transcribe_end", {
+                "backend": "whisper",
+                "model": self.model_name,
+                "status": "ok" if text else "empty",
+                "duration_ms": round(
+                    (time.perf_counter() - started) * 1000.0, 3),
+                "backend_duration_ms": round(
+                    (time.perf_counter() - whisper_start) * 1000.0, 3),
+                "samples": len(samples),
+                "pcm_bytes": len(pcm),
+                **_text_fields(text, key="transcript"),
+            }, level=logging.INFO if text else logging.DEBUG)
+            return text
         except Exception as exc:
-            self._log(f"stt error: {exc}")
+            message = f"stt error: {exc}"
+            self._log(message)
+            _log_voice("transcribe_end", {
+                "backend": "unknown",
+                "model": self.model_name,
+                "status": "error",
+                "duration_ms": round(
+                    (time.perf_counter() - started) * 1000.0, 3),
+                "error_type": type(exc).__name__,
+                "error": _safe_log_text(f"{type(exc).__name__}: {exc}"),
+                "message": _safe_log_text(message),
+                "pcm_bytes": len(pcm),
+            }, level=logging.WARNING)
             return ""
+
+
+def _stt_mode(backend: str | None = None) -> str:
+    raw = backend
+    if raw is None:
+        raw = os.environ.get("OPENSKYDIVE_GUI_STT", "auto")
+    choice = (raw or "auto").strip().lower()
+    if choice not in ("auto", "hex", "whisper"):
+        choice = "auto"
+    return choice
+
+
+def _whisper_available() -> bool:
+    try:
+        return importlib.util.find_spec("faster_whisper") is not None
+    except Exception:
+        return False
+
+
+def _recorder_info() -> tuple[str | None, bool]:
+    """Resolve the GUI mic recorder without starting or recording anything."""
+    cmd = (os.environ.get("OPENSKYDIVE_RECORD_STREAM_CMD", "") or "").strip()
+    if cmd:
+        try:
+            argv = shlex.split(cmd)
+        except ValueError:
+            argv = []
+        if argv and argv[0].strip():
+            return argv[0], True
+    arecord = shutil.which("arecord")
+    if arecord:
+        return "arecord", True
+    return None, False
+
+
+def _voice_status_compute(transcriber: "VoiceTranscriber | None" = None) -> dict:
+    """Safe, side-effect-free voice input status for UI/snapshot labels.
+
+    Never records audio, starts a process, loads a model, or mutates state.
+    """
+    mode = _stt_mode(getattr(transcriber, "_backend", None)
+                     if transcriber is not None else None)
+    model_name = (getattr(transcriber, "model_name", None)
+                  or DEFAULT_WHISPER_MODEL)
+    recorder, recorder_ok = _recorder_info()
+    hex_ok = False
+    hex_label = "Hex"
+    try:
+        from . import hex_stt
+        hex_ok = bool(hex_stt.is_available())
+        if hex_ok:
+            hex_label = hex_stt.backend_label()
+    except Exception:
+        hex_ok = False
+    whisper_ok = _whisper_available()
+    whisper_label = f"faster-whisper {model_name}"
+    if not recorder_ok:
+        return {
+            "available": False,
+            "backend": "unavailable",
+            "mode": mode,
+            "label": "Voice unavailable — no microphone recorder "
+                     "(install arecord or set OPENSKYDIVE_RECORD_STREAM_CMD)",
+            "recorder": None,
+            "hex": bool(hex_ok),
+            "whisper": bool(whisper_ok),
+        }
+    if mode == "hex":
+        if hex_ok:
+            return {
+                "available": True, "backend": "hex", "mode": mode,
+                "label": f"{hex_label} · mic {recorder}",
+                "recorder": recorder, "hex": True, "whisper": bool(whisper_ok),
+            }
+        return {
+            "available": False, "backend": "unavailable", "mode": mode,
+            "label": "Voice unavailable — Hex CLI or local speech model missing",
+            "recorder": recorder, "hex": False, "whisper": bool(whisper_ok),
+        }
+    if mode == "whisper":
+        if whisper_ok:
+            return {
+                "available": True, "backend": "whisper", "mode": mode,
+                "label": f"{whisper_label} · mic {recorder}",
+                "recorder": recorder, "hex": bool(hex_ok), "whisper": True,
+            }
+        return {
+            "available": False, "backend": "unavailable", "mode": mode,
+            "label": "Voice unavailable — faster-whisper is not installed",
+            "recorder": recorder, "hex": bool(hex_ok), "whisper": False,
+        }
+    # auto: prefer the local Hex backend, fall back to faster-whisper.
+    if hex_ok:
+        return {
+            "available": True, "backend": "hex", "mode": "auto",
+            "label": f"Auto → {hex_label} · mic {recorder}",
+            "recorder": recorder, "hex": True, "whisper": bool(whisper_ok),
+        }
+    if whisper_ok:
+        return {
+            "available": True, "backend": "whisper", "mode": "auto",
+            "label": f"Auto → {whisper_label} · mic {recorder}",
+            "recorder": recorder, "hex": False, "whisper": True,
+        }
+    return {
+        "available": False, "backend": "unavailable", "mode": "auto",
+        "label": "Voice unavailable — install Hex or faster-whisper",
+        "recorder": recorder, "hex": False, "whisper": False,
+    }
+
+
+def voice_status(transcriber: "VoiceTranscriber | None" = None) -> dict:
+    """Return side-effect-free voice status and log backend selection once."""
+    global _LAST_STATUS_LOG
+    status = _voice_status_compute(transcriber)
+    if _logging_active():
+        try:
+            sig = (
+                status.get("available"), status.get("backend"),
+                status.get("mode"), status.get("label"),
+                status.get("recorder"), status.get("hex"),
+                status.get("whisper"),
+            )
+            should_log = False
+            with _STATUS_LOG_LOCK:
+                if sig != _LAST_STATUS_LOG:
+                    _LAST_STATUS_LOG = sig
+                    should_log = True
+            if should_log:
+                _log_voice("voice_status", {
+                    "available": bool(status.get("available")),
+                    "backend": status.get("backend"),
+                    "mode": status.get("mode"),
+                    "label": _safe_log_text(status.get("label")),
+                    "recorder": _argv0([status.get("recorder")])
+                    if status.get("recorder") else None,
+                    "hex": bool(status.get("hex")),
+                    "whisper": bool(status.get("whisper")),
+                }, level=logging.INFO if status.get("available")
+                    else logging.DEBUG)
+        except Exception:
+            pass
+    return status
+
+
+def gate_voice_transcript(session, text: str, *, cache: dict | None = None,
+                          log=None) -> bool:
+    """Gate one GUI voice transcript through the shared decider helper.
+
+    Returns True (allow) when no decider is configured, the transcript is
+    empty, the decider accepts it, or the gate fails open. Missing/out-of-
+    range/malformed replies and exceptions fail open with a redacted
+    warning sent to ``log``; valid negative verdicts are dropped quietly.
+    The shared helper caches valid verdicts under ``text`` when ``cache``
+    is supplied (per utterance/stream).
+    """
+    cfg = getattr(session, "config", None)
+    decider = getattr(cfg, "decider", None) if cfg is not None else None
+    if decider is None or not text:
+        reason = "decider_disabled" if decider is None else "empty_transcript"
+        _log_voice("voice_gate", {
+            "verdict": True,
+            "blocked": False,
+            "fail_open": False,
+            "skipped": True,
+            "reason": reason,
+            "error": None,
+            "cached": False,
+            "decider": _decider_label(decider),
+            "threshold": getattr(decider, "addressed_threshold", None)
+            if decider is not None else None,
+            "probs": {},
+            "transcript_chars": len(text or ""),
+            **_text_fields(text, key="transcript"),
+        })
+        return True
+    from .decide import voice_gate_sync
+
+    started = time.perf_counter()
+    # Voice addressing is text-only; Ollaya renders this as "User says: ...".
+    result = voice_gate_sync(decider, text, cache=cache)
+    duration_ms = (time.perf_counter() - started) * 1000.0
+    _log_voice("voice_gate", {
+        "verdict": bool(result.verdict),
+        "blocked": (not bool(result.verdict)) and not bool(result.error),
+        "fail_open": bool(result.error),
+        "skipped": False,
+        "reason": result.reason,
+        "error": result.error,
+        "cached": bool(result.cached),
+        "decider": _decider_label(decider),
+        "threshold": getattr(decider, "addressed_threshold", None),
+        "probs": dict(result.probs or {}),
+        "duration_ms": round(duration_ms, 3),
+        "cache_provided": cache is not None,
+        "cache_size": len(cache) if isinstance(cache, dict) else None,
+        "transcript_chars": len(text or ""),
+        **_text_fields(text, key="transcript"),
+    }, level=logging.WARNING if result.error else logging.INFO)
+    logger = log
+    if result.error:
+        if callable(logger):
+            try:
+                logger(f"decider check failed ({result.error}); "
+                       "allowing voice request")
+            except Exception:
+                pass
+    elif not result.verdict:
+        if callable(logger):
+            try:
+                logger(f"voice transcript ignored ({result.reason})")
+            except Exception:
+                pass
+    return bool(result.verdict)
+
+
+def start_listen_shortcut(session, mode: str = "toggle"):
+    """Start the X11 global Ctrl+Space watcher and report its real state.
+
+    Returns ``(watcher, status, reason)`` where status is ``"active"`` or
+    ``"unavailable"`` and reason is a redacted availability/error string.
+    Best-effort: never raises; no DISPLAY or missing libX11 degrades to
+    unavailable so the UI can show a truthful shortcut hint.
+    """
+    from .redact import redact
+
+    def _finish(watcher, status: str, reason: str | None):
+        _log_voice("shortcut", {
+            "mode": mode,
+            "status": status,
+            "available": status == "active",
+            "reason": _safe_log_text(reason) if reason else None,
+        }, level=logging.INFO if status == "active" else logging.DEBUG)
+        return watcher, status, reason
+
+    try:
+        from . import globalkey as gk
+    except Exception as exc:
+        return _finish(
+            None, "unavailable",
+            redact(f"global shortcut unavailable ({type(exc).__name__})"))
+    watcher = None
+    try:
+        if all(hasattr(gk, name) for name in (
+                "ListenToggleStateMachine", "GlobalGrabWatcher",
+                "LISTEN_KEYSYM", "LISTEN_MODIFIERS")):
+            machine = gk.ListenToggleStateMachine(session, mode=mode)
+            watcher = gk.GlobalGrabWatcher(
+                session, keysym=gk.LISTEN_KEYSYM,
+                modifiers=gk.LISTEN_MODIFIERS,
+                on_press=machine.on_press,
+                on_release=machine.on_release,
+                grab_mode=getattr(gk, "GRAB_MODE_SYNC", 1),
+                state_machine=machine)
+            if watcher.start_watching():
+                watcher.listen_machine = machine
+                return _finish(watcher, "active", None)
+            reason = getattr(watcher, "error", None) or "global grab failed"
+            return _finish(None, "unavailable", redact(str(reason)))
+        watcher = gk.start_listen_watcher(session, mode=mode)
+        if watcher is not None:
+            return _finish(watcher, "active", None)
+        return _finish(None, "unavailable",
+                       "global shortcut listener unavailable")
+    except Exception as exc:
+        try:
+            watcher = gk.start_listen_watcher(session, mode=mode)
+            if watcher is not None:
+                return _finish(watcher, "active", None)
+        except Exception:
+            pass
+        return _finish(
+            None, "unavailable",
+            redact(f"global shortcut failed ({type(exc).__name__}: {exc})"))
 
 
 class GuiVoiceListener(threading.Thread):
@@ -154,22 +652,57 @@ class GuiVoiceListener(threading.Thread):
         self._stop_event = threading.Event()
         self._source = None
         self._log = log or (lambda _m: None)
+        self.stt_state = "idle"
+        self.last_error: str | None = None
 
     # -- lifecycle -------------------------------------------------------
+    def start(self) -> None:
+        try:
+            label = ""
+            getter = getattr(self._stt, "backend_label", None)
+            if callable(getter):
+                try:
+                    label = str(getter())
+                except Exception:
+                    label = ""
+            _log_voice("listener_start", {
+                "segment_s": self._segment_s,
+                "poll_s": self._poll_s,
+                "has_source_factory": self._source_factory is not None,
+                "backend_label": _safe_log_text(label) if label else None,
+                "model": getattr(self._stt, "model_name", None),
+            }, level=logging.INFO)
+        except Exception:
+            pass
+        return super().start()
+
     def stop(self) -> None:
         self._stop_event.set()
         src = self._source
         if src is not None:
             try:
                 src.close()
-            except Exception:
-                pass
+            except Exception as exc:
+                _log_voice("listener_source_close_error", {
+                    "error_type": type(exc).__name__,
+                    "error": _safe_log_text(f"{type(exc).__name__}: {exc}"),
+                }, level=logging.WARNING)
         if self.is_alive() and threading.current_thread() is not self:
             self.join(timeout=2.0)
+        _log_voice("listener_stop", {
+            "alive": bool(self.is_alive()),
+            "stt_state": self.stt_state,
+            "last_error": _safe_log_text(self.last_error)
+            if self.last_error else None,
+        }, level=logging.INFO)
 
     # -- source ----------------------------------------------------------
     def _make_source(self):
         if self._source_factory is not None:
+            _log_voice("listener_source", {
+                "kind": "factory",
+                "command": "",
+            })
             return self._source_factory()
         from .voice import StreamingAudioChunkSource
         cmd = (os.environ.get("OPENSKYDIVE_RECORD_STREAM_CMD", "") or "").strip()
@@ -179,9 +712,21 @@ class GuiVoiceListener(threading.Thread):
             except ValueError:
                 argv = []
             if argv:
+                _log_voice("listener_source", {
+                    "kind": "stream_cmd",
+                    "command": _argv0(argv),
+                })
                 return StreamingAudioChunkSource(argv)
         if not shutil.which("arecord"):
+            _log_voice("listener_source", {
+                "kind": "none",
+                "command": "",
+            })
             return None
+        _log_voice("listener_source", {
+            "kind": "arecord",
+            "command": "arecord",
+        })
         return StreamingAudioChunkSource([
             "arecord", "-f", "S16_LE", "-r", "16000", "-c", "1",
             "-t", "raw", "-q", "-"])
@@ -203,8 +748,12 @@ class GuiVoiceListener(threading.Thread):
         seg_bytes = max(2, int(_RECORD_RATE * _BYTES_PER_SAMPLE * self._segment_s))
         while not self._stop_event.is_set():
             if not getattr(self._session, "listening_active", False):
+                if self.stt_state != "unavailable":
+                    self.stt_state = "idle"
                 time.sleep(self._poll_s)
                 continue
+            if self.stt_state in ("idle", "unavailable"):
+                self.stt_state = "listening"
             emitted = self._capture(seg_bytes)
             if emitted:
                 self._wait_instruction()
@@ -215,44 +764,137 @@ class GuiVoiceListener(threading.Thread):
         from .voice import chunk_level
         source = self._make_source()
         if source is None:
-            self._log("no microphone recorder available (arecord)")
+            message = "no microphone recorder available (arecord)"
+            self._log(message)
+            _log_voice("recorder_unavailable", {
+                "reason": "no_recorder",
+                "message": message,
+            }, level=logging.WARNING)
+            self.stt_state = "unavailable"
             time.sleep(0.5)
             return False
         if not source.start():
-            self._log(f"recorder failed: {getattr(source, 'error', '?')}")
+            error = str(getattr(source, "error", None) or "recorder failed")
+            message = f"recorder failed: {getattr(source, 'error', '?')}"
+            self._log(message)
+            _log_voice("recorder_error", {
+                "status": "error",
+                "source": type(source).__name__,
+                "error": _safe_log_text(error),
+                "message": _safe_log_text(message),
+            }, level=logging.WARNING)
+            self.stt_state = "error"
+            self.last_error = error
             time.sleep(0.5)
             return False
         self._source = source
+        self.stt_state = "listening"
+        _log_voice("capture_start", {
+            "source": type(source).__name__,
+            "segment_bytes": seg_bytes,
+            "segment_s": self._segment_s,
+        }, level=logging.DEBUG)
         buf = bytearray()
+        # Per-utterance decision cache: repeated identical partials/segments
+        # within one continuous capture do not re-call the decider.
+        decision_cache: dict[str, bool] = {}
+        chunk_count = 0
+        total_bytes = 0
+        last_chunk_log = time.monotonic()
+        segment_index = 0
         try:
             for chunk in source.chunks():
                 if self._stop_event.is_set() or not getattr(
                         self._session, "listening_active", False):
                     return False
-                self._set_level(chunk_level(chunk))
+                level = chunk_level(chunk)
+                self._set_level(level)
                 buf += bytes(chunk)
+                chunk_count += 1
+                total_bytes += len(chunk)
+                now = time.monotonic()
+                if (chunk_count == 1 or chunk_count % 50 == 0
+                        or (now - last_chunk_log) >= 2.0):
+                    _log_voice("capture_chunk", {
+                        "chunks": chunk_count,
+                        "bytes": total_bytes,
+                        "level": round(float(level), 4),
+                        "buffered_bytes": len(buf),
+                    }, level=logging.DEBUG)
+                    last_chunk_log = now
                 while len(buf) >= seg_bytes:
                     seg = bytes(buf[:seg_bytes])
                     del buf[:seg_bytes]
+                    segment_index += 1
+                    _log_voice("segment_capture", {
+                        "segment_index": segment_index,
+                        "segment_bytes": len(seg),
+                        "segment_s": self._segment_s,
+                        "chunks": chunk_count,
+                    }, level=logging.DEBUG)
+                    self.stt_state = "transcribing"
+                    transcribe_start = time.perf_counter()
                     text = self._stt.transcribe(seg)
+                    transcribe_ms = (time.perf_counter()
+                                     - transcribe_start) * 1000.0
+                    self.stt_state = "listening"
+                    _log_voice("segment_transcribed", {
+                        "segment_index": segment_index,
+                        "duration_ms": round(transcribe_ms, 3),
+                        "has_text": bool(text),
+                        **_text_fields(text, key="transcript"),
+                    }, level=logging.INFO if text else logging.DEBUG)
                     if text:
+                        if self._stop_event.is_set() or not getattr(
+                                self._session, "listening_active", False):
+                            return False
+                        if not gate_voice_transcript(
+                                self._session, text, cache=decision_cache,
+                                log=self._log):
+                            continue
                         if self._stop_event.is_set() or not getattr(
                                 self._session, "listening_active", False):
                             return False
                         try:
                             self._on_transcript(text)
-                        except Exception:
-                            pass
+                        except Exception as exc:
+                            _log_voice("transcript_callback_error", {
+                                "error_type": type(exc).__name__,
+                                "error": _safe_log_text(
+                                    f"{type(exc).__name__}: {exc}"),
+                                **_text_fields(text, key="transcript"),
+                            }, level=logging.WARNING)
                         return True
         except Exception as exc:
-            self._log(f"capture error: {exc}")
+            message = f"capture error: {exc}"
+            self._log(message)
+            _log_voice("capture_error", {
+                "status": "error",
+                "source": type(source).__name__,
+                "error_type": type(exc).__name__,
+                "error": _safe_log_text(f"{type(exc).__name__}: {exc}"),
+                "message": _safe_log_text(message),
+                "chunks": chunk_count,
+                "bytes": total_bytes,
+            }, level=logging.ERROR)
+            self.last_error = str(exc)
+            self.stt_state = "error"
         finally:
             buf.clear()
             self._source = None
             try:
                 source.close()
-            except Exception:
-                pass
+            except Exception as exc:
+                _log_voice("capture_source_close_error", {
+                    "error_type": type(exc).__name__,
+                    "error": _safe_log_text(f"{type(exc).__name__}: {exc}"),
+                }, level=logging.WARNING)
+            _log_voice("capture_end", {
+                "chunks": chunk_count,
+                "bytes": total_bytes,
+                "segments": segment_index,
+                "stt_state": self.stt_state,
+            }, level=logging.DEBUG)
         return False
 
     def _wait_instruction(self) -> None:

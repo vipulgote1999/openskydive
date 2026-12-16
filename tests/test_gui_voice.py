@@ -458,5 +458,306 @@ class TestResultSummary(unittest.TestCase):
         self.assertIn("1 blocked", out)
 
 
+class _GateDecider:
+    name = "gate-fake"
+
+    def __init__(self, addressed=0.9, intent=0.9, *, fail_times=0,
+                 error="decider down", threshold=None):
+        self.addressed = addressed
+        self.intent = intent
+        self.fail_times = fail_times
+        self.error = error
+        self.calls = []
+        if threshold is not None:
+            self.addressed_threshold = threshold
+
+    async def decide(self, questions, *, text="", images=(), state=None):
+        from openskydive.decide import Answer
+        self.calls.append({"text": text, "state": state,
+                           "names": [q.name for q in questions]})
+        if self.fail_times:
+            self.fail_times -= 1
+            raise RuntimeError(self.error)
+        return [
+            Answer("addressed_to_agent", "predicate",
+                   probability=self.addressed),
+            Answer("intent_complete", "predicate",
+                   probability=self.intent),
+        ]
+
+
+class _GateSession:
+    def __init__(self, decider=None):
+        self.listening_active = True
+        self.listening_level = None
+        self.levels = []
+        from types import SimpleNamespace
+        self.config = SimpleNamespace(decider=decider, mode="drive")
+
+    def _set_listening(self, level):
+        self.listening_level = level
+        self.levels.append(level)
+
+
+class TestGuiVoiceGating(unittest.TestCase):
+    def test_gate_blocks_unaddressed_and_incomplete_and_allows_addressed(self):
+        from openskydive.gui_voice import gate_voice_transcript
+
+        blocked = _GateSession(_GateDecider(addressed=0.2, intent=0.9))
+        logs = []
+        self.assertFalse(gate_voice_transcript(
+            blocked, "that sounds great", log=logs.append))
+        self.assertTrue(any("voice transcript ignored" in x for x in logs))
+        low_intent = _GateSession(_GateDecider(addressed=0.9, intent=0.2))
+        self.assertFalse(gate_voice_transcript(low_intent, "open the"))
+        addressed = _GateSession(_GateDecider(addressed=0.9, intent=0.9))
+        self.assertTrue(gate_voice_transcript(
+            addressed, "open the editor"))
+        self.assertIsNone(addressed.config.decider.calls[0]["state"])
+
+    def test_gate_no_decider_and_cache(self):
+        from openskydive.gui_voice import gate_voice_transcript
+
+        no_decider = _GateSession(None)
+        self.assertTrue(gate_voice_transcript(no_decider, "open editor"))
+        d = _GateDecider(addressed=0.9, intent=0.9)
+        session = _GateSession(d)
+        cache = {}
+        self.assertTrue(gate_voice_transcript(session, "open editor",
+                                              cache=cache))
+        self.assertTrue(gate_voice_transcript(session, "open editor",
+                                              cache=cache))
+        self.assertEqual(len(d.calls), 1)
+        self.assertEqual(cache, {"open editor": True})
+
+    def test_gate_fail_open_warns_redacted_and_does_not_cache(self):
+        from openskydive.gui_voice import gate_voice_transcript
+
+        secret = "sk-supersecretvalue123456"
+        d = _GateDecider(fail_times=1,
+                         error=f"decider down Bearer {secret}")
+        session = _GateSession(d)
+        logs = []
+        cache = {}
+        self.assertTrue(gate_voice_transcript(
+            session, "open editor", cache=cache, log=logs.append))
+        self.assertEqual(cache, {})
+        joined = "\n".join(logs)
+        self.assertIn("decider check failed", joined)
+        self.assertIn("allowing voice request", joined)
+        self.assertNotIn(secret, joined)
+        self.assertIn("[redacted]", joined)
+        self.assertEqual(len(d.calls), 1)
+
+    def test_listener_drops_blocked_chatter_and_emits_addressed(self):
+        from openskydive.gui_voice import GuiVoiceListener
+
+        class SequenceSTT:
+            def __init__(self, texts):
+                self.texts = list(texts)
+                self.calls = 0
+            def transcribe(self, pcm):
+                self.calls += 1
+                return self.texts.pop(0) if self.texts else ""
+
+        s = _GateSession(_GateDecider(addressed=0.9, intent=0.9))
+        s.listening_active = True
+        # First segment is background chatter (intent low), second is valid.
+        d = _GateDecider(addressed=0.9, intent=0.9)
+        class DeciderSequence(_GateDecider):
+            def __init__(self):
+                super().__init__()
+                self.n = 0
+            async def decide(self, questions, **kw):
+                from openskydive.decide import Answer
+                self.calls.append(kw.get("text"))
+                self.n += 1
+                low = self.n == 1
+                return [
+                    Answer("addressed_to_agent", "predicate",
+                           probability=0.9),
+                    Answer("intent_complete", "predicate",
+                           probability=0.1 if low else 0.9),
+                ]
+        decider = DeciderSequence()
+        s.config.decider = decider
+        transcripts = []
+        chunks = [_pcm(400)] * 12
+        src = FakeSource(chunks)
+        listener = GuiVoiceListener(
+            s, transcripts.append,
+            stt=SequenceSTT(["that sounds great", "open the browser"]),
+            segment_s=0.05, source_factory=lambda: src,
+            busy=lambda: False, poll_s=0.01)
+        listener.start()
+        try:
+            deadline = time.monotonic() + 3.0
+            while not transcripts and time.monotonic() < deadline:
+                time.sleep(0.01)
+        finally:
+            listener.stop()
+        self.assertEqual(transcripts, ["open the browser"])
+        self.assertEqual(decider.calls, ["that sounds great",
+                                         "open the browser"])
+
+    def test_transcriber_backend_label_without_loading_model(self):
+        from openskydive.gui_voice import VoiceTranscriber
+
+        def factory():
+            raise AssertionError("model must not be loaded")
+
+        t = VoiceTranscriber(model_factory=factory, backend="whisper",
+                             model="small.en")
+        self.assertIn("whisper", t.backend_label().lower())
+        self.assertEqual(t._model, None)
+
+    def test_voice_status_labels_and_no_model_load(self):
+        from openskydive.gui_voice import VoiceTranscriber, voice_status
+        with tempfile.TemporaryDirectory() as d:
+            tmp = Path(d)
+            bin_dir = tmp / "bin"
+            bin_dir.mkdir()
+            _write_shim(bin_dir / "hex", "print('{}')\n")
+            models = tmp / "models"
+            models.mkdir()
+            (models / "parakeet-unified-en-0.6b-Q8_0.gguf").write_bytes(
+                b"gguf")
+            with _patched_env(
+                    {"PATH": str(bin_dir), "HEX_MODELS_DIR": str(models)},
+                    ("HEX_BIN", "HEX_STT_MODEL", "OPENSKYDIVE_GUI_STT",
+                     "OPENSKYDIVE_RECORD_STREAM_CMD")):
+                _write_shim(bin_dir / "arecord", "pass\n")
+                t = VoiceTranscriber()
+                status = voice_status(t)
+                self.assertTrue(status["available"])
+                self.assertEqual(status["backend"], "hex")
+                self.assertIn("Hex", status["label"])
+                self.assertIn("arecord", status["label"])
+                self.assertIsNone(t._model)
+            with _patched_env({"PATH": "", "OPENSKYDIVE_GUI_STT": "auto",
+                               "HEX_MODELS_DIR": str(tmp / "missing")},
+                              ("HEX_BIN", "HEX_STT_MODEL",
+                               "OPENSKYDIVE_RECORD_STREAM_CMD")):
+                status = voice_status()
+                self.assertFalse(status["available"])
+                self.assertEqual(status["backend"], "unavailable")
+                self.assertIn("unavailable", status["label"].lower())
+
+
+class TestListenShortcutStatus(unittest.TestCase):
+    def test_unavailable_reports_reason_without_display(self):
+        from openskydive.gui_voice import start_listen_shortcut
+
+        class S:
+            listening_active = False
+
+        with _patched_env({}, ("DISPLAY", "WAYLAND_DISPLAY")):
+            watcher, status, reason = start_listen_shortcut(S(), mode="toggle")
+        self.assertIsNone(watcher)
+        self.assertEqual(status, "unavailable")
+        self.assertTrue(reason)
+        self.assertIn("DISPLAY", reason)
+
+    def test_active_reports_watcher(self):
+        from openskydive.gui_voice import start_listen_shortcut
+        from unittest import mock
+
+        class FakeWatcher:
+            def __init__(self, *a, **k):
+                self.listen_machine = None
+                self.stopped = False
+            def start_watching(self):
+                return True
+            def stop_watching(self):
+                self.stopped = True
+
+        class S:
+            listening_active = False
+            def start_listening(self):
+                pass
+            def stop_listening(self):
+                pass
+
+        with mock.patch("openskydive.globalkey.GlobalGrabWatcher",
+                        FakeWatcher):
+            watcher, status, reason = start_listen_shortcut(S(), mode="toggle")
+        self.assertIsNotNone(watcher)
+        self.assertEqual(status, "active")
+        self.assertIsNone(reason)
+
+    def test_unavailable_reports_grab_error(self):
+        from openskydive.gui_voice import start_listen_shortcut
+        from unittest import mock
+
+        class FailingWatcher:
+            def __init__(self, *a, **k):
+                self.error = "XGrabKey failed: another client owns the key"
+            def start_watching(self):
+                return False
+
+        class S:
+            listening_active = False
+            def start_listening(self):
+                pass
+            def stop_listening(self):
+                pass
+
+        with mock.patch("openskydive.globalkey.GlobalGrabWatcher",
+                        FailingWatcher):
+            watcher, status, reason = start_listen_shortcut(S(), mode="toggle")
+        self.assertIsNone(watcher)
+        self.assertEqual(status, "unavailable")
+        self.assertIn("XGrabKey failed", reason)
+
+
+class TestGuiVoiceInputMode(unittest.TestCase):
+    def test_gui_controller_preserves_voice_input_mode(self):
+        from openskydive.gui import GuiController
+
+        class RecordingSession:
+            def __init__(self):
+                self.ran = []
+            def run_instruction(self, text, input_mode="text"):
+                self.ran.append((text, input_mode))
+                return text
+            def stop(self):
+                pass
+            def set_cursor_speed(self, speed):
+                pass
+
+        session = RecordingSession()
+        ctl = GuiController(session)
+        self.assertTrue(ctl.submit("spoken", input_mode="voice"))
+        ctl.pump()
+        self.assertEqual(session.ran, [("spoken", "voice")])
+        self.assertTrue(ctl.submit("typed"))
+        ctl.pump()
+        self.assertEqual(session.ran[-1], ("typed", "text"))
+
+    def test_control_window_voice_submit_sets_voice_mode(self):
+        from openskydive.gui import ControlWindow
+
+        win = ControlWindow.__new__(ControlWindow)
+        submitted = []
+        class Controller:
+            running = False
+            def submit(self, text, input_mode="text"):
+                submitted.append((text, input_mode))
+                return True
+            def start_worker(self):
+                return True
+        win.controller = Controller()
+        win._entry = type("E", (), {
+            "delete": lambda self, a, b: None,
+            "insert": lambda self, idx, text: None,
+            "get": lambda self: "spoken"})()
+        win._set_status = lambda *a: None
+        win._sync_widget = lambda *a, **k: None
+        win._schedule_poll = lambda: None
+        win._was_running = False
+        self.assertTrue(win._submit_voice_text("spoken"))
+        self.assertEqual(submitted[0], ("spoken", "voice"))
+
+
 if __name__ == "__main__":
     unittest.main()
