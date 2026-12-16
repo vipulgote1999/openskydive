@@ -196,8 +196,31 @@ class OpenSkydivePanelPlugin(GObject.Object, Xed.WindowActivatable):
         except Exception:
             return None
 
+    def _find_paned(self):
+        # xed's side panel lives in a Gtk.Paned; its position is the
+        # live sidebar width. The dconf key alone only applies to
+        # NEW windows (live-verified: writing it mid-run did not
+        # move the existing paned), so set the paned position too.
+        w = self.window.get_side_panel()
+        for _ in range(12):
+            if w is None:
+                return None
+            if isinstance(w, Gtk.Paned):
+                return w
+            w = w.get_parent()
+        return None
+
     def _widen_sidebar(self):
         self._prev_sidebar = self._dconf("read", self._SIDEBAR_KEY)
+        self._prev_paned_pos = None
+        paned = self._find_paned()
+        if paned is not None:
+            try:
+                self._prev_paned_pos = paned.get_position()
+                if self._prev_paned_pos < self._SIDEBAR_TARGET:
+                    paned.set_position(self._SIDEBAR_TARGET)
+            except Exception:
+                pass
         try:
             cur = int(self._prev_sidebar) if self._prev_sidebar else 0
         except ValueError:
@@ -205,14 +228,22 @@ class OpenSkydivePanelPlugin(GObject.Object, Xed.WindowActivatable):
         if cur < self._SIDEBAR_TARGET:
             self._dconf("write", self._SIDEBAR_KEY,
                         str(self._SIDEBAR_TARGET))
-            self._log(f"sidebar widened {cur or '?'} -> "
-                      f"{self._SIDEBAR_TARGET} (restored on deactivate)")
+        self._log(f"sidebar widened -> {self._SIDEBAR_TARGET} "
+                  f"(paned was {self._prev_paned_pos}, "
+                  f"dconf was {cur or '?'})")
 
     def _restore_sidebar(self):
+        paned = self._find_paned()
+        if paned is not None and self._prev_paned_pos is not None:
+            try:
+                paned.set_position(self._prev_paned_pos)
+            except Exception:
+                pass
         prev = getattr(self, "_prev_sidebar", None)
         if prev:
             self._dconf("write", self._SIDEBAR_KEY, prev)
-            self._log(f"sidebar restored -> {prev}")
+        self._log(f"sidebar restored (paned={self._prev_paned_pos}, "
+                  f"dconf={prev})")
 
     # -- icon ------------------------------------------------------------
     def _icon_name(self) -> str:
