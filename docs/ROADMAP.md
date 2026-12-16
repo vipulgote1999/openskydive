@@ -409,6 +409,13 @@ The local benchmark now also measures median Dexter bridge
 (cmd transport), completing the provider-latency matrix alongside
 fixture HTTP and live session modes. Recorded in BENCHMARKS.
 
+## Loop 44 — replay fidelity (done, ongoing cycle)
+
+Events-json records now carry structured `action_args`, and
+replay matching also compares denied/blocked action lists (not
+just executed/overlay), so recorded safety decisions must
+reproduce exactly to pass. Loop-31 replay tooling, hardened.
+
 ## Permanently out of scope (unchanged)
 
 macOS/Windows, proprietary OpenAI code/models/benchmark claims,
