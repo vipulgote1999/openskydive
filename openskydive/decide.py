@@ -10,7 +10,9 @@ for remote backends, lightweight state) without driving the main agent loop:
 ``LocalDecider`` is an offline, deliberately conservative regex heuristic.
 ``OpenAICompatibleDecider`` asks any OpenAI-compatible chat completions
 endpoint for a single JSON object response.  Neither backend raises on
-ordinary uncertainty; transport/protocol failures raise ``DecisionError``.
+ordinary uncertainty; transport failures raise ``DecisionError`` while
+malformed backend replies raise ``MalformedDecisionError`` (a subclass of
+``DecisionError``, so existing callers still catch both).
 """
 
 from __future__ import annotations
@@ -21,17 +23,24 @@ import math
 import os
 import re
 import time
+import unicodedata
 import urllib.request
 from dataclasses import dataclass
-from typing import Any, Callable, Literal, Sequence
+from typing import TYPE_CHECKING, Any, Callable, Literal, Sequence
+
+if TYPE_CHECKING:
+    from .ollaya import OllayaDecider
 
 __all__ = [
     "Answer",
     "DecisionError",
     "LocalDecider",
+    "MalformedDecisionError",
+    "OllayaDecider",
     "OpenAICompatibleDecider",
     "Question",
     "addressed_to_agent",
+    "intent_complete",
     "needs_replan",
     "resolve_decider",
     "risk",
@@ -42,6 +51,16 @@ __all__ = [
 
 class DecisionError(ValueError):
     """A decider failed to produce a usable, valid answer."""
+
+
+class MalformedDecisionError(DecisionError):
+    """A decider returned a malformed, non-JSON, or invalid decision payload.
+
+    Subclasses ``DecisionError`` for backward compatibility: callers that
+    catch ``DecisionError`` still handle both malformed replies and transport
+    failures, while callers that need to distinguish a bad backend reply
+    (for example to fail closed) can catch this subtype.
+    """
 
 
 @dataclass
@@ -94,6 +113,7 @@ class Answer:
     choice: str | None = None  # choice
     probabilities: dict[str, float] | None = None
     score: float | None = None  # score (0 .. levels-1; may be fractional)
+    confidence: float | None = None  # backend-reported confidence (0..1)
     latency_ms: float = 0.0
     backend: str = ""
 
@@ -110,6 +130,17 @@ def addressed_to_agent() -> Question:
             "Is this transcript chunk a request or instruction addressed to the computer "
             "assistant (as opposed to background talk, a phone call, or the user talking "
             "to someone else)?"
+        ),
+    )
+
+
+def intent_complete() -> Question:
+    return Question(
+        name="intent_complete",
+        kind="predicate",
+        instructions=(
+            "Is the speaker's request complete enough to act on now, rather than a "
+            "mid-sentence, trailing-off, or self-correcting partial?"
         ),
     )
 
@@ -187,9 +218,34 @@ RISKY = re.compile(
     re.I,
 )
 
-# Same idea, just the common risky verbs in Spanish, French and German.
+# Same idea for the common risky verbs in Spanish, French and German plus
+# Italian, Dutch, Polish, Turkish, Ukrainian, Indonesian and Vietnamese.
+# Verbs and phrases only: words that are also ordinary nouns stay out
+# ("ordina" also sorts, "plaats" is a place, "pesan" a message, "masuk" to enter).
+_MORE_RISKY_WORDS = (
+    r"invia|inviare|invialo|inviala|manda|mandare|cancella|cancellare|elimina|eliminare|"
+    r"paga|pagare|pagamento|acquista|acquistare|compra|trasferisci|bonifico|pubblica|"
+    r"pubblicare|inoltra|rispondi|svuota il cestino|effettua l'ordine|conferma l'ordine|"
+    r"accedi|disiscriviti|annulla l'abbonamento|"  # it
+    r"stuur|verstuur|versturen|verzend|verzenden|verwijder|verwijderen|wis|wissen|"
+    r"betaal|betalen|betaling|koop|kopen|bestel|bestellen|publiceer|maak over|overmaken|"
+    r"wachtwoord|inloggen|aanmelden|afmelden|uitschrijven|beantwoord|doorsturen|"
+    r"stuur door|"  # nl
+    r"wyślij|wysłać|usuń|usunąć|skasuj|kasuj|zapłać|zapłacić|płatność|kup|kupić|"
+    r"zamów|zamówić|złóż zamówienie|opublikuj|przelej|przelew|hasło|hasła|zaloguj|"
+    r"wypisz się|odpowiedz|przekaż|"  # pl
+    r"gönder|gönderin|yolla|sil|silin|öde|ödeyin|ödeme|satın al|satın alın|sipariş ver|"
+    r"yayınla|havale|şifre|parola|giriş yap|aboneliği iptal et|yanıtla|ilet|"  # tr
+    r"надішли|надіслати|відправ|відправити|видали|видалити|зітри|оплати|оплатити|"
+    r"купи|купити|замов|замовити|опублікуй|переказ коштів|переказати гроші|увійди|"
+    r"увійти|відпишись|перешли|"  # uk
+    r"kirim|kirimkan|hapus|hapuskan|bayar|pembayaran|beli|belikan|buat pesanan|"
+    r"publikasikan|kata sandi|berhenti berlangganan|"  # id
+    r"gửi|xóa|xoá|thanh toán|trả tiền|mua|đặt hàng|đăng bài|chuyển khoản|chuyển tiền|"
+    r"mật khẩu|đăng nhập|hủy đăng ký|huỷ đăng ký|trả lời|chuyển tiếp"  # vi
+)
 RISKY_I18N = re.compile(
-    r"\b("
+    rf"\b("
     r"enviar|envía|envia|manda|mandar|borra|borrar|elimina|eliminar|compra|comprar|"
     r"paga|pagar|publica|publicar|transfiere|transferir|contraseña|iniciar\s+sesión|"
     r"cancelar\s+(?:la\s+)?suscripción|"
@@ -198,7 +254,8 @@ RISKY_I18N = re.compile(
     r"désabonner|"
     r"sende|senden|lösche|löschen|kaufe|kaufen|bezahle|bezahlen|zahle|zahlen|"
     r"veröffentliche|veröffentlichen|überweise|überweisen|passwort|anmelden|"
-    r"abbestellen"
+    r"abbestellen|"
+    rf"{_MORE_RISKY_WORDS}"
     r")\b",
     re.I,
 )
@@ -243,14 +300,97 @@ REPLAN = re.compile(
     re.I,
 )
 
+# Phrases that strongly suggest the speaker has not finished the request yet:
+# trailing conjunctions/articles/prepositions, fillers, self-correction words,
+# or trailing incomplete punctuation.
+TRAILING_INCOMPLETE = re.compile(
+    r"(?:\b(?:and|or|but|then|with|to|for|of|the|a|an|my|your|our|their|its|"
+    r"because|if|when|while|from|into|onto|about|like|wait|um+|uh+|er+|hmm+|"
+    r"actually|sorry)|[,;:\-–—]|\.{2,}|…)[\s,;:\-–—.…]*$",
+    re.I,
+)
+
+TERMINAL_PUNCTUATION = re.compile(r"[.!?][\"'”’)\]]*$")
+
+# Polite/request openers that add words without adding an action or object.
+REQUEST_OPENERS = re.compile(
+    r"\b(?:can\s+you|could\s+you|would\s+you|will\s+you|please|help\s+me|let'?s)\b",
+    re.I,
+)
+
+
+def _intent_complete_level(text: str) -> float:
+    """Conservative offline heuristic for whether a request is complete.
+
+    Empty text is definitely incomplete.  Trailing connectors, articles,
+    fillers, self-corrections, or unfinished punctuation score low.  A clear
+    imperative (with an object and ideally terminal punctuation) scores above
+    the action threshold; everything else stays conservative.
+    """
+    stripped = text.strip()
+    if not stripped:
+        return 0.0
+    if TRAILING_INCOMPLETE.search(stripped):
+        return 0.15
+    words = re.findall(r"\w+", stripped)
+    core_words = re.findall(r"\w+", REQUEST_OPENERS.sub(" ", stripped))
+    imperative = bool(IMPERATIVE.search(stripped) or IMPERATIVE_I18N.search(stripped))
+    terminal = bool(TERMINAL_PUNCTUATION.search(stripped))
+    if imperative:
+        if terminal and len(core_words) >= 2:
+            return 0.85
+        if len(core_words) >= 3:
+            return 0.75
+        if len(core_words) >= 2:
+            return 0.65
+        return 0.35
+    if terminal and len(words) >= 3:
+        return 0.55
+    return 0.35
+
 
 def _clamp(value: float, low: float, high: float) -> float:
     return max(low, min(high, value))
 
 
+# Accented words that say something safe but read as a risk word once their
+# marks are stripped: "pagó"/"pagò" (paid) is not "pago" (payment), and
+# Vietnamese "mùa" (season), "múa" (dance) and "mưa" (rain) are not "mua"
+# (buy). Removed from the stripped copy only.
+_MARKED_SAFE = re.compile(r"\b(?:pagó|pagò|mùa|múa|mưa)\b")
+
+
+def _normalize_risk_text(text: str) -> str:
+    """Fold compatibility forms, drop every invisible format character (Cf),
+    case-fold, and read underscores as spaces so joined ids such as
+    ``send_button`` still expose their words to word boundaries."""
+    normalized = unicodedata.normalize("NFKC", text)
+    visible = "".join(ch for ch in normalized if unicodedata.category(ch) != "Cf")
+    return visible.casefold().replace("_", " ")
+
+
+def _strip_marks(text: str) -> str:
+    """Remove combining marks (Mn) from a copy of ``text`` so case-folded
+    dotted capitals such as Turkish ``İ`` still read as their base letter."""
+    decomposed = unicodedata.normalize("NFD", text)
+    return unicodedata.normalize(
+        "NFC",
+        "".join(ch for ch in decomposed if unicodedata.category(ch) != "Mn"),
+    )
+
+
+def _risk_readings(text: str) -> tuple[str, str]:
+    normalized = _normalize_risk_text(text)
+    stripped = _strip_marks(_MARKED_SAFE.sub(" ", normalized))
+    return normalized, stripped
+
+
 def _risk_level(text: str, levels: int = 5) -> float:
     top = max(0, levels - 1)
-    if RISKY.search(text) or RISKY_I18N.search(text):
+    if any(
+        RISKY.search(reading) or RISKY_I18N.search(reading)
+        for reading in _risk_readings(text)
+    ):
         return float(top)
     if MILD.search(text):
         return float(max(1, top // 2))
@@ -295,6 +435,8 @@ class LocalDecider:
                 if q.name == "addressed_to_agent":
                     imperative = bool(IMPERATIVE.search(text) or IMPERATIVE_I18N.search(text))
                     answer.probability = 0.85 if imperative else 0.3
+                elif q.name == "intent_complete":
+                    answer.probability = _intent_complete_level(text)
                 elif q.name == "needs_replan":
                     answer.probability = 0.7 if REPLAN.search(text) else 0.2
                 elif q.name == "step_done":
@@ -379,7 +521,7 @@ def _loads_json(data: str) -> Any:
     try:
         return json.loads(data)
     except (json.JSONDecodeError, TypeError) as exc:
-        raise DecisionError("decider returned invalid JSON") from exc
+        raise MalformedDecisionError("decider returned invalid JSON") from exc
 
 
 def _extract_answers(response: Any) -> dict[str, Any]:
@@ -388,36 +530,36 @@ def _extract_answers(response: Any) -> dict[str, Any]:
     if isinstance(response, str):
         response = _loads_json(response)
     if not isinstance(response, dict):
-        raise DecisionError("decider response must be a JSON object")
+        raise MalformedDecisionError("decider response must be a JSON object")
 
     if "answers" in response:
         answers = response["answers"]
         if not isinstance(answers, dict):
-            raise DecisionError("decider response 'answers' must be an object")
+            raise MalformedDecisionError("decider response 'answers' must be an object")
         return answers
 
     choices = response.get("choices")
     if not isinstance(choices, list) or not choices:
-        raise DecisionError("chat completion response missing choices")
+        raise MalformedDecisionError("chat completion response missing choices")
     first = choices[0]
     if not isinstance(first, dict) or not isinstance(first.get("message"), dict):
-        raise DecisionError("chat completion response missing message")
+        raise MalformedDecisionError("chat completion response missing message")
     content = first["message"].get("content")
     if isinstance(content, dict):
         payload = content
     elif isinstance(content, str):
         payload = _loads_json(_strip_json_fence(content))
     else:
-        raise DecisionError("chat completion response missing message content")
+        raise MalformedDecisionError("chat completion response missing message content")
     if not isinstance(payload, dict) or not isinstance(payload.get("answers"), dict):
-        raise DecisionError("decider JSON missing 'answers' object")
+        raise MalformedDecisionError("decider JSON missing 'answers' object")
     return payload["answers"]
 
 
 def _field_value(raw: Any, field: str, name: str) -> Any:
     if isinstance(raw, dict):
         if field not in raw:
-            raise DecisionError(f"answer for {name!r} missing {field!r}")
+            raise MalformedDecisionError(f"answer for {name!r} missing {field!r}")
         return raw[field]
     # Also accept a bare scalar, since the field name is implied by the question kind.
     return raw
@@ -425,17 +567,41 @@ def _field_value(raw: Any, field: str, name: str) -> Any:
 
 def _number(value: Any, name: str, field: str) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
-        raise DecisionError(f"answer {field!r} for {name!r} must be a number")
-    number = float(value)
+        raise MalformedDecisionError(
+            f"answer {field!r} for {name!r} must be a number"
+        )
+    try:
+        number = float(value)
+    except (OverflowError, ValueError, TypeError):
+        raise MalformedDecisionError(
+            f"answer {field!r} for {name!r} must be a finite number"
+        )
     if not math.isfinite(number):
-        raise DecisionError(f"answer {field!r} for {name!r} must be finite")
+        raise MalformedDecisionError(f"answer {field!r} for {name!r} must be finite")
     return number
+
+
+def _sends_temperature(model: str) -> bool:
+    """Whether a chat-completions model accepts the ``temperature`` parameter.
+
+    Claude/Anthropic models reject an explicit ``temperature`` value through
+    several OpenAI-compatible gateways (PR #872), so omit it for those model
+    names while keeping deterministic ``temperature=0`` for everything else.
+    """
+    if not isinstance(model, str):
+        return True
+    lowered = model.casefold()
+    return "claude" not in lowered and "anthropic" not in lowered
 
 
 class OpenAICompatibleDecider:
     """Single-request JSON decider over any OpenAI-compatible endpoint."""
 
     name = "openai-compatible-decider"
+
+    @property
+    def backend(self) -> str:
+        return f"openai-compatible:{self.model}"
 
     def __init__(
         self,
@@ -479,15 +645,17 @@ class OpenAICompatibleDecider:
                 levels = q.levels or 5
                 detail += f" Levels: {levels} (score 0 to {levels - 1})"
             lines.append(detail)
-        return {
+        payload = {
             "model": self.model,
             "messages": [
                 {"role": "system", "content": _SYSTEM_PROMPT},
                 {"role": "user", "content": "\n\n".join(lines)},
             ],
             "response_format": {"type": "json_object"},
-            "temperature": 0,
         }
+        if _sends_temperature(self.model):
+            payload["temperature"] = 0
+        return payload
 
     def _post(self, payload: dict[str, Any]) -> dict[str, Any]:
         url = self.base_url.rstrip("/") + "/chat/completions"
@@ -533,7 +701,7 @@ class OpenAICompatibleDecider:
         out: list[Answer] = []
         for q in questions:
             if q.name not in answers_raw:
-                raise DecisionError(f"missing answer for {q.name!r}")
+                raise MalformedDecisionError(f"missing answer for {q.name!r}")
             raw = answers_raw[q.name]
             answer = Answer(name=q.name, kind=q.kind, backend=self.name)
 
@@ -549,7 +717,9 @@ class OpenAICompatibleDecider:
             else:
                 choice = _field_value(raw, "choice", q.name)
                 if not isinstance(choice, str) or not choice.strip():
-                    raise DecisionError(f"answer 'choice' for {q.name!r} must be a string")
+                    raise MalformedDecisionError(
+                        f"answer 'choice' for {q.name!r} must be a string"
+                    )
                 options = list(q.options or [])
                 if options:
                     if choice not in options:
@@ -557,7 +727,7 @@ class OpenAICompatibleDecider:
                         if len(folded) == 1:
                             choice = folded[0]
                         else:
-                            raise DecisionError(
+                            raise MalformedDecisionError(
                                 f"answer 'choice' for {q.name!r} is not an option"
                             )
                 answer.choice = choice
@@ -574,13 +744,19 @@ class OpenAICompatibleDecider:
 # Configuration helper
 
 
-def resolve_decider(spec: str | None) -> LocalDecider | OpenAICompatibleDecider | None:
+def resolve_decider(
+    spec: str | None,
+) -> LocalDecider | OpenAICompatibleDecider | OllayaDecider | None:
     """Resolve a decider spec string.
 
     ``None`` / ``"off"`` -> disabled; ``"local"`` -> ``LocalDecider``;
     ``"openai-compatible"`` or ``"openai-compatible:<model>"`` ->
     ``OpenAICompatibleDecider`` using ``OPENAI_API_KEY``, ``OPENAI_BASE_URL``
-    and ``OPENAI_MODEL``.  Unknown specs raise ``ValueError``.
+    and ``OPENAI_MODEL``; ``"ollaya"`` or ``"ollaya:<model>"`` ->
+    ``OllayaDecider`` using ``OPENSKYDIVE_OLLAYA_MODEL`` (default
+    ``laya:multilingual``), ``OPENSKYDIVE_OLLAYA_URL`` (default
+    ``http://127.0.0.1:11435``), ``OPENSKYDIVE_OLLAYA_TIMEOUT`` and optional
+    ``OLLAYA_API_KEY``.  Unknown specs raise ``ValueError``.
     """
     if spec is None:
         return None
@@ -596,6 +772,8 @@ def resolve_decider(spec: str | None) -> LocalDecider | OpenAICompatibleDecider 
     prefix = "openai-compatible"
     if lowered == prefix or lowered.startswith(prefix + ":"):
         model_override = cleaned[len(prefix) + 1 :].strip() if lowered.startswith(prefix + ":") else ""
+        if lowered.startswith(prefix + ":") and not model_override:
+            raise ValueError("decider model after ':' must not be empty")
         api_key = os.environ.get("OPENAI_API_KEY", "")
         if not api_key:
             raise ValueError("OPENAI_API_KEY is required for the openai-compatible decider")
@@ -603,4 +781,27 @@ def resolve_decider(spec: str | None) -> LocalDecider | OpenAICompatibleDecider 
         model = model_override or os.environ.get("OPENAI_MODEL") or "gpt-4o-mini"
         return OpenAICompatibleDecider(api_key=api_key, base_url=base_url, model=model)
 
+    prefix = "ollaya"
+    if lowered == prefix or lowered.startswith(prefix + ":"):
+        from .ollaya import OllayaDecider as _OllayaDecider
+
+        if lowered.startswith(prefix + ":"):
+            raw_model = cleaned[len(prefix) + 1 :]
+            if not raw_model.strip():
+                raise ValueError("decider model after ':' must not be empty")
+            if any(ch.isspace() for ch in raw_model):
+                raise ValueError("decider model must not contain whitespace")
+            model_override = raw_model
+        else:
+            model_override = None
+        return _OllayaDecider(model=model_override)
+
     raise ValueError(f"unknown decider spec: {spec!r}")
+
+
+def __getattr__(name: str) -> Any:
+    if name == "OllayaDecider":
+        from .ollaya import OllayaDecider
+
+        return OllayaDecider
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
