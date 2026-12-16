@@ -11,8 +11,9 @@ from openskydive.verify import HeuristicVerifier, OpenAICompatibleVerifier
 
 def run(argv):
     out, err = io.StringIO(), io.StringIO()
-    with redirect_stdout(out), redirect_stderr(err):
-        code = main(argv)
+    with patch.dict(os.environ, {"OPENSKYDIVE_NO_OPENCODE_AUTH": "1"}):
+        with redirect_stdout(out), redirect_stderr(err):
+            code = main(argv)
     return code, out.getvalue(), err.getvalue()
 
 
@@ -42,8 +43,9 @@ class _FakeSession:
 
 
 def build_from_args(**overrides):
-    with patch("openskydive.cli.AgentSession", _FakeSession):
-        session, _speech_input, notices = build_session(build_args(**overrides))
+    with patch.dict(os.environ, {"OPENSKYDIVE_NO_OPENCODE_AUTH": "1"}):
+        with patch("openskydive.cli.AgentSession", _FakeSession):
+            session, _speech_input, notices = build_session(build_args(**overrides))
     return session, notices
 
 

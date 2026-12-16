@@ -7,9 +7,11 @@ from openskydive.cli import main
 
 
 def run(argv):
+    import os
     out, err = io.StringIO(), io.StringIO()
-    with redirect_stdout(out), redirect_stderr(err):
-        code = main(argv)
+    with patch.dict(os.environ, {"OPENSKYDIVE_NO_OPENCODE_AUTH": "1"}):
+        with redirect_stdout(out), redirect_stderr(err):
+            code = main(argv)
     return code, out.getvalue(), err.getvalue()
 
 
@@ -148,7 +150,8 @@ class TestCli(unittest.TestCase):
                 output_dir="frames", takeover_timeout=0.15, max_seconds=None,
                 global_esc=False, events_json=path, provider_timeout_s=None,
                 announce=False)
-            session, speech_input, _ = cli.build_session(args)
+            with patch.dict(os.environ, {"OPENSKYDIVE_NO_OPENCODE_AUTH": "1"}):
+                session, speech_input, _ = cli.build_session(args)
             out = io.StringIO()
             with patch("builtins.input",
                        side_effect=["click at 42,77", "/quit"]), \
