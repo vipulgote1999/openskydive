@@ -30,6 +30,16 @@ from .voice import (
     resolve_speech_output, resolve_speech_stream,
 )
 
+# Speed tiers (F13 local analogue): Skydive's Default/Fastest draw on
+# ChatGPT plan allowances; OpenSkydive is BYOK/mock, so a tier here only
+# presets the frame rate and bounds plan hangs more tightly. Tier does
+# not change model latency — that is the provider's. Usage limits are
+# enforced separately via --usage-limit-s (session metering).
+TIERS = {
+    "default": {"fps": 5.0, "provider_timeout_s": None},
+    "fastest": {"fps": 15.0, "provider_timeout_s": 10.0},
+}
+
 
 def build_session(args):
     notices: list[str] = []
@@ -63,13 +73,21 @@ def build_session(args):
     speech_input, note = resolve_speech_input()
     notices.append(note)
 
+    tier_name = getattr(args, "tier", None) or "default"
+    tier = TIERS[tier_name]
+    fps = args.fps if getattr(args, "fps", None) is not None else tier["fps"]
+    provider_timeout_s = (args.provider_timeout_s
+                          if getattr(args, "provider_timeout_s", None) is not None
+                          else tier["provider_timeout_s"])
+    notices.append(f"tier: {tier_name} (fps={fps:g})")
     config = SessionConfig(
-        fps=args.fps, cursor_speed=args.cursor_speed,
+        fps=fps, cursor_speed=args.cursor_speed,
         retain_frames=args.retain_frames,
         output_dir=Path(args.output_dir),
         takeover_pause_timeout=args.takeover_timeout,
         max_seconds=args.max_seconds,
-        provider_timeout_s=args.provider_timeout_s,
+        provider_timeout_s=provider_timeout_s,
+        usage_limit_s=getattr(args, "usage_limit_s", None),
         announce_actions=args.announce,
     )
     session = AgentSession(frame_source, input_backend, provider,
@@ -303,7 +321,12 @@ def main(argv=None) -> int:
     p.add_argument("--display-backend", default="auto",
                    choices=["auto", "synthetic", "x11", "wayland", "portal"])
     p.add_argument("--overlay", default="auto", choices=["auto", "headless", "tk"])
-    p.add_argument("--fps", type=float, default=5.0)
+    p.add_argument("--fps", type=float, default=None,
+                   help="frame-stream fps (default: tier preset — 5 default tier, 15 fastest)")
+    p.add_argument("--tier", default="default", choices=list(TIERS),
+                   help="speed tier preset for fps/provider timeout (local analogue of Skydive Default/Fastest)")
+    p.add_argument("--usage-limit-s", type=float, default=None,
+                   help="cumulative session seconds budget across instructions; stops with reason 'usage-limit' when exhausted")
     p.add_argument("--cursor-speed", type=float, default=1.0)
     p.add_argument("--model", help="override provider model (OpenAI-compatible)")
     p.add_argument("--base-url", help="override provider base URL")
