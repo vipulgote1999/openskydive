@@ -548,6 +548,46 @@ def run_live_x11_http_session_benchmark() -> dict:
             server.kill()
 
 
+def run_realtime_session_benchmark() -> dict:
+    """Audio-step session through RealtimeAudioProvider with an
+    in-process fake transport (function-call click response)."""
+    from .providers import RealtimeAudioProvider
+
+    def transport(events):
+        return [{"type": "response.output_item.added",
+                 "item": {"type": "function_call", "name": "click",
+                          "arguments": '{"kind":"click","x":7,"y":8}'}}]
+
+    provider = RealtimeAudioProvider(transport=transport)
+    backend = SyntheticInputBackend()
+    session = AgentSession(
+        SyntheticFrameSource(320, 200), backend, provider,
+        guard=SafetyGuard(), overlay=HeadlessOverlay(),
+        config=SessionConfig(fps=50, frame_wait_timeout=0.05))
+    t0 = time.perf_counter()
+    result = session.run_audio_instruction([b"\x01\x02"])
+    elapsed = time.perf_counter() - t0
+    ok = any(a.kind == "click" and a.args.get("x") == 7
+             and a.args.get("y") == 8 for a in backend.executed)
+    return {"mode": "realtime-session",
+            "passed": bool(ok and result.executed),
+            "elapsed_s": round(elapsed, 3),
+            "step_median_ms": _step_median_ms(result),
+            "frames_consumed": result.frames_consumed,
+            "executed": result.executed}
+
+
+def format_realtime_session_report(report: dict) -> str:
+    verdict = "PASS" if report["passed"] else "FAIL"
+    return "\n".join([
+        f"OpenSkydive realtime-session benchmark ({report['mode']})",
+        f"{verdict} realtime-session-loop: elapsed={report['elapsed_s']}s "
+        f"step_median={report['step_median_ms']}ms "
+        f"frames={report['frames_consumed']} executed={report['executed']}",
+        f"ALL PASS: {report['passed']}",
+    ])
+
+
 def run_dexter_session_benchmark() -> dict:
     """Full AgentSession loop through DexterProvider over the shipped
     dexter_bridge subprocess (simulated manipulator gestures)."""

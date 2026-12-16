@@ -118,5 +118,15 @@ class TestBenchmark(unittest.TestCase):
         self.assertIn("PASS dexter-session-loop", text)
 
 
+    def test_realtime_session_benchmark_runs(self):
+        from openskydive.benchmark import (
+            format_realtime_session_report, run_realtime_session_benchmark)
+        report = run_realtime_session_benchmark()
+        self.assertTrue(report["passed"], report)
+        text = format_realtime_session_report(report)
+        self.assertIn("realtime-session", text)
+        self.assertIn("PASS realtime-session-loop", text)
+
+
 if __name__ == "__main__":
     unittest.main()
