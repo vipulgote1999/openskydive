@@ -62,6 +62,22 @@ class TestToggleWatcher(unittest.TestCase):
 
 
 class TestGlobalGrabDegradation(unittest.TestCase):
+    def test_escape_grab_uses_concrete_masks_not_anymodifier(self):
+        # Live :99 bug: XGrabKey(AnyModifier) failed atomically with
+        # BadAccess because metacity already owned Alt+Escape, so the
+        # watcher reported started but captured nothing. Escape must
+        # grab concrete lock-state masks individually.
+        from openskydive.globalkey import (
+            GlobalGrabWatcher, _ANY_MODIFIER, _grab_masks_for,
+        )
+
+        masks = _grab_masks_for(_ANY_MODIFIER)
+        self.assertEqual(masks, (0, 2, 16, 18))
+        self.assertNotIn(_ANY_MODIFIER, masks)
+        self.assertEqual(_grab_masks_for(1 << 2), (1 << 2,))
+        self.assertEqual(GlobalGrabWatcher(StubSession())._grab_masks,
+                         (0, 2, 16, 18))
+
     def test_no_display_degrades_gracefully(self):
         saved = os.environ.pop("DISPLAY", None)
         try:
