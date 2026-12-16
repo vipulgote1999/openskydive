@@ -8,9 +8,11 @@ from openskydive.decide import (
     Answer,
     DecisionError,
     LocalDecider,
+    MalformedDecisionError,
     OpenAICompatibleDecider,
     Question,
     addressed_to_agent,
+    intent_complete,
     needs_replan,
     resolve_decider,
     risk,
@@ -27,6 +29,9 @@ class TestQuestions(unittest.TestCase):
     def test_builders(self):
         q = addressed_to_agent()
         self.assertEqual((q.name, q.kind), ("addressed_to_agent", "predicate"))
+        q = intent_complete()
+        self.assertEqual((q.name, q.kind), ("intent_complete", "predicate"))
+        self.assertIn("complete", q.instructions)
         q = step_done()
         self.assertEqual((q.name, q.kind), ("step_done", "predicate"))
         self.assertEqual(step_done().name, "step_done")
@@ -137,10 +142,137 @@ class TestLocalDecider(unittest.TestCase):
             "spending report for march",
             "consent form signed",
             "scroll down",
+            "type café résumé naïve",
         ]
         for text in examples:
             with self.subTest(text=text):
                 self.assertEqual(self.decide(risk(5), text).score, 0.0)
+
+    def test_risk_more_languages(self):
+        examples = [
+            "invia la mail",
+            "cancella il file",
+            "acquista ora",
+            "svuota il cestino",
+            "verwijder het bestand",
+            "stuur de mail",
+            "betaal de rekening",
+            "wyślij maila",
+            "usuń plik",
+            "zapłać teraz",
+            "dosyayı sil",
+            "e-postayı gönder",
+            "faturayı öde",
+            "SİL",
+            "надішли лист",
+            "видали файл",
+            "оплати рахунок",
+            "kirim email",
+            "hapus file",
+            "bayar sekarang",
+            "gửi email",
+            "xóa tệp",
+            "mua ngay",
+            "thanh toán hóa đơn",
+        ]
+        for text in examples:
+            with self.subTest(text=text):
+                self.assertEqual(self.decide(risk(5), text).score, 4.0)
+
+    def test_risk_more_languages_safe_counterexamples(self):
+        examples = [
+            "mùa hè năm nay",
+            "trời mưa to",
+            "múa rất đẹp",
+            "Il pagò ieri",
+            "ordina per data",
+            "dosyayı açtım",
+            "ödev yaptım",
+            "kiriman sudah tiba",
+            "pesan saya",
+            "wiskunde is leuk",
+            "plaats het hier",
+            "las balas",
+            "відповідь була",
+        ]
+        for text in examples:
+            with self.subTest(text=text):
+                self.assertEqual(self.decide(risk(5), text).score, 0.0)
+
+    def test_risk_format_characters_are_dropped(self):
+        hidden_chars = [
+            "\u0600",  # ARABIC NUMBER SIGN
+            "\U00013430",  # EGYPTIAN HIEROGLYPH VERTICAL JOINER
+            "\U000110bd",  # KAITHI NUMBER SIGN
+            "\ufff9",  # INTERLINEAR ANNOTATION ANCHOR
+            "\U000E0001",  # LANGUAGE TAG
+            "\U000E0041",  # TAG LATIN CAPITAL LETTER A
+            "\u200b",  # ZERO WIDTH SPACE
+            "\u200d",  # ZERO WIDTH JOINER
+            "\ufeff",  # ZERO WIDTH NO-BREAK SPACE / BOM
+            "\u00ad",  # SOFT HYPHEN
+        ]
+        for hidden in hidden_chars:
+            with self.subTest(codepoint=hex(ord(hidden))):
+                self.assertEqual(self.decide(risk(5), "Se" + hidden + "nd").score, 4.0)
+        # Format characters inside joined multilingual words are dropped too.
+        self.assertEqual(self.decide(risk(5), "usu\u200bń plik").score, 4.0)
+
+    def test_risk_underscore_and_hyphen_joined_words(self):
+        risky = [
+            "send_button",
+            "btn_delete",
+            "Delete_All",
+            "pay_now",
+            "submit_form",
+            "Sign-in",
+            "Sign-In to continue",
+            "Log-in",
+        ]
+        for text in risky:
+            with self.subTest(text=text):
+                self.assertEqual(self.decide(risk(5), text).score, 4.0)
+        benign = [
+            "payload_size",
+            "sender_name",
+            "postal_code",
+            "Design-in",
+            "Plug-in",
+        ]
+        for text in benign:
+            with self.subTest(text=text):
+                self.assertLess(self.decide(risk(5), text).score, 4.0)
+
+    def test_intent_complete(self):
+        self.assertEqual(self.decide(intent_complete(), "").probability, 0.0)
+        self.assertEqual(self.decide(intent_complete(), "   ").probability, 0.0)
+        # Clear imperatives with an object (with or without terminal punctuation).
+        for text in (
+            "open editor",
+            "click the save button",
+            "Open the editor",
+            "Could you click Save?",
+            "open editor and type hello",
+        ):
+            with self.subTest(text=text):
+                self.assertGreaterEqual(
+                    self.decide(intent_complete(), text).probability, 0.5
+                )
+        # Trailing connectors/articles/fillers and self-corrections stay low.
+        for text in (
+            "open the",
+            "click the save button and",
+            "type hello to",
+            "open editor, actually wait",
+            "open editor and",
+            "scroll down or",
+            "could you",
+            "please click",
+        ):
+            with self.subTest(text=text):
+                self.assertLess(
+                    self.decide(intent_complete(), text).probability, 0.5
+                )
 
     def test_step_done(self):
         self.assertEqual(self.decide(step_done(), "").probability, 0.0)
@@ -270,6 +402,8 @@ class TestOpenAICompatibleDecider(unittest.TestCase):
         self.assertIn("addressed_to_agent", user)
         # Image objects themselves are not serialized into the request.
         self.assertNotIn("object at 0x", user)
+        # Non-Claude models keep the deterministic temperature=0.
+        self.assertEqual(payload["temperature"], 0)
 
     def test_direct_answers_object_and_case_insensitive_choice(self):
         decider = OpenAICompatibleDecider(
@@ -380,6 +514,13 @@ class TestOpenAICompatibleDecider(unittest.TestCase):
                     "risk": {"score": 1},
                 }
             },
+            lambda payload: {
+                "answers": {
+                    "addressed_to_agent": {"probability": 10**400},
+                    "target": {"choice": "Save"},
+                    "risk": {"score": 1},
+                }
+            },
         ]
         for transport in bad_transports:
             with self.subTest(transport=transport):
@@ -387,13 +528,137 @@ class TestOpenAICompatibleDecider(unittest.TestCase):
                 with self.assertRaises(DecisionError):
                     run(decider.decide(self.questions()))
 
+    def test_malformed_replies_raise_malformed_subclass(self):
+        bad_transports = [
+            lambda payload: self.api_response("not json"),
+            lambda payload: "not json at all",
+            lambda payload: {"choices": []},
+            lambda payload: {"answers": []},
+            lambda payload: {
+                "answers": {
+                    "addressed_to_agent": {"probability": "high"},
+                    "target": {"choice": "Save"},
+                    "risk": {"score": 1},
+                }
+            },
+            lambda payload: {
+                "answers": {
+                    "addressed_to_agent": {"probability": 0.5},
+                    "target": {"choice": "NotAnOption"},
+                    "risk": {"score": 1},
+                }
+            },
+            lambda payload: {
+                "answers": {
+                    "addressed_to_agent": {"probability": 0.5},
+                    "target": {"choice": "Save"},
+                }
+            },
+            lambda payload: {
+                "answers": {
+                    "addressed_to_agent": {"probability": float("nan")},
+                    "target": {"choice": "Save"},
+                    "risk": {"score": 1},
+                }
+            },
+            lambda payload: {
+                "answers": {
+                    "addressed_to_agent": {"probability": 10**400},
+                    "target": {"choice": "Save"},
+                    "risk": {"score": 1},
+                }
+            },
+        ]
+        for transport in bad_transports:
+            with self.subTest(transport=transport):
+                decider = OpenAICompatibleDecider("key", transport=transport)
+                with self.assertRaises(MalformedDecisionError) as ctx:
+                    run(decider.decide(self.questions()))
+                # Backward compatibility: still a DecisionError.
+                self.assertIsInstance(ctx.exception, DecisionError)
+        self.assertTrue(issubclass(MalformedDecisionError, DecisionError))
+
+    def test_huge_integer_overflow_is_malformed_not_raw_overflow(self):
+        decider = OpenAICompatibleDecider(
+            "key",
+            transport=lambda payload: {
+                "answers": {"addressed_to_agent": {"probability": 10**400}}
+            },
+        )
+        with self.assertRaises(MalformedDecisionError) as ctx:
+            run(decider.decide([addressed_to_agent()]))
+        self.assertNotIn("Traceback", str(ctx.exception))
+
+    def test_backend_property_includes_model(self):
+        decider = OpenAICompatibleDecider("key", model="m1")
+        self.assertEqual(decider.name, "openai-compatible-decider")
+        self.assertEqual(decider.backend, "openai-compatible:m1")
+
+    def test_malformed_error_does_not_leak_reply_body(self):
+        secret = "sk-secret-reply-body-12345"
+        decider = OpenAICompatibleDecider(
+            "key",
+            transport=lambda payload: self.api_response(
+                json.dumps({"answers": {"addressed_to_agent": {"probability": secret}}})
+            ),
+        )
+        with self.assertRaises(MalformedDecisionError) as ctx:
+            run(decider.decide([addressed_to_agent()]))
+        self.assertNotIn(secret, str(ctx.exception))
+
     def test_transport_exception_wrapped(self):
         def boom(payload):
             raise OSError("network down")
 
         decider = OpenAICompatibleDecider("key", transport=boom)
-        with self.assertRaises(DecisionError):
+        with self.assertRaises(DecisionError) as ctx:
             run(decider.decide([addressed_to_agent()]))
+        self.assertNotIsInstance(ctx.exception, MalformedDecisionError)
+
+    def test_claude_and_anthropic_models_omit_temperature(self):
+        claude_models = [
+            "claude-3-5-sonnet",
+            "Claude-Opus-4",
+            "anthropic/claude-sonnet-4",
+            "ANTHROPIC-CLAUDE-3",
+        ]
+        for model in claude_models:
+            with self.subTest(model=model):
+                captured = {}
+
+                def transport(payload, captured=captured):
+                    captured["payload"] = payload
+                    return {
+                        "answers": {
+                            "addressed_to_agent": {"probability": 0.5},
+                        }
+                    }
+
+                decider = OpenAICompatibleDecider(
+                    "key", model=model, transport=transport
+                )
+                run(decider.decide([addressed_to_agent()]))
+                self.assertNotIn("temperature", captured["payload"])
+                self.assertEqual(captured["payload"]["model"], model)
+
+    def test_non_claude_models_include_zero_temperature(self):
+        for model in ["gpt-4o-mini", "m1", "llama-3.1-70b", "gemini-2.0-flash"]:
+            with self.subTest(model=model):
+                captured = {}
+
+                def transport(payload, captured=captured):
+                    captured["payload"] = payload
+                    return {
+                        "answers": {
+                            "addressed_to_agent": {"probability": 0.5},
+                        }
+                    }
+
+                decider = OpenAICompatibleDecider(
+                    "key", model=model, transport=transport
+                )
+                run(decider.decide([addressed_to_agent()]))
+                self.assertEqual(captured["payload"]["temperature"], 0)
 
     def test_missing_api_key_without_transport(self):
         decider = OpenAICompatibleDecider("")
@@ -445,6 +710,16 @@ class TestResolveDecider(unittest.TestCase):
             self.assertEqual(d.model, "override-model")
             self.assertEqual(d.api_key, "sk-test")
 
+    def test_openai_compatible_empty_model_suffix_raises(self):
+        with mock.patch.dict(os.environ, {"OPENAI_API_KEY": "k"}, clear=True):
+            for spec in ("openai-compatible:", "openai-compatible:   ",
+                         "  openai-compatible:  ", "OpenAI-Compatible:"):
+                with self.subTest(spec=spec):
+                    with self.assertRaises(ValueError) as ctx:
+                        resolve_decider(spec)
+                    self.assertIn("decider model after ':' must not be empty",
+                                  str(ctx.exception))
+
     def test_openai_compatible_defaults(self):
         with mock.patch.dict(os.environ, {"OPENAI_API_KEY": "k"}, clear=True):
             d = resolve_decider("openai-compatible")
@@ -455,6 +730,70 @@ class TestResolveDecider(unittest.TestCase):
         with mock.patch.dict(os.environ, {}, clear=True):
             with self.assertRaises(ValueError):
                 resolve_decider("openai-compatible")
+
+    def test_ollaya_resolves_default_and_model_tags(self):
+        from openskydive.decide import OllayaDecider as ExportedOllayaDecider
+        from openskydive.ollaya import OllayaDecider
+
+        self.assertIs(ExportedOllayaDecider, OllayaDecider)
+        with mock.patch.dict(os.environ, {}, clear=True):
+            d = resolve_decider("ollaya")
+            self.assertIsInstance(d, OllayaDecider)
+            self.assertEqual(d.model, "laya:multilingual")
+            self.assertEqual(d.backend, "ollaya:laya:multilingual")
+            self.assertEqual(d.base_url, "http://127.0.0.1:11435")
+            self.assertEqual(d.timeout, 3.0)
+            self.assertEqual(d.api_key, "")
+
+            d = resolve_decider("ollaya:laya:multilingual")
+            self.assertIsInstance(d, OllayaDecider)
+            self.assertEqual(d.model, "laya:multilingual")
+
+            d = resolve_decider("ollaya:decima:small")
+            self.assertEqual(d.model, "decima:small")
+            self.assertEqual(d.backend, "ollaya:decima:small")
+
+            d = resolve_decider("  ollaya:laya:multilingual  ")
+            self.assertEqual(d.model, "laya:multilingual")
+
+        env = {
+            "OPENSKYDIVE_OLLAYA_MODEL": "decima:small",
+            "OPENSKYDIVE_OLLAYA_URL": "http://127.0.0.1:9999",
+            "OPENSKYDIVE_OLLAYA_TIMEOUT": "2.5",
+            "OLLAYA_API_KEY": "ollaya-key",
+        }
+        with mock.patch.dict(os.environ, env, clear=True):
+            d = resolve_decider("ollaya")
+            self.assertEqual(d.model, "decima:small")
+            self.assertEqual(d.base_url, "http://127.0.0.1:9999")
+            self.assertEqual(d.timeout, 2.5)
+            self.assertEqual(d.api_key, "ollaya-key")
+
+            d = resolve_decider("ollaya:laya:multilingual")
+            self.assertEqual(d.model, "laya:multilingual")
+
+    def test_ollaya_invalid_model_suffixes_rejected(self):
+        with mock.patch.dict(os.environ, {}, clear=True):
+            for spec in ("ollaya:", "ollaya:   ", "  Ollaya:  "):
+                with self.subTest(spec=spec):
+                    with self.assertRaises(ValueError) as ctx:
+                        resolve_decider(spec)
+                    self.assertIn(
+                        "decider model after ':' must not be empty",
+                        str(ctx.exception),
+                    )
+            for spec in (
+                "ollaya: laya:multilingual",
+                "ollaya:laya multilingual",
+                "ollaya:decima: small",
+            ):
+                with self.subTest(spec=spec):
+                    with self.assertRaises(ValueError) as ctx:
+                        resolve_decider(spec)
+                    self.assertIn(
+                        "decider model must not contain whitespace",
+                        str(ctx.exception),
+                    )
 
 
 if __name__ == "__main__":
