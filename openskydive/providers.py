@@ -345,6 +345,16 @@ class DexterProvider:
                                self.name))
         return acts
 
+    def plan_stream(self, instruction: str, frames: list[Frame],
+                    history: list[str]) -> list[Action]:
+        """Dexter perceives motion from newest + previous frame: seed
+        prev from the second-newest streamed frame, then plan newest."""
+        if not frames:
+            raise ProviderError("plan_stream needs at least one frame")
+        if len(frames) >= 2:
+            self._prev_png = frame_png(frames[-2])
+        return self.plan(instruction, frames[-1], history)
+
 
 class FallbackProvider:
     """Try providers in order; first success wins, failures collected.
@@ -363,6 +373,26 @@ class FallbackProvider:
         for provider in self.providers:
             try:
                 return provider.plan(instruction, frame, history)
+            except Exception as exc:
+                errors.append(
+                    f"{getattr(provider, 'name', type(provider).__name__)}: {exc}")
+        self.errors = errors
+        raise ProviderError(
+            "all fallback providers failed: " + "; ".join(errors))
+
+    def plan_stream(self, instruction: str, frames: list[Frame],
+                    history: list[str]) -> list[Action]:
+        """Stream variant: each provider's plan_stream if it has one,
+        else its plan() on the newest frame. First success wins."""
+        if not frames:
+            raise ProviderError("plan_stream needs at least one frame")
+        errors = []
+        for provider in self.providers:
+            try:
+                stream = getattr(provider, "plan_stream", None)
+                if stream is not None:
+                    return stream(instruction, frames, history)
+                return provider.plan(instruction, frames[-1], history)
             except Exception as exc:
                 errors.append(
                     f"{getattr(provider, 'name', type(provider).__name__)}: {exc}")
