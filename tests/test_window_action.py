@@ -278,5 +278,170 @@ class TestSessionWindowWiring(unittest.TestCase):
         AgentSession(SyntheticFrameSource(64, 48), Bare(), MockProvider())
 
 
+class TestActionValidation(unittest.TestCase):
+    def test_type_text_bounds_controls_and_unicode(self):
+        from openskydive.actions import MAX_TEXT_CHARS
+        self.assertEqual(len(Action("type", {"text": "a" * MAX_TEXT_CHARS}).args["text"]),
+                         MAX_TEXT_CHARS)
+        with self.assertRaises(ValueError):
+            Action("type", {"text": "a" * (MAX_TEXT_CHARS + 1)})
+        with self.assertRaises(ValueError):
+            Action("type", {"text": ""})
+        with self.assertRaises(ValueError):
+            Action("type", {"text": "no\x00nul"})
+        with self.assertRaises(ValueError):
+            Action("type", {"text": "bell\x07"})
+        with self.assertRaises(ValueError):
+            Action("type", {"text": "esc\x1b[2J"})
+        with self.assertRaises(ValueError):
+            Action("type", {"text": "zero\u200bwidth"})
+        with self.assertRaises(TypeError):
+            Action("type", {"text": 5})
+        with self.assertRaises(ValueError):
+            Action("type", {})
+        # newline/tab and valid printable unicode are allowed
+        a = Action("type", {"text": "héllo 😀\n\t"})
+        self.assertEqual(a.args["text"], "héllo 😀\n\t")
+
+    def test_open_app_name_bounds(self):
+        from openskydive.actions import MAX_OPEN_CHARS
+        self.assertEqual(
+            Action("open_app", {"app": "a" * MAX_OPEN_CHARS}).args["app"],
+            "a" * MAX_OPEN_CHARS)
+        for bad in ("", "   ", "a" * (MAX_OPEN_CHARS + 1), "bad\x00app"):
+            with self.assertRaises(ValueError, msg=repr(bad)):
+                Action("open_app", {"app": bad})
+        with self.assertRaises(TypeError):
+            Action("open_app", {"app": 3})
+        self.assertEqual(Action("open_app", {"app": "Google Chrome"}).kind,
+                         "open_app")
+
+    def test_wait_seconds_bounds(self):
+        self.assertEqual(Action("wait", {}).kind, "wait")
+        for secs in (0, 0.0, 2, 10, 10.0):
+            self.assertEqual(Action("wait", {"seconds": secs}).args["seconds"],
+                             secs)
+        for bad in (-0.1, -1, 10.1, float("nan"), float("inf")):
+            with self.assertRaises(ValueError, msg=repr(bad)):
+                Action("wait", {"seconds": bad})
+        for bad in (True, "2", None):
+            with self.assertRaises(TypeError, msg=repr(bad)):
+                Action("wait", {"seconds": bad})
+
+    def test_key_chords_known_and_unsupported(self):
+        for keys in (["ctrl", "alt", "Delete"], ["alt", "Return"],
+                     ["ctrl", "s"], ["F5"], ["F12"], ["space"], ["a"],
+                     ["Control_L", "Delete"], ["ISO_Level3_Shift", "Delete"]):
+            self.assertEqual(Action("key", {"keys": keys}).args["keys"], keys)
+        with self.assertRaises(ValueError):
+            Action("key", {"keys": []})
+        with self.assertRaises(ValueError):
+            Action("key", {})
+        with self.assertRaises(ValueError):
+            Action("key", {"keys": ["hyperkey"]})
+        with self.assertRaises(ValueError):
+            Action("key", {"keys": ["NoSuchKey"]})
+        with self.assertRaises(ValueError):
+            Action("key", {"key": "bogus"})
+        with self.assertRaises(TypeError):
+            Action("key", {"keys": "ctrl+s"})
+        with self.assertRaises(TypeError):
+            Action("key", {"keys": [123]})
+        # Legacy malformed nested/dict schema still constructs (SafetyGuard
+        # classifies it risky; existing safety tests rely on this).
+        Action("key", {"keys": [["ctrl", "Delete"]]})
+        Action("key", {"keys": {"inner": ["alt", "Delete"]}})
+        Action("key", {"modifiers": ["alt"], "key": "Delete"})
+
+    def test_scroll_amount_clamped_and_validated(self):
+        self.assertEqual(Action("scroll", {"direction": "down", "amount": 2}).args["amount"], 2)
+        self.assertEqual(Action("scroll", {"direction": "down", "amount": -5}).args["amount"], 0)
+        self.assertEqual(Action("scroll", {"direction": "down", "amount": 150}).args["amount"], 100)
+        self.assertEqual(Action("scroll", {"direction": "up", "amount": 3.7}).args["amount"], 3)
+        self.assertEqual(Action("scroll", {"direction": "up"}).args,
+                         {"direction": "up"})
+        with self.assertRaises(TypeError):
+            Action("scroll", {"direction": "down", "amount": "3"})
+        with self.assertRaises(ValueError):
+            Action("scroll", {"direction": "down", "amount": float("nan")})
+
+    def test_coordinates_validate_x1_y1_too(self):
+        with self.assertRaises(ValueError):
+            Action("drag", {"x1": -1, "y1": 0, "x": 2, "y": 2})
+        with self.assertRaises(TypeError):
+            Action("drag", {"x1": 1.5, "y1": 0, "x": 2, "y": 2})
+
+    def test_from_dict_from_json_and_to_dict_compat(self):
+        a = Action.from_dict({"kind": "type", "text": "hi"}, source="p")
+        self.assertEqual((a.kind, a.args, a.source), ("type", {"text": "hi"}, "p"))
+        b = Action.from_json('{"kind": "wait", "seconds": 2}', source="j")
+        self.assertEqual((b.kind, b.args, b.source),
+                         ("wait", {"seconds": 2}, "j"))
+        self.assertEqual(b.to_dict(), {"kind": "wait", "seconds": 2})
+        with self.assertRaises(ValueError):
+            Action.from_json("{not json")
+        with self.assertRaises(ValueError):
+            Action.from_json('{"kind": "type", "text": "bad\\u0000"}')
+        with self.assertRaises(ValueError):
+            Action.from_dict({"kind": "nope"})
+
+
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestOpenUrlActionValidation(unittest.TestCase):
+    def test_open_url_kind_in_kinds_and_valid_forms(self):
+        from openskydive.actions import KINDS, Action, validate_url
+        self.assertIn("open_url", KINDS)
+        for url in (
+            "https://www.youtube.com",
+            "http://example.com/path?q=1#frag",
+            "https://sub.example.co.uk:8443/watch?v=abc&list=xyz",
+            "http://[::1]:8080/test",
+        ):
+            with self.subTest(url=url):
+                a = Action("open_url", {"url": url}, "p")
+                self.assertEqual(a.kind, "open_url")
+                self.assertEqual(a.args["url"], url)
+                self.assertIn(f"url={url!r}", a.describe())
+                self.assertEqual(validate_url(url), url)
+                b = Action.from_dict({"kind": "open_url", "url": url})
+                self.assertEqual(b.to_dict(), {"kind": "open_url", "url": url})
+
+    def test_open_url_normalizes_surrounding_spaces_and_json(self):
+        a = Action("open_url", {"url": "  https://example.com/a?b=1  "}, "p")
+        self.assertEqual(a.args["url"], "https://example.com/a?b=1")
+        b = Action.from_json('{"kind": "open_url", "url": "https://example.com/x"}',
+                             source="json")
+        self.assertEqual((b.kind, b.args["url"], b.source),
+                         ("open_url", "https://example.com/x", "json"))
+
+    def test_open_url_rejects_unsafe_or_malformed_urls(self):
+        from openskydive.actions import MAX_URL_CHARS
+        bad = [
+            "", "   ", "https://", "https:///path", "youtube.com",
+            "javascript:alert(1)", "file:///etc/passwd",
+            "data:text/html,<h1>x</h1>", "ftp://example.com/file",
+            "https://user:pass@example.com/", "https://user@example.com/",
+            "https://exa mple.com/", "https://example.com/a b",
+            "https://example.com/\n", "https://example.com/a\x00b",
+            "https://-bad.com/", "https://bad..com/",
+            "https://example.com:99999/", "https://example.com:0/",
+            "https://example.com\\@evil.com/",
+            "https://example.com/" + "a" * MAX_URL_CHARS,
+        ]
+        for url in bad:
+            with self.subTest(url=url[:60]):
+                with self.assertRaises(ValueError):
+                    Action("open_url", {"url": url})
+        for bad_type in (None, 3, ["https://example.com"], {}):
+            with self.subTest(bad_type=bad_type):
+                with self.assertRaises(TypeError):
+                    Action("open_url", {"url": bad_type})
+
+    def test_safety_guard_allows_open_url_as_non_risky(self):
+        from openskydive.safety import SafetyGuard
+        action = Action("open_url", {"url": "https://www.youtube.com"})
+        self.assertEqual(SafetyGuard().check(action).verdict, "ok")
+        SafetyGuard().authorize(action)
