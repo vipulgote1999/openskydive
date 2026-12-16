@@ -18,7 +18,7 @@ from pathlib import Path
 from .actions import Action
 from .frames import FrameProducer, LatestFrameBuffer, frame_png
 from .safety import ActionBlocked, SafetyGuard
-from .input_backends import ActionExecutor
+from .input_backends import ActionExecutor, ActionPreempted
 
 
 @dataclass
@@ -91,7 +91,8 @@ class AgentSession:
         self.overlay = overlay
         self.speech_output = speech_output
         self.config = config or SessionConfig()
-        self.executor = ActionExecutor(input_backend, self.config.cursor_speed)
+        self.executor = ActionExecutor(input_backend, self.config.cursor_speed,
+                                       poll=self._steer_pending)
         self.history: list[str] = []
         self.events: list[Event] = []
         self._stop = threading.Event()
@@ -109,6 +110,7 @@ class AgentSession:
         # executed-action descriptions. In-memory only (F12).
         self.conversation: list[str] = []
         self._steer_queue: deque[str] = deque()
+        self._steer_applied = 0  # steers applied in the current run
         # Optional external queue (CLI type-ahead inbox): lines typed
         # while a task runs are drained as steering between steps.
         self.steer_inbox = None
@@ -133,6 +135,22 @@ class AgentSession:
         if self._steer_queue:
             return self._steer_queue.popleft()
         return None
+
+    def _steer_pending(self) -> bool:
+        """Non-consuming peek: is a steer waiting that may still be
+        applied this run? Used to preempt pacing sleeps, frame waits
+        and in-flight plan threads (during-action steering, F3)."""
+        if self._steer_applied >= self.config.max_steers:
+            return False
+        if self._steer_queue:
+            return True
+        inbox = self.steer_inbox
+        if inbox is not None:
+            try:
+                return not inbox.empty()
+            except Exception:
+                return False
+        return False
 
     def usage_report(self) -> dict:
         limit = self.config.usage_limit_s
@@ -174,7 +192,8 @@ class AgentSession:
 
     def set_cursor_speed(self, speed: float) -> None:
         self.config.cursor_speed = speed
-        self.executor = ActionExecutor(self.input_backend, speed)
+        self.executor = ActionExecutor(self.input_backend, speed,
+                                       poll=self._steer_pending)
 
     # -- helpers ---------------------------------------------------------
     def _event(self, result: SessionResult, kind: str, text: str = "", action: Action | None = None):
@@ -264,7 +283,17 @@ class AgentSession:
         t = threading.Thread(target=target, daemon=True,
                              name="openskydive-plan")
         t.start()
-        t.join(timeout)
+        # Chunked join (F3 during-action steering): while the plan is
+        # in flight, a queued steer abandons it — the late result is
+        # dropped (daemon thread) and the loop applies the steer.
+        deadline = time.monotonic() + timeout
+        while t.is_alive():
+            if self._steer_pending():
+                return None, True, "steered"
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            t.join(min(0.02, remaining))
         if t.is_alive():
             return None, True, f"provider plan exceeded {timeout}s"
         kind, val = box.get_nowait()
@@ -337,7 +366,10 @@ class AgentSession:
                        font_size=action.args.get("font_size"))
             self._event(result, "overlay", action.describe(), action)
         else:
-            self.executor.execute(action)
+            try:
+                self.executor.execute(action)
+            except ActionPreempted:
+                pass  # pacing cut short by a steer; action happened
             self._expected_pointer = self._safe_pointer()
             risk, _reasons = self.guard.score(action)
             ev_text = f"risk={risk}"
@@ -355,6 +387,7 @@ class AgentSession:
     def run_instruction(self, instruction: str, input_mode: str = "text") -> SessionResult:
         result = SessionResult(instruction=instruction, input_mode=input_mode)
         start_t = time.monotonic()
+        self._steer_applied = 0
         self.state = "running"
         self._expected_pointer = self._safe_pointer()
         self._event(result, "instruction", instruction)
@@ -417,6 +450,7 @@ class AgentSession:
                     nxt = self._next_steer()
                     if nxt is not None:
                         instruction = nxt
+                        self._steer_applied += 1
                         result.steered.append(nxt)
                         self.conversation.append(f"user: {nxt}")
                         seen.append(f"user: {nxt}")
@@ -436,6 +470,10 @@ class AgentSession:
                     self._event(result, "provider-error", str(exc))
                     break
                 if timed_out:
+                    if terr == "steered":
+                        # In-flight plan abandoned for a queued steer;
+                        # loop top applies it and replans.
+                        continue
                     result.stopped_by = "provider-timeout"
                     self._event(result, "provider-timeout", terr or "")
                     break
@@ -445,6 +483,7 @@ class AgentSession:
                                 "planner returned no further actions")
                     break
                 action = actions[0]  # one step, then re-perceive
+                preempted = False
                 try:
                     self.guard.authorize(action)
                 except ActionBlocked as exc:
@@ -469,7 +508,12 @@ class AgentSession:
                                    font_size=action.args.get("font_size"))
                         self._event(result, "overlay", action.describe(), action)
                     else:
-                        self.executor.execute(action)
+                        try:
+                            self.executor.execute(action)
+                        except ActionPreempted:
+                            # Backend action happened; pacing was cut
+                            # short by a queued steer (F3 during-action).
+                            preempted = True
                         self._expected_pointer = self._safe_pointer()
                         risk, _reasons = self.guard.score(action)
                         ev_text = f"risk={risk}"
@@ -493,11 +537,29 @@ class AgentSession:
                 if steps >= self.config.max_steps:
                     self._event(result, "max-steps", f"stopped after {steps} steps")
                     break
-                newer = buffer.get_newer_than(
-                    current.seq, timeout=self.config.frame_wait_timeout)
-                if newer is None:
+                if preempted:
+                    # Pacing was cut by a steer: skip the frame wait and
+                    # let the loop top apply it against the last frame.
+                    continue
+                # Chunked frame wait (F3 during-action): a steer or
+                # stop arriving mid-wait breaks out immediately instead
+                # of sleeping through the whole frame timeout.
+                newer = None
+                wait_deadline = time.monotonic() + self.config.frame_wait_timeout
+                while time.monotonic() < wait_deadline:
+                    if self._stop.is_set() or self._steer_pending():
+                        break
+                    newer = buffer.get_newer_than(
+                        current.seq,
+                        timeout=min(0.02, max(0.0, wait_deadline - time.monotonic())))
+                    if newer is not None:
+                        break
+                if (newer is None and not self._stop.is_set()
+                        and not self._steer_pending()):
                     newer = buffer.get_latest(timeout=0.1)
                 if newer is None:
+                    if self._stop.is_set() or self._steer_pending():
+                        continue
                     result.stopped_by = "no-frame"
                     self._event(result, "error", "frame stream ended")
                     break
