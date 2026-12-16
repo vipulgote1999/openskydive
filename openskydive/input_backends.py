@@ -94,6 +94,29 @@ def _gtk_launch(app) -> None:
         f"gtk-launch: no such application {app!r} (tried {candidates})")
 
 
+_KEY_ALIASES = {
+    "tab": "Tab", "enter": "Return", "return": "Return",
+    "escape": "Escape", "esc": "Escape", "home": "Home", "end": "End",
+    "pageup": "Prior", "pagedown": "Next", "space": "space",
+    "backspace": "BackSpace", "delete": "Delete",
+    "left": "Left", "right": "Right", "up": "Up", "down": "Down",
+}
+
+
+def _normalize_key(name) -> str:
+    """Canonical X11 keysym for a model-supplied key name: known
+    names map case-insensitively (TAB->Tab, ENTER->Return — the
+    uppercase forms silently no-op in xdotool and mangled live
+    spreadsheet entry); F-keys uppercased; single chars pass through."""
+    s = str(name)
+    low = s.lower()
+    if low in _KEY_ALIASES:
+        return _KEY_ALIASES[low]
+    if len(low) == 2 and low[0] == "f" and low[1].isdigit():
+        return low.upper()
+    return s
+
+
 class SyntheticInputBackend:
     """Simulated desktop: records actions, tracks a pointer, can be 'taken over'."""
 
@@ -174,7 +197,7 @@ class X11InputBackend:
     def type_text(self, text):
         _run(["xdotool", "type", "--clearmodifiers", "--", text])
     def press_key(self, keys):
-        _run(["xdotool", "key", "+".join(str(k) for k in keys)])
+        _run(["xdotool", "key", "+".join(_normalize_key(k) for k in keys)])
     def _visible_window_ids(self) -> list[str]:
         try:
             r = subprocess.run(["xdotool", "search", "--onlyvisible", "."],
