@@ -1,0 +1,356 @@
+"""Instant commands: a small conservative English grammar matched before
+any model call (inspired by Freefall's instant.py, reimplemented for
+OpenSkydive's action model).
+
+Examples:
+    scroll down 4          -> scroll down 4 notches
+    scroll down a page     -> scroll down 7 notches
+    next tab / zoom in     -> key ctrl+Tab / ctrl+=
+    press ctrl+l           -> key ctrl+l
+    type "hello world"     -> type hello world
+    open Calculator        -> open_app Calculator
+    click / double click   -> click at the current pointer
+    again / a little more  -> repeat the last scroll within 15 seconds
+
+Anything that looks like a task ("open the settings and turn on dark
+mode", "type a reply to Anna") returns None and goes to the planner.
+The actions still pass through the session's safety guard, execution
+mode and input backend exactly like planned actions.
+"""
+from __future__ import annotations
+
+import math
+import re
+from dataclasses import dataclass
+
+from .actions import Action
+
+REPEAT_WINDOW_S = 15.0
+DEFAULT_NOTCHES = 3
+MAX_NOTCHES = 30
+PAGE_NOTCHES = 7
+MAX_PAGES = 10
+MAX_TYPE_CHARS = 1000
+MAX_OPEN_CHARS = 60
+MAX_KEYS = 5
+PLATFORM = "linux"
+
+_TASKY = re.compile(
+    r"\b(and|then|in|into|on|onto|to|with|for|from|at|about|after|before|until|so|that|which|if)\b|[,;:!?]",
+    re.I,
+)
+_ARTICLE = re.compile(r"^(a|an|the|my|some|this|that|new)\b", re.I)
+_OPEN_NAME = re.compile(r"^[\w .'&+~/-]+$")
+_POLITE = re.compile(
+    r"^(?:please\s+|hey\s+skydive[,\s]+|skydive[,\s]+|can you\s+|could you\s+)+", re.I
+)
+_PLEASE_SUFFIX = re.compile(r"\splease[.!]*$", re.I)
+_SCROLL = re.compile(
+    r"^scroll\s+(up|down)(?:\s+(?:by\s+)?(\d{1,3})(?:\s+(?:times|notches|steps|lines))?"
+    r"|\s+(a\s+(?:little\s+)?bit|a\s+little|a\s+lot|more))?$",
+    re.I,
+)
+_NUM = {"a": 1, "an": 1, "one": 1, "two": 2, "three": 3, "four": 4, "five": 5}
+_PAGE_SCROLL = re.compile(
+    r"^(?:scroll|go|move)\s+(up|down)\s+(?:by\s+)?"
+    r"(?:(half)\s+(?:a\s+|of\s+a\s+)?|(a|an|one|two|three|four|five|\d{1,2})\s+"
+    r"(?:full\s+|whole\s+|entire\s+)?)(?:page|screen)s?$",
+    re.I,
+)
+_PAGE_KEY = re.compile(r"^page\s+(up|down)$", re.I)
+_ANOTHER_PAGE = re.compile(
+    r"^(?:another|one\s+more|next)\s+(?:full\s+)?(?:page|screen)$", re.I
+)
+_TAB = re.compile(
+    r"^(?:(?:go|switch)\s+to\s+)?(?:the\s+)?(next|previous|prev)\s+tab$", re.I
+)
+_ZOOM = re.compile(r"^zoom\s+(in|out)$", re.I)
+_CLICK = re.compile(
+    r"^(?:(double|right)[\s-]+)?click(?:\s+(?:here|there|it|that))?$", re.I
+)
+_REPEAT = re.compile(
+    r"^(?:(again|once\s+more|one\s+more\s+time|keep\s+going|keep\s+scrolling|scroll\s+more|more)"
+    r"|((?:a\s+)?(?:little|tiny|bit|wee)(?:\s+bit)?\s+more))$",
+    re.I,
+)
+
+_MODIFIERS = {
+    "cmd": "super",
+    "command": "super",
+    "meta": "super",
+    "super": "super",
+    "win": "super",
+    "windows": "super",
+    "ctrl": "ctrl",
+    "control": "ctrl",
+    "alt": "alt",
+    "option": "alt",
+    "opt": "alt",
+    "shift": "shift",
+}
+_KEY_NAMES = {
+    "enter": "Return",
+    "return": "Return",
+    "esc": "Escape",
+    "escape": "Escape",
+    "tab": "Tab",
+    "space": "space",
+    "spacebar": "space",
+    "backspace": "BackSpace",
+    "delete": "Delete",
+    "del": "Delete",
+    "insert": "Insert",
+    "home": "Home",
+    "end": "End",
+    "pageup": "Prior",
+    "pagedown": "Next",
+    "up": "Up",
+    "down": "Down",
+    "left": "Left",
+    "right": "Right",
+}
+_KEY_TOKEN = re.compile(r"^[A-Za-z0-9_=\-\[\]\\/;',.]+$")
+
+
+@dataclass(frozen=True)
+class Intent:
+    kind: str  # scroll | press | click | type | open | repeat
+    text: str = ""
+    keys: tuple[str, ...] = ()
+    direction: str = "down"
+    amount: int = DEFAULT_NOTCHES
+    button: str = "left"
+    count: int = 1
+    scale: float = 1.0
+
+
+def _quoted(s: str) -> str | None:
+    s = s.strip()
+    if len(s) >= 2 and s[0] == s[-1] and s[0] in "\"'“":
+        return s[1:-1]
+    if len(s) >= 2 and s[0] == "“" and s[-1] == "”":
+        return s[1:-1]
+    return None
+
+
+def _normalize_key(token: str) -> str | None:
+    low = token.lower()
+    if low in _MODIFIERS:
+        return _MODIFIERS[low]
+    if low in _KEY_NAMES:
+        return _KEY_NAMES[low]
+    if len(low) == 2 and low[0] == "f" and low[1].isdigit():
+        return low.upper()
+    if len(token) == 1 and token.isalnum():
+        return low
+    return token if _KEY_TOKEN.match(token) else None
+
+
+def _parse_chord(rest: str, platform: str) -> tuple[str, ...] | None:
+    chord = re.sub(r"^(?:the\s+)", "", rest.strip(), flags=re.I)
+    chord = re.sub(r"\s+(?:key|keys)$", "", chord, flags=re.I).strip()
+    if not chord:
+        return None
+    words = chord.replace("+", " ").split()
+    if not words or len(words) > MAX_KEYS:
+        return None
+    keys = []
+    for word in words:
+        key = _normalize_key(word)
+        if key is None:
+            return None
+        keys.append(key)
+    if platform == "macos":
+        keys = ["super" if k == "super" else k for k in keys]
+    return tuple(keys)
+
+
+def match(
+    text: str,
+    *,
+    last_scroll: tuple[float, str, int] | None = None,
+    now: float | None = None,
+    platform: str = PLATFORM,
+    app: str | None = None,
+) -> Intent | None:
+    """Match an instant command. Returns None when the text should go to
+    the planner. `last_scroll` is (time, direction, amount) of the last
+    scroll in this session, used by "again" / "a little more"."""
+    if not isinstance(text, str):
+        return None
+    raw = text.strip()
+    if not raw or "\n" in raw or "\r" in raw or len(raw) > 400:
+        return None
+    request = _POLITE.sub("", raw)
+    m = _PLEASE_SUFFIX.search(request)
+    if m:
+        request = request[: m.start()].rstrip().removesuffix(",")
+    s = request.replace("’", "'").rstrip(" .!").strip()
+    if not s:
+        return None
+    low = s.lower()
+
+    # type: quoted text is always literal; unquoted must not read like a task.
+    if low.startswith("type ") or low.startswith("type\t"):
+        rest = re.sub(r"^type\s+", "", s, flags=re.I).strip()
+        if not rest:
+            return None
+        q = _quoted(rest)
+        if q is not None:
+            body = q
+        else:
+            if _ARTICLE.match(rest) or _TASKY.search(rest):
+                return None
+            body = rest
+        if (not body or len(body) > MAX_TYPE_CHARS or "\n" in body
+                or "\r" in body or not body.isprintable()):
+            return None
+        return Intent("type", text=body)
+
+    # open app: open <name> [app|application] / open the <name>
+    m_open = re.fullmatch(r"open\s+(.+)", s, re.I)
+    if m_open:
+        rest = m_open.group(1).strip()
+        q = _quoted(rest)
+        name = (q if q is not None else rest).strip()
+        name = re.sub(r"^(the|my)\s+", "", name, flags=re.I).strip()
+        name = re.sub(r"\s+(app|application)$", "", name, flags=re.I).strip()
+        if (
+            not name
+            or len(name) > MAX_OPEN_CHARS
+            or len(name.split()) > 4
+            or not _OPEN_NAME.match(name)
+            or _ARTICLE.match(name)
+            or _TASKY.search(name)
+            or re.search(r"\b(folder|directory|file|page|tab|window|url|website|link)\b", name, re.I)
+            or name.lower() in {"it", "this", "that", "up"}
+        ):
+            return None
+        return Intent("open", text=name)
+
+    m = _SCROLL.match(low)
+    if m:
+        direction = "down" if m.group(1) == "down" else "up"
+        notches = DEFAULT_NOTCHES
+        if m.group(2):
+            notches = int(m.group(2))
+            if not 1 <= notches <= MAX_NOTCHES:
+                return None
+        elif m.group(3):
+            word = m.group(3)
+            notches = 8 if "lot" in word else DEFAULT_NOTCHES if word == "more" else 1
+        return Intent("scroll", direction=direction, amount=notches)
+
+    m = _PAGE_SCROLL.match(low)
+    if m:
+        direction = "down" if m.group(1) == "down" else "up"
+        if m.group(2):
+            pages = 0.5
+        else:
+            pages = float(_NUM.get(m.group(3).lower()) or int(m.group(3)))
+            if not 1 <= pages <= MAX_PAGES:
+                return None
+        return Intent("scroll", direction=direction,
+                      amount=max(1, int(round(pages * PAGE_NOTCHES))))
+
+    m = _PAGE_KEY.match(low)
+    if m:
+        return Intent("scroll", direction="down" if m.group(1) == "down" else "up",
+                      amount=PAGE_NOTCHES)
+
+    if _ANOTHER_PAGE.match(low):
+        if last_scroll is not None and now is not None:
+            t, direction, amount = last_scroll
+            if 0 <= now - t <= REPEAT_WINDOW_S and amount > 0:
+                return Intent("repeat", direction=direction, amount=amount)
+        return Intent("scroll", direction="down", amount=PAGE_NOTCHES)
+
+    m = _TAB.match(low)
+    if m:
+        mod = "super" if platform == "macos" else "ctrl"
+        keys = (mod, "Tab") if m.group(1).lower() == "next" else (mod, "shift", "Tab")
+        return Intent("press", keys=keys)
+
+    m = _ZOOM.match(low)
+    if m:
+        mod = "super" if platform == "macos" else "ctrl"
+        return Intent("press", keys=(mod, "=" if m.group(1).lower() == "in" else "-"))
+
+    if low.startswith("press ") or low.startswith("press\t"):
+        rest = re.sub(r"^press\s+", "", s, flags=re.I).strip()
+        keys = _parse_chord(rest, platform)
+        if keys is None:
+            return None
+        return Intent("press", keys=keys)
+
+    m = _CLICK.match(low)
+    if m:
+        modifier = (m.group(1) or "").lower()
+        if modifier == "double":
+            return Intent("click", count=2)
+        if modifier == "right":
+            return Intent("click", button="right")
+        return Intent("click")
+
+    m = _REPEAT.match(low)
+    if m and last_scroll is not None and now is not None:
+        t, direction, amount = last_scroll
+        if 0 <= now - t <= REPEAT_WINDOW_S and amount > 0:
+            scale = 0.5 if m.group(2) else 1.0
+            return Intent("repeat", direction=direction, amount=amount, scale=scale)
+    return None
+
+
+def plan(intent: Intent, width: int, height: int,
+         pointer: tuple[int, int] | None = None) -> list[Action]:
+    """Turn a matched Intent into OpenSkydive Actions, or [] when it
+    cannot be executed on this frame (e.g. click without a pointer)."""
+    if width <= 0 or height <= 0:
+        return []
+    source = "instant"
+    if intent.kind == "scroll":
+        amount = max(1, min(MAX_NOTCHES * 2, int(intent.amount)))
+        return [Action("scroll", {"direction": intent.direction, "amount": amount}, source)]
+    if intent.kind == "repeat":
+        amount = max(1, int(round(intent.amount * intent.scale)))
+        return [Action("scroll", {"direction": intent.direction, "amount": amount}, source)]
+    if intent.kind == "press":
+        if not intent.keys:
+            return []
+        return [Action("key", {"keys": list(intent.keys)}, source)]
+    if intent.kind == "type":
+        return [Action("type", {"text": intent.text}, source)]
+    if intent.kind == "open":
+        return [Action("open_app", {"app": intent.text}, source)]
+    if intent.kind == "click":
+        if pointer is None:
+            return []
+        x, y = int(pointer[0]), int(pointer[1])
+        if not (0 <= x < width and 0 <= y < height):
+            return []
+        if intent.count >= 2:
+            return [Action("double_click", {"x": x, "y": y}, source)]
+        if intent.button == "right":
+            return [Action("right_click", {"x": x, "y": y}, source)]
+        return [Action("click", {"x": x, "y": y}, source)]
+    return []
+
+
+def instant_actions(
+    text: str,
+    *,
+    width: int,
+    height: int,
+    pointer: tuple[int, int] | None = None,
+    last_scroll: tuple[float, str, int] | None = None,
+    now: float | None = None,
+    platform: str = PLATFORM,
+    app: str | None = None,
+) -> tuple[list[Action], Intent] | None:
+    intent = match(text, last_scroll=last_scroll, now=now, platform=platform, app=app)
+    if intent is None:
+        return None
+    actions = plan(intent, width, height, pointer)
+    if not actions:
+        return None
+    return actions, intent
