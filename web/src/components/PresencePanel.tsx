@@ -1,28 +1,40 @@
 import { useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import type { SessionState, Turn } from "../types";
 import {
-  CONTROL_MODES,
+  cursorPhase,
   formatElapsed,
   modelShort,
   modelTone,
   orbMode,
+  plannerProviderLabel,
+  sttShort,
+  voicePanelState,
 } from "../format";
 import { useNow } from "../hooks/useNow";
-import { SquareIcon } from "../icons";
-import bloom from "../assets/bloom.png";
+import { AlertIcon, CheckIcon, MicIcon, PauseIcon, SquareIcon } from "../icons";
 
 interface Props {
   state: SessionState;
   turns: Turn[];
   onSpeedChange: (value: number) => void;
-  onModeChange: (mode: string) => void;
   onStop: () => void;
+  onToggleListen: (enabled?: boolean) => void;
+  onOpenSettings: () => void;
 }
 
 const WAVE_BARS = [0, 1, 2, 3, 4, 5, 6];
 
-export function PresencePanel({ state, turns, onSpeedChange, onModeChange, onStop }: Props) {
+export function PresencePanel({
+  state,
+  turns,
+  onSpeedChange,
+  onStop,
+  onToggleListen,
+  onOpenSettings,
+}: Props) {
+  const voice = voicePanelState(state);
   const orb = useMemo(() => orbMode(state, turns), [state, turns]);
+  const phase = useMemo(() => cursorPhase(state, turns), [state, turns]);
   const active = state.running || state.listening || state.sessionState === "paused-by-user";
   const now = useNow(active);
   const [speedDraft, setSpeedDraft] = useState(state.speed);
@@ -83,65 +95,94 @@ export function PresencePanel({ state, turns, onSpeedChange, onModeChange, onSto
     : 0;
 
   const level = state.listeningLevel;
-  const waveStyle = {
-    "--level": Math.max(0.16, Math.min(1, level ?? 0.2)),
-  } as CSSProperties;
+  const levelValue = Math.max(0.16, Math.min(1, level ?? 0.2));
+  const presenceStyle = { "--level": levelValue } as CSSProperties;
+  const waveStyle = { "--level": levelValue } as CSSProperties;
 
   const fillPct = ((speedDraft - 0.1) / 9.9) * 100;
 
   return (
-    <section className={`presence presence--${orb.mode}`} aria-label="Agent presence and controls">
+    <section
+      className={`presence presence--${orb.mode} presence--phase-${phase.phase}`}
+      data-phase={phase.phase}
+      aria-label="Agent presence and controls"
+      style={presenceStyle}
+    >
       <div className="presence__top">
         <span className="eyebrow">
           <span className="eyebrow__dot" aria-hidden="true" />
           Presence
         </span>
-        <div
-          className="modeSwitch"
-          role="group"
-          aria-label="Control mode"
-          title={state.running ? "Stop the task before switching mode" : undefined}
+        <span
+          className={`phaseBadge phaseBadge--${phase.phase}`}
+          title={phase.detail}
         >
-          {CONTROL_MODES.map((m) => (
-            <button
-              key={m.id}
-              type="button"
-              className={`modeBtn ${state.mode === m.id ? "modeBtn--active" : ""}`}
-              data-mode={m.id}
-              aria-pressed={state.mode === m.id}
-              disabled={state.running && state.mode !== m.id}
-              title={m.hint}
-              onClick={() => onModeChange(m.id)}
-            >
-              {m.label}
-            </button>
-          ))}
-        </div>
+          <span className="phaseBadge__dot" aria-hidden="true" />
+          <span className="phaseBadge__label">{phase.label}</span>
+          <span className="phaseBadge__caption">{orb.caption}</span>
+        </span>
       </div>
 
       <div className="orbStage">
         <div className="orb" aria-hidden="true">
-          <div className="orb__halo" />
-          <div className="orb__aurora orb__aurora--a" />
-          <div className="orb__aurora orb__aurora--b" />
-          <svg className="orb__rings" viewBox="0 0 360 360">
-            <circle className="orbRing orbRing--outer" cx="180" cy="180" r="168" />
-            <circle className="orbRing orbRing--dash" cx="180" cy="180" r="146" />
-            <circle className="orbRing orbRing--fine" cx="180" cy="180" r="118" />
-            <g className="orb__orbit">
-              <circle cx="180" cy="32" r="3.2" />
-              <circle cx="328" cy="180" r="2" />
-              <circle cx="32" cy="180" r="2.4" />
-              <circle cx="180" cy="328" r="2" />
-            </g>
-          </svg>
+          <span className="orb__ring orb__ring--one" />
+          <span className="orb__ring orb__ring--two" />
+          <span className="orb__ring orb__ring--three" />
+          <span className="orb__shimmer" />
           <div className="orb__core">
-            <img className="orb__bloom" src={bloom} alt="" draggable={false} />
-            <span className="orb__glint" />
+            <svg className="orb__mark" viewBox="0 0 160 160" fill="none">
+              <defs>
+                <linearGradient
+                  id="presenceDrop"
+                  x1="30"
+                  y1="18"
+                  x2="130"
+                  y2="142"
+                  gradientUnits="userSpaceOnUse"
+                >
+                  <stop offset="0" stopColor="#ffa172" />
+                  <stop offset="0.55" stopColor="#ff6233" />
+                  <stop offset="1" stopColor="#e34a1c" />
+                </linearGradient>
+              </defs>
+              <path
+                className="orb__drop"
+                d="M80 17c0 0 44 44 44 75 0 25-20 44-44 44s-44-19-44-44c0-31 44-75 44-75Z"
+                fill="url(#presenceDrop)"
+              />
+              <path
+                className="orb__gloss"
+                d="M58 83c2-16 11-30 23-43-6 15-6 28-1 40-9 2-17 8-21 17-3-5-1-10-1-14Z"
+                fill="#fff"
+                opacity="0.3"
+              />
+              <path
+                className="orb__cursor"
+                d="M79 75l38 15.6-15.8 4.9 9.4 17.5-9.2 4.3-9.5-18.6-12.4 10.4L79 75Z"
+                fill="#fff"
+              />
+            </svg>
+            {phase.phase === "done" && (
+              <span className="orb__badge orb__badge--done">
+                <CheckIcon size={15} />
+              </span>
+            )}
+            {phase.phase === "paused" && (
+              <span className="orb__badge orb__badge--paused">
+                <PauseIcon size={13} />
+              </span>
+            )}
+            {phase.phase === "error" && (
+              <span className="orb__badge orb__badge--error">
+                <AlertIcon size={13} />
+              </span>
+            )}
           </div>
-          <span className="orb__satellite orb__satellite--a" />
-          <span className="orb__satellite orb__satellite--b" />
-          <span className="orb__satellite orb__satellite--c" />
+          <span className="orb__orbit">
+            <i />
+          </span>
+          <span className="orb__spark orb__spark--a" />
+          <span className="orb__spark orb__spark--b" />
         </div>
       </div>
 
@@ -150,38 +191,105 @@ export function PresencePanel({ state, turns, onSpeedChange, onModeChange, onSto
         <p className="presence__sub">{orb.subtitle}</p>
       </div>
 
-      <div className={`voice ${state.listening ? "voice--live" : ""}`}>
-        <div className="waveform" style={waveStyle} aria-hidden="true">
-          {WAVE_BARS.map((i) => (
-            <span key={i} style={{ "--bar": i, "--delay": `${i * 70}ms` } as CSSProperties} />
-          ))}
+      <div
+        className={`voice ${state.listening ? "voice--live" : ""} ${state.listeningActive ? "voice--active" : ""} ${voice.unavailable ? "voice--unavailable" : ""}`}
+      >
+        <div className="voice__main">
+          <div className="voice__meter">
+            <div className="waveform" style={waveStyle} aria-hidden="true">
+              {WAVE_BARS.map((i) => (
+                <span key={i} style={{ "--bar": i, "--delay": `${i * 70}ms` } as CSSProperties} />
+              ))}
+            </div>
+            <div className="voice__text">
+              <span className="voice__state" title={state.speechInput}>
+                {voice.label}
+              </span>
+              <span className="voice__hint" title={state.speechInput}>
+                {voice.unavailable ? state.speechInput : voice.hint}
+              </span>
+              <span className="voice__meta">
+                <span
+                  className="voice__backend"
+                  title={`${state.speechInput}${state.speechOutput ? ` · ${state.speechOutput}` : ""}`}
+                >
+                  STT: {state.speechInputAvailable ? `${sttShort(state)} · ${state.speechInput}` : state.speechInput}
+                  {state.sttRecorder ? ` · mic ${state.sttRecorder}` : ""}
+                </span>
+                <span className={`voice__sttState voice__sttState--${state.sttState || "idle"}`}>
+                  {state.sttState || "idle"}
+                </span>
+              </span>
+            </div>
+          </div>
+          <div className="voice__control">
+            <button
+              type="button"
+              className={`voice__btn ${state.listeningActive ? "voice__btn--active" : ""}`}
+              aria-pressed={state.listeningActive}
+              aria-label={state.listeningActive ? "Stop listening" : "Listen"}
+              disabled={!state.speechInputAvailable}
+              title={
+                !state.speechInputAvailable
+                  ? (state.speechInput || "Voice unavailable — configure STT in Settings")
+                  : state.listeningActive
+                    ? `Stop listening (${state.listenMode === "ptt" ? "Ctrl+Space push-to-talk" : "Ctrl+Space"})\n${state.speechInput}`
+                    : `Start listening (Ctrl+Space)\n${state.speechInput}`
+              }
+              onClick={() => onToggleListen(!state.listeningActive)}
+            >
+              <span className="voice__rings" aria-hidden="true">
+                <i />
+                <i />
+                <i />
+              </span>
+              <MicIcon size={14} />
+              <span>{state.listeningActive ? "Stop listening" : "Listen"}</span>
+            </button>
+            <span className="voice__keys" aria-hidden="true">
+              <kbd>Ctrl</kbd>
+              <span>+</span>
+              <kbd>Space</kbd>
+            </span>
+          </div>
         </div>
-        <div className="voice__text">
-          <span className="voice__state">
-            {state.listening
-              ? state.listeningActive
-                ? "Listening — persistent"
-                : "Listening now"
-              : "Voice ready"}
+        {(state.listening || state.listeningActive) && (
+          <span className="voice__liveHint">
+            <span className="voice__liveDot" aria-hidden="true" />
+            {state.listenMode === "ptt"
+              ? "Push-to-talk active — rings follow your voice"
+              : "Rings follow your voice"}
           </span>
-          <span className="voice__hint">
-            <kbd>Ctrl</kbd> <kbd>Space</kbd> to {state.listening ? "close" : "open"}
-          </span>
-        </div>
+        )}
       </div>
+      {voice.unavailable && (
+        <button type="button" className="voiceSetupLink" onClick={onOpenSettings}>
+          Voice unavailable — open Settings to configure STT / mic
+        </button>
+      )}
 
       <div className="metrics" aria-label="Live session metrics">
         <div className="metric">
-          <span className="metric__label">Model</span>
-          <span className={`metric__value tone-${modelTone(state.modelKind)}`}>{modelShort(state)}</span>
+          <span className="metric__label">Planner model</span>
+          <span
+            className={`metric__value tone-${state.isMock ? "warn" : modelTone(state.modelKind)}`}
+            title={`${plannerProviderLabel(state)}${state.model ? ` · ${state.model}` : ""}${state.modelStatus ? ` · ${state.modelStatus}` : ""}`}
+          >
+            {modelShort(state)}
+          </span>
+          <span className="metric__note">
+            {state.isMock ? "Mock planner" : plannerProviderLabel(state)}
+          </span>
         </div>
         <div className="metric">
           <span className="metric__label">Actions</span>
           <span className="metric__value">{focusTurn ? actionCount : "—"}</span>
+          <span className="metric__note">{focusTurn ? (focusTurn.status === "running" ? "in progress" : "this turn") : "no turns yet"}</span>
         </div>
         <div className="metric">
           <span className="metric__label">Elapsed</span>
           <span className="metric__value metric__value--mono">{elapsed}</span>
+          <span className="metric__note">{focusTurn?.status === "running" ? "live" : "last turn"}</span>
         </div>
       </div>
 
