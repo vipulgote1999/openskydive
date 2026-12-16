@@ -57,5 +57,27 @@ class TestBenchmark(unittest.TestCase):
         self.assertIn("ALL PASS: True", text)
 
 
+    def test_format_live_x11_session_report(self):
+        from openskydive.benchmark import format_live_x11_session_report
+        text = format_live_x11_session_report({
+            "mode": "live-x11-session", "passed": True, "elapsed_s": 1.25,
+            "step_median_ms": 30.0, "frames_consumed": 2,
+            "executed": ["type text='x\\n'"]})
+        self.assertIn("PASS x11-session-loop", text)
+        self.assertIn("ALL PASS: True", text)
+
+    def test_live_x11_session_requires_display(self):
+        import os
+        from openskydive.benchmark import run_live_x11_session_benchmark
+        from openskydive.frames import BackendUnavailable
+        saved = os.environ.pop("DISPLAY", None)
+        try:
+            with self.assertRaises(BackendUnavailable):
+                run_live_x11_session_benchmark()
+        finally:
+            if saved is not None:
+                os.environ["DISPLAY"] = saved
+
+
 if __name__ == "__main__":
     unittest.main()

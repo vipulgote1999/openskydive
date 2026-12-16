@@ -314,6 +314,61 @@ def run_live_session_benchmark() -> dict:
             foot.terminate()
 
 
+def run_live_x11_session_benchmark() -> dict:
+    """Live AgentSession latency over the X11 path (xlib capture ->
+    xdotool type into xterm -> re-perceive). Needs DISPLAY with
+    xdotool + xterm; raises BackendUnavailable otherwise."""
+    import os
+    import subprocess
+    import tempfile
+
+    from .frames import resolve_frame_source
+    from .input_backends import resolve_input_backend
+    from .providers import MockProvider
+    from .safety import SafetyGuard
+    from .session import AgentSession, SessionConfig
+
+    frame_src, _ = resolve_frame_source("x11")
+    backend, _ = resolve_input_backend("x11")
+    with tempfile.TemporaryDirectory() as d:
+        proof = os.path.join(d, "proof.txt")
+        term = subprocess.Popen(["xterm", "-geometry", "80x24+50+50"])
+        session = AgentSession(
+            frame_src, backend, MockProvider(),
+            guard=SafetyGuard(), overlay=None,
+            config=SessionConfig(fps=1, frame_wait_timeout=2.0,
+                                 first_frame_timeout=10.0))
+        try:
+            time.sleep(3.0)
+            t0 = time.perf_counter()
+            result = session.run_instruction(f"type echo x11-bench > {proof}")
+            elapsed = time.perf_counter() - t0
+            deadline = time.time() + 8
+            while time.time() < deadline and not os.path.exists(proof):
+                time.sleep(0.25)
+            ok = (os.path.exists(proof)
+                  and open(proof).read().strip() == "x11-bench")
+            return {"mode": "live-x11-session",
+                    "passed": bool(ok and result.executed),
+                    "elapsed_s": round(elapsed, 3),
+                    "step_median_ms": _step_median_ms(result),
+                    "frames_consumed": result.frames_consumed,
+                    "executed": result.executed}
+        finally:
+            term.terminate()
+
+
+def format_live_x11_session_report(report: dict) -> str:
+    verdict = "PASS" if report["passed"] else "FAIL"
+    return "\n".join([
+        f"OpenSkydive LIVE X11 session benchmark ({report['mode']})",
+        f"{verdict} x11-session-loop: elapsed={report['elapsed_s']}s "
+        f"step_median={report['step_median_ms']}ms "
+        f"frames={report['frames_consumed']} executed={report['executed']}",
+        f"ALL PASS: {report['passed']}",
+    ])
+
+
 def format_live_session_report(report: dict) -> str:
     verdict = "PASS" if report["passed"] else "FAIL"
     return "\n".join([

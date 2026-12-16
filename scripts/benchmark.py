@@ -14,9 +14,10 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from openskydive.benchmark import (
-    format_live_report, format_live_session_report, format_report,
-    run_benchmark, run_live_benchmark, run_live_session_benchmark,
-    run_live_wayland_benchmark,
+    format_live_report, format_live_session_report,
+    format_live_x11_session_report, format_report, run_benchmark,
+    run_live_benchmark, run_live_session_benchmark,
+    run_live_wayland_benchmark, run_live_x11_session_benchmark,
 )
 from openskydive.frames import BackendUnavailable
 
@@ -27,9 +28,19 @@ def main() -> int:
                         help="run real X11 desktop tasks (DISPLAY + xdotool/scrot/xterm)")
     parser.add_argument("--live-wayland", action="store_true",
                         help="run real Wayland tasks (WAYLAND_DISPLAY + grim/wtype/foot)")
+    parser.add_argument("--live-x11-session", action="store_true",
+                        help="run live X11 AgentSession loop (DISPLAY + xdotool + xterm)")
     parser.add_argument("--live-session", action="store_true",
                         help="run live portal AgentSession loop (full sway/portal stack)")
     args = parser.parse_args()
+    if args.live_x11_session:
+        try:
+            report = run_live_x11_session_benchmark()
+        except BackendUnavailable as exc:
+            print(f"live X11 session benchmark unavailable: {exc}")
+            return 2
+        print(format_live_x11_session_report(report))
+        return 0 if report["passed"] else 1
     if args.live_session:
         try:
             report = run_live_session_benchmark()
