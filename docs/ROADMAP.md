@@ -402,6 +402,13 @@ character trigrams, so unseen variants of seed words (e.g.
 'backups' vs 'backup') inherit risk signal. Still a tiny
 seed-trained toy model — production ML remains not-done (F11).
 
+## Loop 43 — dexter bridge latency in benchmark (done, ongoing cycle)
+
+The local benchmark now also measures median Dexter bridge
+`plan()` latency over the shipped simulated-bridge subprocess
+(cmd transport), completing the provider-latency matrix alongside
+fixture HTTP and live session modes. Recorded in BENCHMARKS.
+
 ## Permanently out of scope (unchanged)
 
 macOS/Windows, proprietary OpenAI code/models/benchmark claims,

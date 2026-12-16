@@ -468,3 +468,19 @@ OpenSkydive LIVE X11 session benchmark (live-x11-session)
 PASS x11-session-loop: elapsed=2.971s step_median=2757.68ms frames=2 executed=["type text='echo x11-bench > /data/data/com.termux/files/usr/tmp/tmp74k97dm9/proof.txt\\n'"]
 ALL PASS: True
 ```
+
+## Loop 43 dexter bridge latency (recorded)
+
+Local benchmark run (fixture HTTP + dexter bridge subprocess plan latency):
+
+```
+OpenSkydive local benchmark (synthetic desktop, mock planner)
+frame grab median: 0.284 ms (20 reps, 320x200)
+fixture HTTP plan median: 47.421 ms (localhost mock_openai_server, real socket)
+dexter bridge plan median: 436.005 ms (simulated bridge subprocess)
+PASS open-and-type: elapsed=0.406s step_median=198.25ms frames=3 executed=["open_app app='editor'", "type text='hello\\n'"]
+PASS click-coords: elapsed=0.138s step_median=67.07ms frames=3 executed=['move x=42 y=77', 'click x=42 y=77']
+PASS circle-and-type: elapsed=0.074s step_median=34.77ms frames=3 executed=["annotate label='here' radius=28 x=160 y=100", "type text='hello\\n'"]
+PASS risky-denied: elapsed=0.035s step_median=31.79ms frames=2 executed=[] denied=["send_message text='hello from benchmark'"]
+ALL PASS: True
+```
