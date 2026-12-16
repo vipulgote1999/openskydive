@@ -1,0 +1,629 @@
+"""Continuous task-completion verification (inspired by Freefall's
+``verify_done`` / ``step_done`` loop).
+
+Planners can claim a task is done even when the screen shows otherwise.  A
+:class:`Verifier` gives the session loop an explicit, typed answer to "did
+the requested result actually happen?" before accepting that claim.
+
+Two synchronous backends are provided:
+
+- :class:`HeuristicVerifier` is offline and conservative.  It can only look
+  at action history / event metadata, *not* at the screenshot, so a positive
+  result means "actions ran and the planner reported done", not "the screen
+  proves it".  Use it as a cheap fallback or in tests.
+- :class:`OpenAICompatibleVerifier` sends the instruction, recent action
+  history, optional planner-done context and the latest screenshot to any
+  OpenAI-compatible chat completions endpoint and asks for a strict JSON
+  verdict.  It does not trust "planner done" on its own.
+
+The session loop is synchronous; ``verify`` is therefore synchronous too.
+Only the standard library is required (Pillow is never imported here).
+"""
+
+from __future__ import annotations
+
+import base64
+import json
+import math
+import os
+import re
+import time
+import urllib.request
+from dataclasses import dataclass
+from typing import Any, Callable, Protocol
+
+from .frames import frame_png
+from .redact import redact
+
+__all__ = [
+    "HeuristicVerifier",
+    "OpenAICompatibleVerifier",
+    "VerificationError",
+    "VerificationResult",
+    "Verifier",
+    "parse_verifier_reply",
+    "resolve_verifier",
+]
+
+
+class VerificationError(ValueError):
+    """A verifier failed to produce a usable, valid verdict."""
+
+
+@dataclass
+class VerificationResult:
+    verified: bool
+    reason: str = ""
+    confidence: float | None = None
+    backend: str = ""
+    latency_ms: float = 0.0
+
+
+class Verifier(Protocol):
+    """Synchronous task-completion verifier interface."""
+
+    name: str
+
+    def verify(
+        self,
+        instruction: str,
+        frame: Any = None,
+        history: list[str] | None = None,
+        result_events: list[Any] | None = None,
+        attempts: int = 1,
+    ) -> VerificationResult:
+        ...
+
+
+# ---------------------------------------------------------------------------
+# Offline heuristic verifier
+
+FAILURE_EVENT_KINDS = frozenset(
+    {
+        "action-failed",
+        "blocked",
+        "guide-refused",
+        "provider-error",
+        "deadline",
+        "repeat-limit",
+        "no-frame",
+        # Related failures the session loop also emits.
+        "error",
+        "provider-timeout",
+        "denied-risky",
+        "max-steps",
+        "usage-limit",
+        # A dry-run preview sends no desktop input and is never evidence
+        # that the requested task actually completed.
+        "dry-run",
+    }
+)
+_ACTION_EVENT_KINDS = frozenset({"executed"})
+# Events the LLM verifier should see as preview/failure context rather than
+# mistaking them for successful executed actions.
+_CONTEXT_EVENT_KINDS = FAILURE_EVENT_KINDS | frozenset(
+    {"verify-error", "unverified", "denied"}
+)
+
+_FAILURE_HISTORY_RE = re.compile(
+    r"\b("
+    r"action-failed|blocked|guide-refused|provider-error|deadline|"
+    r"repeat-limit|no-frame|failed|failure|error|refused|denied"
+    r")\b",
+    re.I,
+)
+
+
+def _event_kind(event: Any) -> str:
+    if isinstance(event, dict):
+        kind = event.get("kind", "")
+    else:
+        kind = getattr(event, "kind", "")
+    return str(kind).strip().lower() if kind is not None else ""
+
+
+def _event_text(event: Any) -> str:
+    if isinstance(event, dict):
+        text = event.get("text", "")
+    else:
+        text = getattr(event, "text", "")
+    return str(text).strip() if text is not None else ""
+
+
+def _event_action(event: Any) -> str:
+    if isinstance(event, dict):
+        action = event.get("action", "")
+    else:
+        action = getattr(event, "action", "")
+    return str(action).strip() if action is not None else ""
+
+
+def _failure_reason(event: Any, kind: str) -> str:
+    text = _event_text(event)
+    return f"{kind}: {text}" if text else kind
+
+
+class HeuristicVerifier:
+    """Conservative offline verifier over event metadata and action history.
+
+    Limitations: this backend never inspects ``frame`` (it cannot see the
+    screen).  It can only reject obvious failures and accept when the
+    session recorded actions plus an explicit ``planner-done`` event.  A
+    positive verdict therefore has modest confidence and does not prove the
+    target is visible; use :class:`OpenAICompatibleVerifier` when real
+    screen evidence is needed.
+    """
+
+    name = "heuristic"
+
+    def verify(
+        self,
+        instruction: str,
+        frame: Any = None,
+        history: list[str] | None = None,
+        result_events: list[Any] | None = None,
+        attempts: int = 1,
+    ) -> VerificationResult:
+        start = time.perf_counter()
+
+        def done(result: VerificationResult) -> VerificationResult:
+            result.latency_ms = (time.perf_counter() - start) * 1000.0
+            return result
+
+        if result_events is not None:
+            # Failures win over planner completion claims, even when the
+            # planner emitted ``planner-done`` before the failure.
+            for event in result_events:
+                kind = _event_kind(event)
+                if kind in FAILURE_EVENT_KINDS:
+                    return done(
+                        VerificationResult(
+                            verified=False,
+                            reason=_failure_reason(event, kind),
+                            confidence=None,
+                            backend=self.name,
+                        )
+                    )
+
+            actions = [e for e in result_events if _event_kind(e) in _ACTION_EVENT_KINDS]
+            if not actions:
+                return done(
+                    VerificationResult(
+                        verified=False,
+                        reason="no actions executed",
+                        confidence=None,
+                        backend=self.name,
+                    )
+                )
+            planner_done = any(_event_kind(e) == "planner-done" for e in result_events)
+            if planner_done:
+                return done(
+                    VerificationResult(
+                        verified=True,
+                        reason="actions completed and planner reported done",
+                        confidence=0.6,
+                        backend=self.name,
+                    )
+                )
+            return done(
+                VerificationResult(
+                    verified=False,
+                    reason="actions executed but planner did not report done",
+                    confidence=None,
+                    backend=self.name,
+                )
+            )
+
+        # Events not supplied: fall back to the last 10 history entries.
+        recent = list(history or [])[-10:]
+        if not recent:
+            return done(
+                VerificationResult(
+                    verified=False,
+                    reason="no actions executed",
+                    confidence=None,
+                    backend=self.name,
+                )
+            )
+        for entry in recent:
+            text = str(entry)
+            match = _FAILURE_HISTORY_RE.search(text)
+            if match:
+                return done(
+                    VerificationResult(
+                        verified=False,
+                        reason=f"failure in action history: {text}",
+                        confidence=None,
+                        backend=self.name,
+                    )
+                )
+        return done(
+            VerificationResult(
+                verified=True,
+                reason="action history present (no screen evidence)",
+                confidence=0.4,
+                backend=self.name,
+            )
+        )
+
+
+# ---------------------------------------------------------------------------
+# OpenAI-compatible chat completions verifier
+
+Transport = Callable[[dict[str, Any]], Any]
+
+_SYSTEM_PROMPT = (
+    "You are a strict task-completion verifier. You receive the user's "
+    "instruction, the actions executed so far, and the latest screenshot. "
+    "Decide whether the instruction's requested result is actually visible "
+    "on screen. Use the screenshot as evidence of the outcome; do not trust "
+    "'planner done' alone. If the target or expected result is not visible, "
+    "answer verified false. Reply with ONLY a JSON object of the form "
+    '{"verified": true or false, "reason": "<one short sentence>", '
+    '"confidence": <number from 0.0 to 1.0>}.'
+)
+
+
+def _strip_json_fence(content: str) -> str:
+    text = content.strip()
+    if not (text.startswith("```") and text.endswith("```")):
+        return text
+    inner = text[3:-3].strip()
+    if not inner:
+        return inner
+    if "\n" in inner:
+        lines = inner.splitlines()
+        first = lines[0].strip()
+        # Drop an optional language tag line (e.g. ```json).
+        if first and not first.startswith(("{", "[")):
+            return "\n".join(lines[1:]).strip()
+        return inner
+    # Single-line fence: ```json {...}``` or ```{...}```.
+    match = re.match(r"^[A-Za-z0-9_+.-]+\s+(.+)$", inner, re.S)
+    if match and match.group(1).lstrip().startswith(("{", "[")):
+        return match.group(1).strip()
+    return inner
+
+
+def _loads_json(data: Any) -> Any:
+    try:
+        return json.loads(data)
+    except (json.JSONDecodeError, TypeError, ValueError) as exc:
+        raise VerificationError("verifier returned invalid JSON") from exc
+
+
+def _extract_verdict_object(reply: Any) -> dict[str, Any]:
+    if isinstance(reply, (bytes, bytearray)):
+        reply = reply.decode("utf-8", errors="replace")
+    if isinstance(reply, str):
+        reply = _loads_json(reply)
+    if not isinstance(reply, dict):
+        raise VerificationError("verifier response must be a JSON object")
+
+    if "choices" in reply:
+        choices = reply["choices"]
+        if not isinstance(choices, list) or not choices:
+            raise VerificationError("verifier response missing choices")
+        first = choices[0]
+        if not isinstance(first, dict) or not isinstance(first.get("message"), dict):
+            raise VerificationError("verifier response missing message")
+        content = first["message"].get("content")
+        if isinstance(content, dict):
+            payload = content
+        elif isinstance(content, str):
+            payload = _loads_json(_strip_json_fence(content))
+        else:
+            raise VerificationError("verifier response missing message content")
+    elif "message" in reply and isinstance(reply.get("message"), dict):
+        content = reply["message"].get("content")
+        if isinstance(content, dict):
+            payload = content
+        elif isinstance(content, str):
+            payload = _loads_json(_strip_json_fence(content))
+        else:
+            raise VerificationError("verifier response missing message content")
+    elif "verified" in reply:
+        # Allow a transport to return the verdict object directly.
+        payload = reply
+    else:
+        raise VerificationError("verifier response missing choices")
+
+    if not isinstance(payload, dict):
+        raise VerificationError("verifier verdict must be a JSON object")
+    return payload
+
+
+def parse_verifier_reply(reply: Any) -> VerificationResult:
+    """Parse a chat-completion response (or verdict object) into a result.
+
+    Raises :class:`VerificationError` for malformed JSON, missing or
+    non-boolean ``verified`` fields, or non-numeric confidence values.
+    """
+    payload = _extract_verdict_object(reply)
+    if "verified" not in payload:
+        raise VerificationError("verifier JSON missing 'verified'")
+    verified = payload["verified"]
+    if not isinstance(verified, bool):
+        raise VerificationError("verifier 'verified' must be a boolean")
+
+    reason_raw = payload.get("reason", "")
+    if reason_raw is None:
+        reason = ""
+    elif isinstance(reason_raw, str):
+        reason = reason_raw.strip()
+    else:
+        reason = str(reason_raw)
+
+    conf_raw = payload.get("confidence")
+    if conf_raw is None:
+        confidence: float | None = None
+    elif isinstance(conf_raw, bool) or not isinstance(conf_raw, (int, float)):
+        raise VerificationError("verifier 'confidence' must be a number")
+    else:
+        try:
+            number = float(conf_raw)
+        except (OverflowError, ValueError, TypeError) as exc:
+            raise VerificationError("verifier 'confidence' must be finite") from exc
+        if not math.isfinite(number):
+            raise VerificationError("verifier 'confidence' must be finite")
+        confidence = max(0.0, min(1.0, number))
+
+    return VerificationResult(
+        verified=verified,
+        reason=reason,
+        confidence=confidence,
+    )
+
+
+class OpenAICompatibleVerifier:
+    """Strict JSON task-completion verifier over an OpenAI-compatible API."""
+
+    name = "openai-compatible"
+
+    def __init__(
+        self,
+        api_key: str,
+        base_url: str = "https://api.openai.com/v1",
+        model: str = "gpt-4o-mini",
+        timeout: float = 15.0,
+        transport: Transport | None = None,
+        max_image_width: int = 960,
+    ) -> None:
+        self.api_key = api_key or ""
+        self.base_url = base_url
+        self.model = model
+        self.timeout = timeout
+        self._transport = transport
+        self.max_image_width = int(max_image_width) if max_image_width else 0
+
+    @property
+    def backend(self) -> str:
+        return f"openai-compatible:{self.model}"
+
+    def _image_data_url(self, frame: Any) -> str | None:
+        if frame is None:
+            return None
+        has_image = bool(
+            getattr(frame, "pixels", None) or getattr(frame, "encoded", None)
+        )
+        if not has_image:
+            return None
+        try:
+            # Reuse the provider's stdlib downscaler; fall back to the full
+            # PNG if the provider module or frame attributes are unusual.
+            from .providers import _downscaled_png
+
+            png, _factor = _downscaled_png(frame, self.max_image_width)
+        except Exception:
+            try:
+                png = frame_png(frame)
+            except Exception:
+                return None
+        return "data:image/png;base64," + base64.b64encode(png).decode("ascii")
+
+    def _build_payload(
+        self,
+        instruction: str,
+        frame: Any,
+        history: list[str] | None,
+        result_events: list[Any] | None,
+    ) -> dict[str, Any]:
+        events = list(result_events or [])
+        recent = [str(h) for h in list(history or [])[-20:]]
+        preview_actions = {
+            action
+            for event in events
+            if _event_kind(event) == "dry-run"
+            for action in [_event_action(event)]
+            if action
+        }
+        executed_recent: list[str] = []
+        preview_recent: list[str] = []
+        for entry in recent:
+            if entry in preview_actions:
+                preview_recent.append(entry)
+            else:
+                executed_recent.append(entry)
+
+        lines = [f"Instruction:\n{instruction}", "Actions executed so far (most recent last):"]
+        if executed_recent:
+            lines.extend(f"- {entry}" for entry in executed_recent)
+        else:
+            lines.append("- (none)")
+        if preview_recent:
+            lines.append(
+                "Dry-run previewed actions (NOT executed; no desktop input sent):"
+            )
+            lines.extend(f"- {entry}" for entry in preview_recent)
+
+        context_lines: list[str] = []
+        seen_context: set[str] = set()
+        for event in events:
+            kind = _event_kind(event)
+            if kind not in _CONTEXT_EVENT_KINDS:
+                continue
+            text = _event_text(event)
+            action = _event_action(event)
+            detail = text
+            if action and action not in detail:
+                detail = f"{detail} ({action})" if detail else action
+            line = f"- {kind}: {detail}" if detail else f"- {kind}"
+            if line not in seen_context:
+                seen_context.add(line)
+                context_lines.append(line)
+        if context_lines:
+            lines.append(
+                "Preview/failure events (NOT evidence of completed actions):"
+            )
+            lines.extend(context_lines[-20:])
+        if any(_event_kind(event) == "dry-run" for event in events):
+            lines.append(
+                "Mode context: dry-run preview — actions marked dry-run sent no "
+                "desktop input and cannot verify task completion."
+            )
+
+        planner_done = any(_event_kind(event) == "planner-done" for event in events)
+        if planner_done:
+            lines.append(
+                "Planner reported done, but verify it yourself from the latest screenshot."
+            )
+
+        text = "\n".join(lines)
+        image_url = self._image_data_url(frame)
+        if image_url is None:
+            user_content: Any = text
+        else:
+            user_content = [
+                {"type": "text", "text": text},
+                {"type": "image_url", "image_url": {"url": image_url}},
+            ]
+
+        return {
+            "model": self.model,
+            "messages": [
+                {"role": "system", "content": _SYSTEM_PROMPT},
+                {"role": "user", "content": user_content},
+            ],
+            "response_format": {"type": "json_object"},
+            "temperature": 0,
+        }
+
+    def _post(self, payload: dict[str, Any]) -> str:
+        url = self.base_url.rstrip("/") + "/chat/completions"
+        request = urllib.request.Request(
+            url,
+            data=json.dumps(payload).encode("utf-8"),
+            headers={
+                "Authorization": f"Bearer {self.api_key}",
+                "Content-Type": "application/json",
+            },
+            method="POST",
+        )
+        with urllib.request.urlopen(request, timeout=self.timeout) as response:
+            return response.read().decode("utf-8")
+
+    def verify(
+        self,
+        instruction: str,
+        frame: Any = None,
+        history: list[str] | None = None,
+        result_events: list[Any] | None = None,
+        attempts: int = 1,
+    ) -> VerificationResult:
+        if self._transport is None and not self.api_key:
+            raise VerificationError(
+                "OPENAI_API_KEY is not set for the verifier "
+                "(set it or choose the heuristic verifier)"
+            )
+
+        start = time.perf_counter()
+        payload = self._build_payload(instruction, frame, history, result_events)
+        try:
+            if self._transport is not None:
+                reply = self._transport(payload)
+            else:
+                reply = self._post(payload)
+        except VerificationError:
+            raise
+        except Exception as exc:
+            message = redact(str(exc), extra=(self.api_key,))
+            raise VerificationError(
+                f"verifier request failed: {type(exc).__name__}: {message}"
+            ) from exc
+
+        try:
+            parsed = parse_verifier_reply(reply)
+        except VerificationError as exc:
+            message = redact(str(exc), extra=(self.api_key,))
+            raise VerificationError(message) from exc
+        parsed.backend = self.backend
+        parsed.latency_ms = (time.perf_counter() - start) * 1000.0
+        return parsed
+
+
+# ---------------------------------------------------------------------------
+# Configuration helper
+
+
+def resolve_verifier(
+    spec: str | None,
+    *,
+    api_key: str | None = None,
+    base_url: str | None = None,
+    model: str | None = None,
+    transport: Transport | None = None,
+) -> HeuristicVerifier | OpenAICompatibleVerifier | None:
+    """Resolve a verifier spec string.
+
+    ``None`` / ``"off"`` -> disabled; ``"heuristic"`` / ``"local"`` ->
+    :class:`HeuristicVerifier`; ``"openai-compatible"`` or
+    ``"openai-compatible:<model>"`` -> :class:`OpenAICompatibleVerifier`
+    using explicit arguments or ``OPENAI_API_KEY``, ``OPENAI_BASE_URL`` and
+    ``OPENAI_MODEL``.  Unknown specs raise ``ValueError``.
+    """
+    if spec is None:
+        return None
+    cleaned = spec.strip()
+    if not cleaned:
+        raise ValueError("verifier spec must not be empty (use 'off' to disable)")
+    lowered = cleaned.lower()
+    if lowered == "off":
+        return None
+    if lowered in ("heuristic", "local"):
+        return HeuristicVerifier()
+
+    prefix = "openai-compatible"
+    if lowered == prefix or lowered.startswith(prefix + ":"):
+        has_suffix = lowered.startswith(prefix + ":")
+        model_override = (
+            cleaned[len(prefix) + 1 :].strip()
+            if has_suffix
+            else ""
+        )
+        if has_suffix and not model_override:
+            raise ValueError("verifier model after ':' must not be empty")
+        if model is not None and (not isinstance(model, str) or not model.strip()):
+            raise ValueError("verifier model must not be empty")
+        key = api_key if api_key is not None else os.environ.get("OPENAI_API_KEY", "")
+        if not key and transport is None:
+            raise ValueError("OPENAI_API_KEY is not set for the openai-compatible verifier")
+        resolved_base = (
+            base_url
+            if base_url is not None
+            else (os.environ.get("OPENAI_BASE_URL") or "https://api.openai.com/v1")
+        )
+        explicit_model = model.strip() if isinstance(model, str) else ""
+        resolved_model = (
+            model_override
+            or explicit_model
+            or os.environ.get("OPENAI_MODEL")
+            or "gpt-4o-mini"
+        )
+        return OpenAICompatibleVerifier(
+            api_key=key,
+            base_url=resolved_base,
+            model=resolved_model,
+            transport=transport,
+        )
+
+    raise ValueError(f"unknown verifier spec: {spec!r}")
