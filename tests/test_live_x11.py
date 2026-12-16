@@ -242,5 +242,78 @@ class TestLiveX11DexterSession(unittest.TestCase):
                 t2.terminate()
 
 
+@unittest.skipUnless(
+    LIVE, "needs DISPLAY + xdotool/scrot/xterm (see module docstring)")
+class TestLiveX11RealtimeSession(unittest.TestCase):
+    def _active(self):
+        return subprocess.run(
+            ["xdotool", "getactivewindow"], capture_output=True,
+            text=True, timeout=10).stdout.strip()
+
+    def _win(self, name):
+        out = subprocess.run(
+            ["xdotool", "search", "--name", name], capture_output=True,
+            text=True, timeout=10).stdout.strip().splitlines()
+        return out[0].strip() if out else None
+
+    def test_audio_chunks_click_transfers_xterm_focus(self):
+        import json
+        import sys
+        from openskydive.frames import XlibFrameSource
+        from openskydive.input_backends import X11InputBackend
+        from openskydive.providers import RealtimeAudioProvider
+        from openskydive.safety import SafetyGuard
+        from openskydive.session import AgentSession
+        from openskydive.voice import StreamingAudioChunkSource
+
+        tx, ty = 290, 215
+        sent = []
+
+        def transport(events):
+            sent.extend(events)
+            return [{"type": "response.output_item.added",
+                     "item": {"type": "function_call", "name": "click",
+                              "arguments": json.dumps(
+                                  {"kind": "click", "x": tx, "y": ty})}}]
+
+        t1 = subprocess.Popen(
+            ["xterm", "-T", "dex-one", "-geometry", "80x24+50+50"])
+        t2 = None
+        source = None
+        try:
+            time.sleep(2.0)
+            t2 = subprocess.Popen(
+                ["xterm", "-T", "dex-two", "-geometry", "80x24+400+50"])
+            time.sleep(2.0)
+            win1 = self._win("dex-one")
+            self.assertTrue(win1, "first xterm not found")
+            self.assertNotEqual(self._active(), win1)
+            script = ("import sys; sys.stdout.buffer.write(b'\\x01\\x02'); "
+                      "sys.stdout.buffer.flush()")
+            source = StreamingAudioChunkSource(
+                [sys.executable, "-c", script])
+            self.assertTrue(source.start())
+            session = AgentSession(
+                XlibFrameSource(), X11InputBackend(),
+                RealtimeAudioProvider(transport=transport),
+                guard=SafetyGuard(), overlay=None)
+            try:
+                result = session.run_audio_instruction(source.chunks())
+            finally:
+                source.close()
+            self.assertTrue(any("click" in e for e in result.executed),
+                            result.events)
+            self.assertTrue(any(e["type"] == "input_audio_buffer.append"
+                                for e in sent))
+            time.sleep(1.0)
+            self.assertEqual(self._active(), win1)
+        finally:
+            if source is not None:
+                source.close()
+            t1.terminate()
+            if t2 is not None:
+                t2.terminate()
+
+
 if __name__ == "__main__":
     unittest.main()
