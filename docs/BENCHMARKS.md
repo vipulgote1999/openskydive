@@ -1293,3 +1293,27 @@ Live verification (DISPLAY :0, persistent install):
   faster-whisper and submitted -> `executed=["speak text='Hello! How
   can I help you?']` (proof of the full GUI voice loop).
 Suite: 101 targeted tests OK at fix time.
+
+
+### Click-location accuracy fixes (2026-12-16)
+
+User report: click locations not precise. Root causes found and fixed:
+1. Literal screen coordinates in instructions were treated as shown-image
+   pixels when frames are downscaled 2x: LLM plan_task("click at 960,540")
+   returned click 1920,1080 (and 100,100 -> 200,200). Prompt `_dims_context`
+   now states instruction coordinates are ORIGINAL screen pixels and must
+   be divided by the downscale factor. Live verified: "click at 960,540"
+   -> click 960,540; "click at 100,100" -> move/click 100,100; center -> 960,540.
+2. PlannedHybrid delegated explicit-coordinate click steps to Dexter,
+   which ignores literal coordinates (live Dexter plan "Click at 960,540"
+   -> click 994,365). Explicit-coordinate instructions now keep the
+   planner's scaled coordinates (PlannedHybrid and Hybrid routing).
+3. Dexter's observation state always used (0.5,0.5) as cursor — session
+   now forwards the real pointer normalized to the frame before planning.
+4. Dexter sometimes grounds a planned click to a move-only chunk; that
+   stray move is now skipped and the planned click (correct rescaled
+   coords) executed directly.
+Live checks: `'click at 960,540': executed click x=960 y=540`;
+`'click the center of the screen': executed click x=960 y=540` (both
+4-5 s plan+ground, real X11 frame, synthetic recording backend), 59
+provider tests OK.
