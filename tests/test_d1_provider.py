@@ -149,6 +149,17 @@ class TestD1OmniProvider(unittest.TestCase):
         p.plan("click save", FRAME, ["click x=10 y=20"])
         self.assertIn("Already done previously: click x=10 y=20", capture[0]["state"])
 
+    def test_conversation_turns_are_not_folded_as_already_done(self):
+        capture = []
+        p = D1OmniProvider(transport=fake_transport(
+            {"answers": {"region": {"choice": "top-left"},
+                         "done": {"noul": 0.0}}}, capture))
+        p.plan("click save", FRAME,
+               ["user: click save", "agent: ok", "click x=10 y=20"])
+        self.assertIn("Already done previously: click x=10 y=20",
+                      capture[0]["state"])
+        self.assertNotIn("user: click save", capture[0]["state"])
+
     def test_plan_from_audio_wraps_wav_and_attaches_frame(self):
         capture = []
         p = D1OmniProvider(transport=fake_transport(
