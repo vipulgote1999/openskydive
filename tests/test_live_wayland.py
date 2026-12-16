@@ -882,6 +882,67 @@ class TestLiveLayerShellStyle(unittest.TestCase):
         self.assertEqual(far_changed, 0,
                          f"far desktop pixels changed: {far_changed}")
 
+    def test_layer_shell_two_annotations_simultaneous_in_grim_capture(self):
+        # F5 multi-annotation: two circles at different coordinates
+        # must both be visible in the same capture, far pixels intact.
+        import tempfile
+        from openskydive.overlay import LayerShellOverlay
+
+        centres = [(300, 250, 40), (700, 450, 30)]
+        overlay = LayerShellOverlay()
+        try:
+            with tempfile.TemporaryDirectory() as d:
+                before = os.path.join(d, "before.png")
+                after = os.path.join(d, "after.png")
+                overlay.show_text("multi proof")
+                overlay.pump()
+                time.sleep(0.5)
+                overlay.pump()
+                subprocess.run(["grim", before], check=True, timeout=30)
+                for (cx, cy, r) in centres:
+                    overlay.annotate(cx, cy, r, "here")
+                    overlay.pump()
+                    time.sleep(0.3)
+                for _ in range(3):
+                    overlay.pump()
+                    time.sleep(0.2)
+                subprocess.run(["grim", after], check=True, timeout=30)
+                bw, bh, brows = _decode_png_rgb(before)
+                aw, ah, arows = _decode_png_rgb(after)
+            ev = [e for e in overlay.events if e["kind"] == "annotate"]
+            self.assertEqual(len(ev), 2)
+            self.assertTrue(all(e.get("positioned") for e in ev),
+                            f"annotations not positioned: {ev}")
+        finally:
+            overlay.close()
+
+        self.assertEqual((bw, bh), (aw, ah))
+
+        def px(rows, x, y):
+            i = x * 3
+            return rows[y][i:i + 3]
+
+        for (cx, cy, r) in centres:
+            ring_changed = 0
+            for y in range(cy - r - 6, cy + r + 7):
+                for x in range(cx - r - 6, cx + r + 7):
+                    if not (0 <= x < bw and 0 <= y < bh):
+                        continue
+                    dist = ((x - cx) ** 2 + (y - cy) ** 2) ** 0.5
+                    if r - 6 <= dist <= r + 6 and px(brows, x, y) != px(arows, x, y):
+                        ring_changed += 1
+            self.assertGreaterEqual(
+                ring_changed, 20,
+                f"circle at ({cx},{cy}) r={r} not visible: {ring_changed} px")
+
+        far_changed = 0
+        for y in range(bh * 2 // 3, bh - 8, 3):
+            for x in range(bw * 3 // 4, bw - 8, 3):
+                if px(brows, x, y) != px(arows, x, y):
+                    far_changed += 1
+        self.assertEqual(far_changed, 0,
+                         f"far desktop pixels changed: {far_changed}")
+
 
 @unittest.skipUnless(
     os.environ.get("OPENSKYDIVE_LIVE_PORTAL") == "1"
