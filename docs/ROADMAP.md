@@ -541,6 +541,12 @@ advance Dexter chunks correctly. A gated live test drives a
 portal session via the shipped bridge and transfers foot focus
 with the coalesced click.
 
+## Loop 61 — realtime-session benchmark (done, ongoing cycle)
+
+`scripts/benchmark.py --realtime-session` measures the audio-step
+session path (chunks -> RealtimeAudioProvider fake transport ->
+click executed) — the last provider without a benchmark mode.
+
 ## Permanently out of scope (unchanged)
 
 macOS/Windows, proprietary OpenAI code/models/benchmark claims,

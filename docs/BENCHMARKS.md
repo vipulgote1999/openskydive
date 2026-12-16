@@ -592,3 +592,13 @@ OK
 warn: terminal.c:2034: slave exited with signal 1 (Hangup)
 warn: terminal.c:2034: slave exited with signal 1 (Hangup)
 ```
+
+## Loop 61 realtime-session benchmark (recorded)
+
+scripts/benchmark.py --realtime-session (single audio step; step_median n/a):
+
+```
+OpenSkydive realtime-session benchmark (realtime-session)
+PASS realtime-session-loop: elapsed=0.068s step_median=Nonems frames=0 executed=['click x=7 y=8']
+ALL PASS: True
+```
