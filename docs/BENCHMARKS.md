@@ -1156,3 +1156,33 @@ top-center "● Listening" + bars over maximized Chrome, caption and
 stop button coexisting. Note: the older bottom-right listening pill
 still draws alongside the widget (duplication polish pending).
 Suite: 356 tests OK (41 gated-live skips).
+
+### Persistent listening pill + Ctrl+Space (toggle & push-to-talk), live :0
+
+Bug (user-reported): listening pill vanished shortly after a step.
+Fix: session-level persistent `listening_active` (survives audio
+steps; cleared only by stop_listening()/stop()/close) + widget/
+overlay level floor so bars keep animating at level 0 while active.
+Global X11 shortcut Ctrl+Space (`--listen-shortcut` toggle latch,
+`--listen-ptt` hold-to-talk), Sync-grab+replay pattern; Async grab
+release delivery was prototyped unsafe under Xvfb (keymap stuck).
+Live verification on DISPLAY :0 with real xdotool keys:
+- toggle: ON at first Ctrl+Space, pill still visible 6 s later
+  (screenshot listen-on-late.png), OFF at second press.
+- PTT first attempt EXPOSED a bug: X auto-repeat release+press
+  pairs flickered listening ~1x/s while held. Fixed with a
+  250 ms repeat grace + deferred stop applied by tick();
+  rerun: 3 s hold stayed continuously ON, stopped on release;
+  second hold identical. Regression tests injected-clock.
+Known leftover: older bottom-right canvas pill still duplicates
+the floating widget (cosmetic); xed sidebar default 200px clips
+the embedded 540px panel (usable; widen manually).
+
+### Computer-use review follow-through: window list steal (2026-12-16)
+
+Implemented recommendation #1 from
+docs/COMPUTER-USE-REVIEW-2026-12-16.md: `activate_window` action
+kind + X11 `list_windows()`/`activate_window(title)` on existing
+plumbing + planner-visible "Open windows:" context (lazy, capped
+300 chars, failures omitted) + mock focus parsing. Live read-only
+probe listed real windows. Full suite: 406 tests OK (41 skips).
