@@ -100,5 +100,27 @@ class TestReplay(unittest.TestCase):
             self.assertFalse(results[0]["matched"], results)
 
 
+    def test_replay_detects_denied_args_tamper(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "events.jsonl")
+            session = AgentSession(
+                SyntheticFrameSource(320, 200), SyntheticInputBackend(),
+                MockProvider(), guard=SafetyGuard(), overlay=HeadlessOverlay(),
+                config=SessionConfig(fps=50, frame_wait_timeout=0.05))
+            result = session.run_instruction("send message: hello")
+            self.assertTrue(result.denied)
+            _write_events_json(path, [result])
+            records = load_records(path)
+            for rec in records:
+                if rec["kind"] == "denied-risky":
+                    rec["action_args"] = {"text": "tampered"}
+                    break
+            with open(path, "w") as fh:
+                for rec in records:
+                    fh.write(json.dumps(rec) + "\n")
+            results = replay_events(path)
+            self.assertFalse(results[0]["matched"], results)
+
+
 if __name__ == "__main__":
     unittest.main()

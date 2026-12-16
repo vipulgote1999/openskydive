@@ -33,7 +33,8 @@ def group_instructions(records: list[dict]) -> list[dict]:
         group = {"instruction": rec.get("instruction", ""),
                  "input_mode": rec.get("input_mode", "text"),
                  "actions": [], "actions_args": [],
-                 "denied": [], "blocked": []}
+                 "denied": [], "blocked": [],
+                 "denied_args": [], "blocked_args": []}
         groups.append(group)
         return group
 
@@ -55,8 +56,12 @@ def group_instructions(records: list[dict]) -> list[dict]:
                 group["actions_args"].append(rec.get("action_args"))
         elif rec.get("kind") == "denied-risky" and rec.get("action"):
             group["denied"].append(rec["action"])
+            if "action_args" in rec:
+                group["denied_args"].append(rec.get("action_args"))
         elif rec.get("kind") == "blocked" and rec.get("action"):
             group["blocked"].append(rec["action"])
+            if "action_args" in rec:
+                group["blocked_args"].append(rec.get("action_args"))
     return groups
 
 
@@ -73,6 +78,10 @@ def replay_events(path) -> list[dict]:
                     if ev.kind in ("executed", "overlay") and ev.action]
         replayed_args = [ev.args for ev in result.events
                          if ev.kind in ("executed", "overlay") and ev.action]
+        replayed_denied_args = [ev.args for ev in result.events
+                                if ev.kind == "denied-risky" and ev.action]
+        replayed_blocked_args = [ev.args for ev in result.events
+                                 if ev.kind == "blocked" and ev.action]
         results.append({
             "instruction": group["instruction"],
             "input_mode": group["input_mode"],
@@ -82,9 +91,17 @@ def replay_events(path) -> list[dict]:
                           and result.denied == group["denied"]
                           and result.blocked == group["blocked"]
                           and (not group["actions_args"]
-                               or replayed_args == group["actions_args"])),
+                               or replayed_args == group["actions_args"])
+                          and (not group["denied_args"]
+                               or replayed_denied_args == group["denied_args"])
+                          and (not group["blocked_args"]
+                               or replayed_blocked_args == group["blocked_args"])),
             "recorded_args": group["actions_args"],
             "replayed_args": replayed_args,
+            "recorded_denied_args": group["denied_args"],
+            "recorded_blocked_args": group["blocked_args"],
+            "replayed_denied_args": replayed_denied_args,
+            "replayed_blocked_args": replayed_blocked_args,
             "recorded_denied": group["denied"],
             "recorded_blocked": group["blocked"],
             "denied": result.denied,
@@ -103,6 +120,8 @@ def format_replay(results: list[dict]) -> str:
             f"denied={r.get('recorded_denied', [])} "
             f"blocked={r.get('recorded_blocked', [])} "
             f"args_recorded={r.get('recorded_args', [])} "
-            f"args_replayed={r.get('replayed_args', [])}")
+            f"args_replayed={r.get('replayed_args', [])} "
+            f"denied_args={r.get('recorded_denied_args', [])} "
+            f"blocked_args={r.get('recorded_blocked_args', [])}")
     lines.append(f"ALL MATCHED: {all(r['matched'] for r in results)}")
     return "\n".join(lines)
