@@ -8,6 +8,7 @@ import re
 import shutil
 import subprocess
 import threading
+import time
 
 from .frames import BackendUnavailable
 
@@ -938,6 +939,10 @@ class TkOverlay:
     rule — a worker-thread mainloop raises RuntimeError, found by live
     Xvfb test), so this overlay draws synchronously and `pump()`s via
     ``update_idletasks``; the session calls it once per step.
+    Also carries a persistent FloatingStatusWidget (_widget, a
+    child toplevel) mirroring show_text/annotate pulses and the
+    listening level; standalone-GUI mode never runs this overlay
+    (cli.py forces headless there), so the two widgets never fight.
     """
 
     name = "tk"
@@ -958,6 +963,8 @@ class TkOverlay:
         self._glyph_descent = 3
         self._last_text = ""
         self.listening_level = None
+        self._widget = None
+        self._widget_busy_until = 0.0
         self.root = tk.Tk()
         self.root.title("OpenSkydive")
         self.root.attributes("-topmost", True)
@@ -988,6 +995,16 @@ class TkOverlay:
         self._stop_button = stop
         self._shape_dpy = None
         self._shape_lib = None
+        # Persistent floating status pill: a separate borderless
+        # topmost child toplevel (top-center, draggable; own XShape
+        # is untouched — shaping below only applies to the
+        # fullscreen canvas/root). Best-effort: on failure the
+        # overlay works without it.
+        try:
+            from .widget import FloatingStatusWidget
+            self._widget = FloatingStatusWidget(self.root, tk=tk)
+        except Exception:
+            self._widget = None
         self.pump()
         self._update_shape()
 
@@ -1190,12 +1207,41 @@ class TkOverlay:
         except Exception:
             return None
 
+    # -- floating status widget --------------------------------------
+    def _sync_widget(self, text=None, *, busy=None) -> None:
+        """Mirror overlay state into the floating widget (never
+        raises): `text=None` preserves the widget's current text
+        (falling back to the caption, then "Ready"); `busy=None`
+        derives from the show_text/annotate pulse window
+        (_widget_busy_until). The listening level always mirrors
+        self.listening_level."""
+        widget = getattr(self, "_widget", None)
+        if widget is None:
+            return
+        if text is None:
+            text = getattr(widget, "text", "") or self._last_text or "Ready"
+        if busy is None:
+            busy = time.monotonic() < getattr(
+                self, "_widget_busy_until", 0.0)
+        try:
+            widget.set_status(text, busy=bool(busy),
+                              level=self.listening_level)
+            widget.tick()
+        except Exception:
+            pass
+
+    def _pulse_widget(self, text=None) -> None:
+        """Busy-pulse the widget for ~2s (show_text/annotate)."""
+        self._widget_busy_until = time.monotonic() + 2.0
+        self._sync_widget(text, busy=True)
+
     def pump(self) -> None:
         try:
             self.root.update_idletasks()
             self.root.update()
         except Exception:
             pass
+        self._sync_widget()
 
     def _draw_caption(self) -> None:
         # Replace only caption items — annotations must survive text
@@ -1227,6 +1273,7 @@ class TkOverlay:
     def show_text(self, text: str) -> None:
         self._last_text = text[:120]
         self._draw_caption()
+        self._pulse_widget(self._last_text)
         self.pump()
         self._update_shape()
 
@@ -1250,6 +1297,7 @@ class TkOverlay:
         if label:
             self.canvas.create_text(x, y - radius - 10, fill="#facc15",
                                     text=label, tags=ANNOTATE_TAG)
+        self._pulse_widget()
         self.pump()
         self._update_shape()
 
@@ -1290,10 +1338,21 @@ class TkOverlay:
                 self.canvas.create_rectangle(
                     bx, cy - bar_h / 2.0, bx + 5, cy + bar_h / 2.0,
                     fill="#FBBF24", outline="", tags=LISTEN_TAG)
+        if level is not None:
+            self._sync_widget("Listening", busy=False)
+        else:
+            self._sync_widget(self._last_text or "Ready")
         self.pump()
         self._update_shape()
 
     def close(self) -> None:
+        widget = getattr(self, "_widget", None)
+        if widget is not None:
+            try:
+                widget.close()
+            except Exception:
+                pass
+            self._widget = None
         try:
             if getattr(self, "_shape_dpy", None):
                 self._shape_x11.XCloseDisplay(self._shape_dpy)
