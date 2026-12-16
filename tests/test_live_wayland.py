@@ -759,5 +759,76 @@ class TestLiveLayerShellStyle(unittest.TestCase):
             overlay.close()
 
 
+@unittest.skipUnless(
+    os.environ.get("OPENSKYDIVE_LIVE_PORTAL") == "1"
+    and os.environ.get("WAYLAND_DISPLAY")
+    and shutil.which("foot"),
+    "needs portal live wrapper (dbus+sway+pipewire+wireplumber+portal-wlr backend)")
+class TestLivePortalDragSession(unittest.TestCase):
+    def test_drag_action_moves_foot_window(self):
+        from openskydive.actions import Action
+        from openskydive.input_backends import WaylandInputBackend
+        from openskydive.portal import PortalFrameSource
+        from openskydive.safety import SafetyGuard
+        from openskydive.session import AgentSession, SessionConfig
+
+        class StubDragProvider:
+            name = "stub-drag"
+
+            def __init__(self):
+                self.calls = 0
+
+            def plan(self, instruction, frame, history):
+                self.calls += 1
+                if self.calls == 1:
+                    return [Action("drag", {"x1": 400, "y1": 200,
+                                             "x": 520, "y": 280}, "stub")]
+                return []
+
+        def rects():
+            out = subprocess.run(["swaymsg", "-t", "get_tree"],
+                                 capture_output=True, text=True, timeout=10)
+            found = []
+
+            def walk(node):
+                r = node.get("rect") or {}
+                if node.get("type") in ("con", "floating_con") and r.get("width"):
+                    found.append((r.get("x", 0), r.get("y", 0),
+                                  r["width"], r["height"]))
+                for child in node.get("nodes", []):
+                    walk(child)
+                for child in node.get("floating_nodes", []):
+                    walk(child)
+
+            walk(_json.loads(out.stdout or "{}"))
+            return found
+
+        foot = subprocess.Popen(["foot"])
+        src = None
+        try:
+            time.sleep(3.0)
+            subprocess.run(["swaymsg", "[app_id=foot] floating enable"],
+                           capture_output=True, text=True, timeout=15)
+            time.sleep(1.0)
+            before = rects()
+            self.assertTrue(before)
+            src = PortalFrameSource(capture_timeout=30)
+            session = AgentSession(
+                src, WaylandInputBackend(), StubDragProvider(),
+                guard=SafetyGuard(), overlay=None,
+                config=SessionConfig(fps=1, frame_wait_timeout=25.0,
+                                     first_frame_timeout=120.0, max_steps=3))
+            result = session.run_instruction("drag the window")
+            self.assertTrue(any("drag" in e for e in result.executed),
+                            result.events)
+            time.sleep(1.0)
+            after = rects()
+            self.assertNotEqual(after, before)
+        finally:
+            if src is not None:
+                src.close()
+            foot.terminate()
+
+
 if __name__ == "__main__":
     unittest.main()
