@@ -654,6 +654,14 @@ streamed titlebar drags do not engage this Termux openbox build
 move windows) — backend drag semantics unchanged, recorded in
 BENCHMARKS.
 
+## Loop 77 — X11 Alt-drag opt-in + NB scorer v15 (done, ongoing cycle)
+
+`X11InputBackend.drag` honours `OPENSKYDIVE_X11_DRAG_ALT=1`
+(hold Alt during the streamed drag for WMs without a titlebar
+Move binding; off by default to preserve in-app drag semantics),
+and `ml_risk` gains char 15-gram features with eight more seed
+phrases per class (104/class).
+
 ## Permanently out of scope (unchanged)
 
 macOS/Windows, proprietary OpenAI code/models/benchmark claims,
