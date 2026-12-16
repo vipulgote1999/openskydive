@@ -57,6 +57,7 @@ class SessionConfig:
     max_seconds: float | None = None    # per-instruction wall-clock budget
     usage_limit_s: float | None = None  # cumulative session budget (F13 local analogue)
     max_steers: int = 10             # mid-task steering segments per instruction (F3)
+    interruptible_plans: bool = True  # run plans on the chunked-join thread so steers can abandon them (F3)
     provider_timeout_s: float | None = None  # per-plan-call hang budget
     stream_frames: int = 8               # recent frames sent to plan_stream providers (F1)
     first_frame_timeout: float = 2.0     # initial frame wait (slow sources: portal)
@@ -253,10 +254,15 @@ class AgentSession:
 
     # -- main loop ---------------------------------------------------------
     def _plan_with_timeout(self, instruction, frame, seen, frames=None):
-        """Returns (actions, timed_out, error). Without a configured
-        timeout, calls the provider directly (legacy behavior). With
-        one, the plan runs on a daemon thread so a hung backend cannot
-        stall the session forever; a late result is dropped.
+        """Returns (actions, timed_out, error).
+
+        The plan runs on a daemon thread whenever a provider timeout
+        is configured OR interruptible_plans is on (default): a hung
+        backend cannot stall the session forever (with a timeout),
+        and a queued steer abandons the in-flight plan (F3) — the
+        late result is dropped in both cases. With interruptible_plans
+        off and no timeout, the provider is called directly (legacy
+        synchronous behaviour; steers then apply at the next step).
 
         When `frames` (recent perceived frames, chronological) is given
         and the provider exposes plan_stream, that is used instead of
@@ -270,7 +276,7 @@ class AgentSession:
             return self.provider.plan(instruction, frame, seen)
 
         timeout = self.config.provider_timeout_s
-        if timeout is None:
+        if timeout is None and not self.config.interruptible_plans:
             return _call(), False, None
         box: queue.Queue = queue.Queue(maxsize=1)
 
@@ -286,10 +292,16 @@ class AgentSession:
         # Chunked join (F3 during-action steering): while the plan is
         # in flight, a queued steer abandons it — the late result is
         # dropped (daemon thread) and the loop applies the steer.
-        deadline = time.monotonic() + timeout
+        # Without a timeout the join chunks forever until the plan
+        # returns or a steer preempts (same hang semantics as the old
+        # synchronous call, minus the uninterruptibility).
+        deadline = None if timeout is None else time.monotonic() + timeout
         while t.is_alive():
             if self._steer_pending():
                 return None, True, "steered"
+            if deadline is None:
+                t.join(0.02)
+                continue
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 break
