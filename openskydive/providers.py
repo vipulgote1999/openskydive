@@ -138,6 +138,12 @@ class MockProvider:
         if style:
             return [Action("overlay_style", style, self.name)]
 
+        m = re.search(r"(?:focus|activate)(?:\s+the)?\s+(.+?)(?:, and | and |$)",
+                      text, re.I)
+        if m:
+            acts.append(Action("activate_window",
+                               {"title": m.group(1).strip()}, self.name))
+
         m = re.search(r"open ([a-z0-9 ._-]+?)(?:,| and |$)", low)
         if m:
             acts.append(Action("open_app", {"app": m.group(1).strip()}, self.name))
@@ -171,7 +177,7 @@ _SYSTEM = (
     "You are the planner of a desktop computer-use agent. Reply with ONLY "
     "JSON: {\"actions\":[{\"kind\":..., ...args}]}. Allowed kinds: move, "
     "click, double_click, right_click, drag, scroll, type, key, wait, "
-    "open_app, annotate, overlay_text. Coordinates are integer pixels "
+    "open_app, activate_window, annotate, overlay_text. Coordinates are integer pixels "
     "in the SENT image's pixel space (dimensions stated in the "
     "user message; images may be downscaled for transport and the "
     "harness converts your coordinates back to screen pixels). "
@@ -183,7 +189,8 @@ _SYSTEM = (
     "Arg schemas: move/click/double_click/right_click {x,y}; "
     "drag {x1,y1,x,y}; scroll {direction:up|down, amount}; "
     "type {text}; key {keys:[...]}; wait {seconds}; "
-    "open_app {app}; annotate {x,y,radius,label}; "
+    "open_app {app}; activate_window {title}; "
+    "annotate {x,y,radius,label}; "
     "overlay_text {text}; speak {text}. "
     "Return at most ONE action per reply: the single next step. "
     "You are re-asked after every action with a fresh frame and a list "
@@ -205,11 +212,11 @@ _PLAN_SYSTEM = (
     "{\"actions\":[{\"kind\":..., ...args}, ...]} containing the "
     "complete ordered list of steps to finish the task, in order. Allowed "
     "kinds: move, click, double_click, right_click, drag, scroll, "
-    "type, key, wait, open_app, annotate, overlay_text, speak. "
+    "type, key, wait, open_app, activate_window, annotate, overlay_text, speak. "
     "Arg schemas: move/click/double_click/right_click {x,y} (plus "
     "optional target description); drag {x1,y1,x,y}; "
     "scroll {direction:up|down, amount}; type {text}; key {keys:[...]}; "
-    "wait {seconds}; open_app {app}; annotate {x,y,radius,label}; "
+    "wait {seconds}; open_app {app}; activate_window {title}; annotate {x,y,radius,label}; "
     "overlay_text {text}; speak {text}. Coordinates are integer "
     "pixels in the SENT image's pixel space (dimensions stated in "
     "the user message; the harness converts back). For pointer steps, "
@@ -250,15 +257,43 @@ def _done_context(history) -> str | None:
             + "; ".join(done))
 
 
+def _windows_context(window_lister) -> str | None:
+    """'Open windows' text part for plan payloads (P1): titles only,
+    capped ~300 chars. Fetched lazily per call by the caller; any
+    failure (no lister, lister raises, no titled windows) yields
+    None so planning proceeds window-blind as before."""
+    if window_lister is None:
+        return None
+    try:
+        wins = window_lister()
+    except Exception:
+        return None
+    titles = []
+    for w in wins or []:
+        try:
+            t = str(w.get("title", "") if isinstance(w, dict) else w).strip()
+        except Exception:
+            continue
+        if t:
+            titles.append(t)
+    if not titles:
+        return None
+    return ("Open windows: " + " | ".join(titles))[:300]
+
+
 class OpenAICompatibleProvider:
     name = "openai-compatible"
 
     def __init__(self, api_key: str, base_url: str = "https://api.openai.com/v1",
                  model: str = "gpt-4o-mini", timeout: float = 30.0, transport=None,
-                 image_max_width: int = 960):
+                 image_max_width: int = 960, window_lister=None):
         self.api_key, self.base_url = api_key, base_url.rstrip("/")
         self.model, self.timeout, self.transport = model, timeout, transport
         self.image_max_width = int(image_max_width) if image_max_width else 0
+        # Optional callable returning [{"id","title"}, ...] (e.g. the
+        # input backend's list_windows). Settable post-construction by
+        # the session wiring; read lazily per plan call, uncaching.
+        self.window_lister = window_lister
         # Stable per-provider routing id (required by OpenCode Go/Zen
         # endpoints: HTTP 400 MissingSessionID without it).
         self._session_id = uuid.uuid4().hex
@@ -329,6 +364,9 @@ class OpenAICompatibleProvider:
         return [{"role": "assistant", "content": str(past)}
                 for past in list(history)[-10:]]
 
+    def _windows_text(self) -> str | None:
+        return _windows_context(getattr(self, "window_lister", None))
+
     def plan(self, instruction: str, frame: Frame, history: list[str]) -> list[Action]:
         png, factor = _downscaled_png(frame, self.image_max_width)
         image = base64.b64encode(png).decode()
@@ -339,6 +377,9 @@ class OpenAICompatibleProvider:
         dims = _dims_context(frame, factor)
         if dims:
             content.append({"type": "text", "text": dims})
+        wins = self._windows_text()
+        if wins:
+            content.append({"type": "text", "text": wins})
         content.append({"type": "image_url",
                         "image_url": {"url": f"data:image/png;base64,{image}"}})
         messages = ([{"role": "system", "content": _SYSTEM}]
@@ -360,6 +401,9 @@ class OpenAICompatibleProvider:
         dims = _dims_context(frame, factor)
         if dims:
             content.append({"type": "text", "text": dims})
+        wins = self._windows_text()
+        if wins:
+            content.append({"type": "text", "text": wins})
         content.append({"type": "image_url",
                         "image_url": {"url": f"data:image/png;base64,{image}"}})
         messages = ([{"role": "system", "content": _PLAN_SYSTEM}]
@@ -400,6 +444,9 @@ class OpenAICompatibleProvider:
         dims = _dims_context(frames[-1], factor)
         if dims:
             content.append({"type": "text", "text": dims})
+        wins = self._windows_text()
+        if wins:
+            content.append({"type": "text", "text": wins})
         messages = ([{"role": "system", "content": _SYSTEM}]
                     + self._history_messages(history)
                     + [{"role": "user", "content": content}])
