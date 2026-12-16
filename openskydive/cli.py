@@ -464,7 +464,12 @@ def main(argv=None) -> int:
                     "Not affiliated with OpenAI.")
     p.add_argument("--demo", action="store_true", help="headless end-to-end demo")
     p.add_argument("--gui", action="store_true",
-                   help="open the Tk control window (instruction entry, Run/Stop, cursor speed); needs tkinter + DISPLAY")
+                   help="open the control UI (web flight deck by default; "
+                        "instruction entry, live conversation, Run/Stop, cursor speed)")
+    p.add_argument("--gui-backend", choices=["web", "tk"], default="web",
+                   help="control UI implementation for --gui: web (local "
+                        "React flight deck served on 127.0.0.1, default) or "
+                        "tk (legacy Tk panel)")
     p.add_argument("--instruction", help="run one instruction and exit")
     p.add_argument("--backend", default="auto",
                    choices=["auto", "mock", "dexter", "d1-omni", "hybrid", "planned", "openai-compatible", "fallback", "realtime-audio"])
@@ -547,10 +552,14 @@ def main(argv=None) -> int:
         print(f"({n})")
 
     if getattr(args, "gui", False):
-        from .gui import run_gui
         listen_mode = "ptt" if getattr(args, "listen_ptt", False) else "toggle"
         try:
-            run_gui(session, listen_mode=listen_mode)
+            if getattr(args, "gui_backend", "web") == "tk":
+                from .gui import run_gui
+                run_gui(session, listen_mode=listen_mode)
+            else:
+                from .webui import run_web_gui
+                run_web_gui(session, listen_mode=listen_mode)
         except (BackendUnavailable, ProviderError, ValueError) as exc:
             print(f"openskydive: {exc}", file=sys.stderr)
             return 2
