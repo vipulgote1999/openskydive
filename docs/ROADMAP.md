@@ -510,6 +510,13 @@ re-perceive), complementing the mock-provider live-session mode.
 final user instruction+image message unchanged), so multi-step
 HTTP planning no longer re-derives progress from the screen alone.
 
+## Loop 57 — realtime history awareness (done, ongoing cycle)
+
+`RealtimeAudioProvider` sends the last 10 executed-action
+descriptions as a `Previous actions:` conversation item in both
+`plan` and `plan_from_audio` (only when history is non-empty, so
+empty-history event streams are unchanged).
+
 ## Permanently out of scope (unchanged)
 
 macOS/Windows, proprietary OpenAI code/models/benchmark claims,
