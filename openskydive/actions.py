@@ -7,6 +7,7 @@ KINDS = {
     "move", "click", "double_click", "right_click", "drag", "scroll",
     "type", "key", "wait", "open_app", "annotate", "overlay_text",
     "overlay_style", "speak", "delete_file", "send_message",
+    "activate_window",
 }
 
 
@@ -15,6 +16,7 @@ class Action:
     kind: str
     # move/click/...: x,y ints | type: text | key: keys | scroll: direction,amount
     # annotate: x,y,radius,label | open_app: app | delete_file/send_message: target/text
+    # activate_window: title (substring matched case-insensitively by backends)
     args: dict = field(default_factory=dict)
     source: str = ""  # provider that produced it (provenance for logs)
 
@@ -28,6 +30,12 @@ class Action:
                     raise TypeError(f"action {axis} must be an int, got {v!r}")
                 if v < 0:
                     raise ValueError(f"action {axis} must be >= 0")
+        if self.kind == "activate_window":
+            title = self.args.get("title")
+            if not isinstance(title, str):
+                raise TypeError(f"action title must be a str, got {title!r}")
+            if len(title.strip()) < 1:
+                raise ValueError("action title must be non-empty")
 
     @classmethod
     def from_dict(cls, data: dict, source: str = "") -> "Action":
