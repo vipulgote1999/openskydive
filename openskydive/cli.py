@@ -18,7 +18,7 @@ from pathlib import Path
 from .frames import BackendUnavailable, resolve_frame_source
 from .input_backends import resolve_input_backend
 from .overlay import resolve_overlay
-from .globalkey import start_global_watcher
+from .globalkey import start_global_watcher, start_toggle_watcher
 from .keywatch import KeyWatcher
 from .providers import ProviderError, resolve_provider
 from .safety import (
@@ -114,7 +114,7 @@ def _print_result(result, out=None) -> None:
 
 
 def _run_instruction(session, instruction: str, mode: str, global_esc: bool = True,
-                       inbox=None):
+                       inbox=None, toggle_shortcut: bool = False):
     """Run one instruction with the Esc-Esc key watcher live on a TTY.
 
     The watcher thread owns stdin only for the duration of the run
@@ -125,6 +125,7 @@ def _run_instruction(session, instruction: str, mode: str, global_esc: bool = Tr
     watcher = KeyWatcher(session, fd=0, inbox=inbox)
     started = False
     grabber = start_global_watcher(session) if global_esc else None
+    toggler = start_toggle_watcher(session) if toggle_shortcut else None
     try:
         if sys.stdin.isatty():
             started = watcher.start_watching()
@@ -134,6 +135,8 @@ def _run_instruction(session, instruction: str, mode: str, global_esc: bool = Tr
             watcher.stop_watching()
         if grabber is not None:
             grabber.stop_watching()
+        if toggler is not None:
+            toggler.stop_watching()
 
 
 def _write_events_json(path, results) -> None:
@@ -154,7 +157,8 @@ def _write_events_json(path, results) -> None:
                     "result_index": idx}) + "\n")
 
 
-def _run_voice_stream(session, stream, global_esc: bool = True):
+def _run_voice_stream(session, stream, global_esc: bool = True,
+                      toggle_shortcut: bool = False):
     """Early action (F3): each NEW actionable partial executes one
     further lookahead step (max_steps=1 per new partial) while the
     stream continues; when it ends, continue with the final
@@ -175,7 +179,8 @@ def _run_voice_stream(session, stream, global_esc: bool = True):
                 session.config.max_steps = 1
                 try:
                     result = _run_instruction(
-                        session, partial, "voice-partial", global_esc)
+                        session, partial, "voice-partial", global_esc,
+                        toggle_shortcut=toggle_shortcut)
                 finally:
                     session.config.max_steps = saved
                 partial_results.append(result)
@@ -184,10 +189,12 @@ def _run_voice_stream(session, stream, global_esc: bool = True):
         stream.close()
     final = stream.last_partial or last_acted
     if final and final != last_acted:
-        final_result = _run_instruction(session, final, "voice", global_esc)
+        final_result = _run_instruction(session, final, "voice", global_esc,
+                                   toggle_shortcut=toggle_shortcut)
         _print_result(final_result)
     elif final and not partial_results:
-        final_result = _run_instruction(session, final, "voice", global_esc)
+        final_result = _run_instruction(session, final, "voice", global_esc,
+                                   toggle_shortcut=toggle_shortcut)
         _print_result(final_result)
     return partial_results, final_result
 
@@ -301,7 +308,8 @@ def run_repl(args, session, speech_input) -> int:
                 continue
             line, mode = transcript, "voice"
         session.resume()
-        result = _run_instruction(session, line, mode, args.global_esc, inbox=inbox)
+        result = _run_instruction(session, line, mode, args.global_esc, inbox=inbox,
+                                      toggle_shortcut=getattr(args, "toggle_shortcut", False))
         _print_result(result)
         repl_results.append(result)
         if getattr(args, "events_json", None):
@@ -333,6 +341,8 @@ def main(argv=None) -> int:
     p.add_argument("--global-esc", action=argparse.BooleanOptionalAction, default=True,
                    help="global unfocused Esc-Esc stop via X11 root grab (default on; "
                         "best-effort, needs DISPLAY)")
+    p.add_argument("--toggle-shortcut", action="store_true",
+                   help="global Ctrl+Shift+O toggles the session stop while an instruction runs (X11, best-effort)")
     p.add_argument("--voice-stream", action="store_true",
                    help="streaming STT (OPENSKYDIVE_STT_STREAM_CMD): "
                         "act on the first actionable partial, then continue on the final")
@@ -392,7 +402,8 @@ def main(argv=None) -> int:
         if stream is None:
             return 2
         partial_results, final_result = _run_voice_stream(
-            session, stream, args.global_esc)
+            session, stream, args.global_esc,
+            toggle_shortcut=getattr(args, "toggle_shortcut", False))
         if args.events_json:
             _write_events_json(args.events_json,
                                [*partial_results, final_result])
@@ -411,7 +422,8 @@ def main(argv=None) -> int:
             print("openskydive: no instruction (use --instruction, --voice, or run interactively)",
                   file=sys.stderr)
             return 2
-        result = _run_instruction(session, instruction, mode, args.global_esc)
+        result = _run_instruction(session, instruction, mode, args.global_esc,
+                                      toggle_shortcut=getattr(args, "toggle_shortcut", False))
         _print_result(result)
         if args.events_json:
             _write_events_json(args.events_json, [result])
