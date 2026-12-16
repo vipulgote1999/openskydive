@@ -1327,7 +1327,10 @@ class TkOverlay:
         deterministic per-bar variation). None clears the pill."""
         self.listening_level = level
         self.canvas.delete(LISTEN_TAG)
-        if level is not None:
+        # Canvas pill is a FALLBACK only: when the floating widget
+        # exists it is the single listening indicator (drawing both
+        # duplicated the UI, user-reported 2026-12-16).
+        if level is not None and getattr(self, "_widget", None) is None:
             try:
                 lvl = max(0.0, min(1.0, float(level)))
             except (TypeError, ValueError):
