@@ -903,6 +903,74 @@ class TestDexterVlaSession(unittest.TestCase):
         self.assertEqual(obs[0]["text"] if "text" in obs[0] else "ok", "ok")
         self.assertEqual(provider.server_model, "dexter-1-0.8b")
 
+    def test_plan_stream_requests_action_on_newest_obs_only(self):
+        try:
+            import msgpack  # noqa: F401
+            from PIL import Image  # noqa: F401
+        except ImportError:
+            self.skipTest("dexter client deps (msgpack/Pillow) not installed")
+        import msgpack
+        from openskydive.frames import SyntheticFrameSource
+        from openskydive.providers import DexterProvider
+
+        sent: list[dict] = []
+
+        class FakeWS:
+            session_id = None
+
+            def send(self, data):
+                sent.append(msgpack.unpackb(data))
+
+            def recv(self, timeout=None):
+                last = sent[-1]
+                kind = last["type"]
+                if kind == "config":
+                    reply = {"type": "server_config", "protocol_version": 106,
+                             "control_hz": 30, "model": "dexter-1-0.8b"}
+                elif kind == "view":
+                    reply = {"type": "view_set",
+                             "capture": {"x": 0, "y": 0, "w": 320, "h": 200}}
+                elif kind == "warmup":
+                    reply = {"type": "warmup_done"}
+                elif kind == "session_begin":
+                    self.session_id = last["session_id"]
+                    reply = {"type": "session_ready",
+                             "session_id": self.session_id}
+                elif kind == "obs":
+                    if last["request"]:
+                        # Real server starts a model call as soon as an obs
+                        # requests one. Requesting on an earlier obs grounds
+                        # the action against that stale frame.
+                        reply = {"type": "actions",
+                                 "session_id": self.session_id,
+                                 "rows": [[0.5, 0.5, 1, 0, 0]],
+                                 "step_status": "none"}
+                    else:
+                        reply = {"type": "obs_ack",
+                                 "session_id": self.session_id,
+                                 "frame_id": last["frame_id"]}
+                elif kind == "session_end":
+                    reply = {"type": "session_ended",
+                             "session_id": last["session_id"]}
+                else:
+                    raise AssertionError(f"unexpected recv after {kind}")
+                return msgpack.packb(reply)
+
+            def close(self):
+                pass
+
+        src = SyntheticFrameSource(320, 200)
+        frames = [src.grab(i) for i in range(3)]
+        provider = DexterProvider(url="ws://127.0.0.1:8765/ws",
+                                  ws_connect=lambda *a, **k: FakeWS())
+        acts = provider.plan_stream("click the box", frames, [])
+        obs = [m for m in sent if m["type"] == "obs"]
+        self.assertEqual(len(obs), 12)
+        self.assertEqual([m["request"] for m in obs], [False] * 11 + [True])
+        self.assertEqual([m["frame_id"] for m in obs], list(range(12)))
+        self.assertEqual([a.kind for a in acts], ["click"])
+        self.assertEqual(acts[0].args, {"x": 160, "y": 100})
+
 
 class TestFallbackProvider(unittest.TestCase):
     def test_first_success_after_failure(self):
