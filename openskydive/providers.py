@@ -1187,16 +1187,24 @@ class PlannedHybridProvider:
                 self.errors.append(f"dexter grounding failed: {exc}")
                 return [step]  # planned coordinates as fallback
             if grounded:
-                # Live bug: Dexter sometimes grounds a planned click
-                # to a motion-only chunk (move, no press). Without
-                # the planned click the session just moves and stops
-                # ("Done" with nothing happening). The planned click
-                # has the correct rescaled coordinates, so use it
-                # directly and skip the stray motion.
+                # Dexter often grounds a planned click to a motion-only
+                # chunk (move, no press). Without a click the session
+                # just moves and stops. Keep the grounded position and
+                # turn the final move into the planned press there: LLM
+                # planned coords are guesses from the downscaled frame
+                # (live: planned 220,440 vs actual button 175,528), while
+                # Dexter's move lands on the element.
                 press_kinds = {"click", "double_click", "right_click"}
                 if (step.kind in press_kinds
                         and not any(a.kind in press_kinds
                                     for a in grounded)):
+                    moves = [a for a in grounded if a.kind == "move"
+                             and "x" in a.args and "y" in a.args]
+                    if moves:
+                        return [Action(step.kind,
+                                       {"x": moves[-1].args["x"],
+                                        "y": moves[-1].args["y"]},
+                                       moves[-1].source)]
                     return [step]
                 self._dexter_pending.extend(grounded[1:])
                 return [grounded[0]]
