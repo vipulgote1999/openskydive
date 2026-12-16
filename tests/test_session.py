@@ -1098,5 +1098,169 @@ class TestPersistentListening(unittest.TestCase):
         self.assertEqual(s.listening_level, 0.0)
 
 
+class TestTaskCompletionFixes(unittest.TestCase):
+    def test_failed_action_records_failed_context_for_next_plan(self):
+        from openskydive.frames import BackendUnavailable
+
+        class FailingBackend(SyntheticInputBackend):
+            def open_app(self, app):
+                raise BackendUnavailable(f"no such app {app!r}")
+
+        seen_histories = []
+
+        class RecoveringProvider:
+            name = "recovering"
+
+            def __init__(self):
+                self.calls = 0
+
+            def plan(self, instruction, frame, history):
+                self.calls += 1
+                seen_histories.append(list(history))
+                if self.calls == 1:
+                    return [Action("open_app", {"app": "nope"}, "recovering")]
+                if self.calls == 2:
+                    return [Action("open_url",
+                                   {"url": "https://www.youtube.com"},
+                                   "recovering")]
+                return []
+
+        backend = FailingBackend()
+        provider = RecoveringProvider()
+        s = AgentSession(
+            SyntheticFrameSource(320, 200), backend, provider,
+            guard=SafetyGuard(), overlay=HeadlessOverlay(),
+            config=SessionConfig(fps=50, frame_wait_timeout=0.05,
+                                 instant_commands=False))
+        r = s.run_instruction("open the video site")
+        self.assertEqual(r.blocked, ["open_app app='nope'"])
+        self.assertEqual(r.executed, ["open_url url='https://www.youtube.com'"])
+        self.assertEqual([a.kind for a in backend.executed], ["open_url"])
+        failed_line = next(
+            h for h in seen_histories[1]
+            if h.startswith("FAILED: open_app app='nope'"))
+        self.assertIn("no such app 'nope'", failed_line)
+        # Failure is persisted as a FAILED marker, not as an executed action.
+        self.assertIn(failed_line, s.history)
+        self.assertNotIn("open_app app='nope'", s.history)
+        self.assertIn("action-failed", [e.kind for e in r.events])
+        self.assertIsNone(r.stopped_by)
+
+    def test_identical_moves_do_not_trip_repeat_limit_before_click(self):
+        class MovesThenClick:
+            name = "moves-then-click"
+
+            def __init__(self):
+                self.calls = 0
+
+            def plan(self, instruction, frame, history):
+                self.calls += 1
+                if self.calls <= 4:
+                    return [Action("move", {"x": 10, "y": 10}, "m")]
+                if self.calls == 5:
+                    return [Action("click", {"x": 10, "y": 10}, "m")]
+                return []
+
+        s, backend = make_session(provider=MovesThenClick(),
+                                  max_identical_repeats=3,
+                                  instant_commands=False)
+        r = s.run_instruction("move there then click")
+        self.assertIsNone(r.stopped_by)
+        self.assertEqual([a.kind for a in backend.executed],
+                         ["move", "move", "move", "move", "click"])
+        self.assertNotIn("repeat-limit", [e.kind for e in r.events])
+
+    def test_repeated_identical_clicks_still_stop_at_repeat_limit(self):
+        class AlwaysClick:
+            name = "always-click"
+
+            def plan(self, instruction, frame, history):
+                return [Action("click", {"x": 42, "y": 77}, "p")]
+
+        s, backend = make_session(provider=AlwaysClick(),
+                                  max_identical_repeats=3,
+                                  instant_commands=False)
+        r = s.run_instruction("click the button")
+        self.assertEqual(r.stopped_by, "repeat-limit")
+        self.assertEqual(len(backend.executed), 3)
+
+    def test_held_input_released_on_stop_takeover_and_finally(self):
+        class TrackedBackend(SyntheticInputBackend):
+            def __init__(self):
+                super().__init__()
+                self.releases = 0
+
+            def release_all(self):
+                self.releases += 1
+                return super().release_all()
+
+        # Explicit stop releases held input.
+        backend = TrackedBackend()
+        backend.key_down("ctrl")
+        s = AgentSession(
+            SyntheticFrameSource(320, 200), backend, MockProvider(),
+            guard=SafetyGuard(), overlay=HeadlessOverlay(),
+            config=SessionConfig(fps=50, frame_wait_timeout=0.05))
+        s.stop()
+        self.assertGreaterEqual(backend.releases, 1)
+        self.assertEqual(backend.held_keys, [])
+
+        # Normal run completion releases in finally.
+        class OneClick:
+            name = "one-click"
+
+            def __init__(self):
+                self.calls = 0
+
+            def plan(self, instruction, frame, history):
+                self.calls += 1
+                if self.calls == 1:
+                    return [Action("click", {"x": 5, "y": 5}, "p")]
+                return []
+
+        backend2 = TrackedBackend()
+        s2 = AgentSession(
+            SyntheticFrameSource(320, 200), backend2, OneClick(),
+            guard=SafetyGuard(), overlay=HeadlessOverlay(),
+            config=SessionConfig(fps=50, frame_wait_timeout=0.05,
+                                 instant_commands=False))
+        s2.run_instruction("click")
+        self.assertGreaterEqual(backend2.releases, 1)
+
+        # Takeover pauses/releases immediately.
+        backend3 = TrackedBackend()
+        backend3.simulate_user_move(3, 4)
+        s3 = AgentSession(
+            SyntheticFrameSource(320, 200), backend3, MockProvider(),
+            guard=SafetyGuard(), overlay=HeadlessOverlay(),
+            config=SessionConfig(fps=50, frame_wait_timeout=0.05,
+                                 takeover_pause_timeout=0.1,
+                                 instant_commands=False))
+        r3 = s3.run_instruction("click the button")
+        self.assertEqual(r3.stopped_by, "takeover")
+        self.assertGreaterEqual(backend3.releases, 1)
+
+        # Backends exposing only let_go() are still cleaned up.
+        class LetGoBackend(SyntheticInputBackend):
+            release_all = None
+
+            def __init__(self):
+                super().__init__()
+                self.let_go_calls = 0
+
+            def let_go(self):
+                self.let_go_calls += 1
+                return []
+
+        backend4 = LetGoBackend()
+        s4 = AgentSession(
+            SyntheticFrameSource(320, 200), backend4, OneClick(),
+            guard=SafetyGuard(), overlay=HeadlessOverlay(),
+            config=SessionConfig(fps=50, frame_wait_timeout=0.05,
+                                 instant_commands=False))
+        s4.run_instruction("click")
+        self.assertGreaterEqual(backend4.let_go_calls, 1)
+
+
 if __name__ == "__main__":
     unittest.main()
