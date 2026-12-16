@@ -112,6 +112,19 @@ class TestD1OmniProvider(unittest.TestCase):
         b64 = payload["files"][0].split(",", 1)[1]
         self.assertEqual(base64.b64decode(b64)[:4], b"RIFF")
 
+    def test_plan_from_audio_region_question_references_spoken_instruction(self):
+        # The region question must point at the audio itself; with an
+        # empty instruction text interpolated the model has nothing
+        # to ground the choice on (live realtime-audio requirement).
+        capture = []
+        p = D1OmniProvider(transport=fake_transport(
+            {"answers": {"region": {"choice": "top-left"},
+                         "done": {"noul": 0.0}}}, capture))
+        p.plan_from_audio([b"\x00\x00" * 1600], FRAME, [])
+        q = capture[0]["questions"]["region"]["instructions"]
+        self.assertIn("spoken instruction", q)
+        self.assertIn("attached audio", q)
+
     def test_unreachable_server_is_a_clear_provider_error(self):
         p = D1OmniProvider(url="http://127.0.0.1:9/v1/systemone", timeout=1)
         with patch("urllib.request.urlopen", side_effect=OSError("refused")):
