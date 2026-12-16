@@ -26,6 +26,21 @@ class TestCli(unittest.TestCase):
         self.assertIn("Exec=openskydive", text)
         self.assertIn("Terminal=true", text)
 
+    def test_gui_without_tk_or_display_is_clear_error(self):
+        import os
+        saved = os.environ.pop("DISPLAY", None)
+        saved_wl = os.environ.pop("WAYLAND_DISPLAY", None)
+        try:
+            code, _out, err = run(["--gui", "--display-backend", "synthetic",
+                                   "--backend", "mock"])
+            self.assertEqual(code, 2)
+            self.assertTrue("tkinter" in err or "DISPLAY" in err, err)
+        finally:
+            if saved is not None:
+                os.environ["DISPLAY"] = saved
+            if saved_wl is not None:
+                os.environ["WAYLAND_DISPLAY"] = saved_wl
+
     def test_demo_exit_zero(self):
         code, out, _ = run(["--demo"])
         self.assertEqual(code, 0)
