@@ -289,16 +289,28 @@ class AgentSession:
         t = threading.Thread(target=target, daemon=True,
                              name="openskydive-plan")
         t.start()
-        # Chunked join (F3 during-action steering): while the plan is
-        # in flight, a queued steer abandons it — the late result is
-        # dropped (daemon thread) and the loop applies the steer.
-        # Without a timeout the join chunks forever until the plan
-        # returns or a steer preempts (same hang semantics as the old
-        # synchronous call, minus the uninterruptibility).
+        status = self._join_plan_thread(t, timeout)
+        if status == "steered":
+            return None, True, "steered"
+        if status == "alive":
+            return None, True, f"provider plan exceeded {timeout}s"
+        kind, val = box.get_nowait()
+        if kind == "err":
+            raise val
+        return val, False, None
+
+    def _join_plan_thread(self, t: threading.Thread,
+                          timeout: float | None) -> str:
+        """Chunked join shared by text and audio plans (F3): returns
+        "done" when the thread finished, "steered" when a queued steer
+        abandons it (late result dropped; daemon thread), or "alive"
+        when the timeout expired first. Without a timeout, chunks
+        forever until done/steered — same hang semantics as a direct
+        synchronous call, minus the uninterruptibility."""
         deadline = None if timeout is None else time.monotonic() + timeout
         while t.is_alive():
             if self._steer_pending():
-                return None, True, "steered"
+                return "steered"
             if deadline is None:
                 t.join(0.02)
                 continue
@@ -306,12 +318,7 @@ class AgentSession:
             if remaining <= 0:
                 break
             t.join(min(0.02, remaining))
-        if t.is_alive():
-            return None, True, f"provider plan exceeded {timeout}s"
-        kind, val = box.get_nowait()
-        if kind == "err":
-            raise val
-        return val, False, None
+        return "alive" if t.is_alive() else "done"
 
     def run_audio_instruction(self, chunks, input_mode: str = "voice-audio") -> SessionResult:
         """One audio-driven step: plan from audio chunks against the
@@ -320,6 +327,7 @@ class AgentSession:
         as the text loop, then stop (caller re-invokes per segment).
         Audio itself is never recorded in events (privacy)."""
         result = SessionResult(instruction="<audio>", input_mode=input_mode)
+        self._steer_applied = 0
         self.state = "running"
         self._event(result, "instruction", "<audio>")
         self._event(result, "input_mode", input_mode)
@@ -339,13 +347,53 @@ class AgentSession:
                         "provider has no plan_from_audio()")
             self.state = "idle"
             return result
-        try:
-            actions = plan_from_audio(chunks, frame, list(self.history))
-        except Exception as exc:
-            result.stopped_by = "stop"
-            self._event(result, "provider-error", str(exc))
-            self.state = "idle"
-            return result
+        # Interruptible like text plans (F3): on the chunked-join
+        # thread path whenever interruptible_plans is on or a provider
+        # timeout is configured; a queued steer abandons the slow
+        # audio plan (its actions never execute). Opt-out (and no
+        # timeout) keeps the legacy direct synchronous call.
+        timeout = self.config.provider_timeout_s
+        if timeout is None and not self.config.interruptible_plans:
+            try:
+                actions = plan_from_audio(chunks, frame, list(self.history))
+            except Exception as exc:
+                result.stopped_by = "stop"
+                self._event(result, "provider-error", str(exc))
+                self.state = "idle"
+                return result
+        else:
+            box: queue.Queue = queue.Queue(maxsize=1)
+
+            def _audio_target():
+                try:
+                    box.put(("ok", plan_from_audio(
+                        chunks, frame, list(self.history))))
+                except Exception as exc:
+                    box.put(("err", exc))
+
+            t = threading.Thread(target=_audio_target, daemon=True,
+                                 name="openskydive-plan-audio")
+            t.start()
+            status = self._join_plan_thread(t, timeout)
+            if status == "steered":
+                result.stopped_by = "steered"
+                self._event(result, "steered",
+                            "audio plan abandoned by queued steer")
+                self.state = "idle"
+                return result
+            if status == "alive":
+                result.stopped_by = "provider-timeout"
+                self._event(result, "provider-timeout",
+                            f"audio plan exceeded {timeout}s")
+                self.state = "idle"
+                return result
+            kind, val = box.get_nowait()
+            if kind == "err":
+                result.stopped_by = "stop"
+                self._event(result, "provider-error", str(val))
+                self.state = "idle"
+                return result
+            actions = val
         result.planned = len(actions)
         if not actions:
             self._event(result, "planner-done",
