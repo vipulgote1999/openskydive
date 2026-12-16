@@ -1,10 +1,11 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { getSnapshot, postQuit, postRun, postSpeed, postSteer, postStop } from "../api";
-import type { SessionEvent, SessionState, Snapshot, Turn } from "../types";
+import { getSnapshot, postConfirm, postMode, postQuit, postRun, postSpeed, postSteer, postStop } from "../api";
+import type { ConfirmRequest, SessionEvent, SessionState, Snapshot, Turn } from "../types";
 
 const EMPTY_STATE: SessionState = {
   running: false,
   sessionState: null,
+  mode: "drive",
   listening: false,
   listeningActive: false,
   listeningLevel: null,
@@ -20,6 +21,7 @@ const EMPTY_STATE: SessionState = {
 export interface SkydiveApi {
   turns: Turn[];
   state: SessionState;
+  pendingConfirm: ConfirmRequest | null;
   connected: boolean;
   loaded: boolean;
   error: string | null;
@@ -28,12 +30,15 @@ export interface SkydiveApi {
   steer: (text: string) => Promise<boolean>;
   stop: () => Promise<void>;
   setSpeed: (value: number) => Promise<void>;
+  setMode: (mode: string) => Promise<void>;
+  decideConfirm: (requestId: string, approve: boolean) => Promise<void>;
   quit: () => Promise<void>;
 }
 
 export function useSkydive(): SkydiveApi {
   const [turns, setTurns] = useState<Turn[]>([]);
   const [state, setState] = useState<SessionState>(EMPTY_STATE);
+  const [pendingConfirm, setPendingConfirm] = useState<ConfirmRequest | null>(null);
   const [connected, setConnected] = useState(false);
   const [loaded, setLoaded] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -42,6 +47,7 @@ export function useSkydive(): SkydiveApi {
   const applySnapshot = useCallback((snap: Snapshot) => {
     if (snap && Array.isArray(snap.turns)) setTurns(snap.turns);
     if (snap?.state) setState(snap.state);
+    if ("pendingConfirm" in snap) setPendingConfirm(snap.pendingConfirm ?? null);
   }, []);
 
   useEffect(() => {
@@ -90,12 +96,19 @@ export function useSkydive(): SkydiveApi {
         applySnapshot(payload.snapshot);
       } else if (kind === "state") {
         if (payload.state) setState(payload.state);
+      } else if (kind === "confirm_request") {
+        setPendingConfirm(payload.request ?? null);
+      } else if (kind === "confirm_resolved") {
+        setPendingConfirm((prev) =>
+          prev && prev.id === payload.requestId ? null : prev,
+        );
       } else if (kind === "shutdown") {
         setConnected(false);
       }
     };
 
-    const types = ["snapshot", "event", "turn_started", "turn_finished", "state", "shutdown"];
+    const types = ["snapshot", "event", "turn_started", "turn_finished", "state",
+      "confirm_request", "confirm_resolved", "shutdown"];
     const listeners: Array<[string, (ev: MessageEvent) => void]> = types.map((t) => {
       const fn = (ev: MessageEvent) => handle(t, ev);
       source.addEventListener(t, fn as EventListener);
@@ -155,6 +168,27 @@ export function useSkydive(): SkydiveApi {
     }, 120);
   }, []);
 
+  const setMode = useCallback(async (mode: string) => {
+    if (mode === state.mode) return;
+    try {
+      setError(null);
+      await postMode(mode);
+      setState((s) => ({ ...s, mode }));
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    }
+  }, [state.mode]);
+
+  const decideConfirm = useCallback(async (requestId: string, approve: boolean) => {
+    try {
+      setError(null);
+      await postConfirm(requestId, approve);
+      setPendingConfirm((prev) => (prev && prev.id === requestId ? null : prev));
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    }
+  }, []);
+
   const quit = useCallback(async () => {
     try {
       await postQuit();
@@ -168,6 +202,7 @@ export function useSkydive(): SkydiveApi {
   return {
     turns,
     state,
+    pendingConfirm,
     connected,
     loaded,
     error,
@@ -176,6 +211,8 @@ export function useSkydive(): SkydiveApi {
     steer,
     stop,
     setSpeed,
+    setMode,
+    decideConfirm,
     quit,
   };
 }
