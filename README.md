@@ -58,9 +58,20 @@ in the open?** Concretely:
 ### Control window (`--gui`)
 
 ![OpenSkydive control window](assets/screenshot-gui.png)
-*The real `--gui` floating panel — instruction entry, Run/Stop, cursor
-speed, live status — captured live on Xvfb (1280×800, cropped to the
-panel). The backing session in this capture is synthetic/mock.*
+*The web Flight Deck control UI (`--gui`) — live conversation and action
+timeline, Presence Orb, Drive/Dry-run/Guide mode switch, risky-action
+approval card, cursor speed and listening strip. The backing session in
+this capture is synthetic/mock.*
+
+The default `--gui` is the **web Flight Deck**: a React/Vite frontend
+(`web/`) with a locally bundled static build, served by the stdlib-only
+HTTP/SSE server in `openskydive/webui.py` on `127.0.0.1` and opened in a
+Chromium/Chrome app window (`--app=`). It shows the live
+conversation/action timeline, a state-reactive Presence Orb, a
+Drive/Dry-run/Guide mode switch, an approval card for risky actions,
+cursor speed control, and a voice/listening strip. `--gui-backend tk`
+keeps the legacy Tk panel. See [`web/README.md`](web/README.md) for
+frontend development and building; no Node or npm is needed at runtime.
 
 ### On-screen annotation overlay
 
@@ -142,6 +153,47 @@ between steps, during execution pacing, and — with interruptible plans
 executed action lands in the event log with its risk score, ready for
 `--events-json` export or deterministic replay.
 
+## Freefall-inspired improvements
+
+Inspired by a clean-room review of the open-source Freefall app (see
+[`docs/FREEFALL-ANALYSIS.md`](docs/FREEFALL-ANALYSIS.md) for the feature
+comparison and remaining gaps):
+
+- **Instant local commands** (`openskydive/instant.py`): simple commands
+  — scroll/pages, `click`/right/double-click, quoted/guarded `type`,
+  `press` chords, `open <app>`, and 15-second `again`/`a little more`
+  repeat — match locally before any planner call. They still pass
+  through the same safety guard, mode handling, and input executor;
+  `--no-instant-commands` disables matching.
+- **Control modes** (`--mode drive|dry-run|guide`, also the web Flight
+  Deck switch while idle): **Drive** (default) uses real input;
+  **Dry-run** plans and records `would_execute` previews without sending
+  desktop input (overlay/speech still appear); **Guide** annotates and
+  speaks only and refuses acting commands with `guide-refused`.
+  Prompt-based providers receive a matching prompt hint.
+- **Risky-action approval card in the web UI**: when the web GUI is
+  active, risky actions are sent to the browser as an approval request
+  (`/api/confirm`) with an auto-deny timeout (30 s default), and Stop
+  denies any pending request. CLI/Tk confirmation behavior is unchanged
+  (`--auto-confirm-risky` remains the explicit CLI opt-in).
+- **Optional fast decision layer** (`openskydive/decide.py`):
+  `--decider off|local|openai-compatible` (or `OPENSKYDIVE_DECIDER`)
+  adds small typed decision questions (`addressed_to_agent` and
+  structured `risk`/`target`/`step_done`/`needs_replan` builders), with
+  offline regex heuristics or a structured OpenAI-compatible JSON
+  endpoint. It is currently wired into `--voice-stream` for the
+  voice-addressing check and fails open if the decider errors.
+- **Secret redaction** (`openskydive/redact.py`): provider error
+  messages scrub configured API keys/tokens, `Authorization` headers,
+  URL credentials, and token-shaped strings before display or logging,
+  so raw keys do not leak in errors.
+
+Remaining gaps relative to Freefall are tracked honestly in
+[`docs/FREEFALL-ANALYSIS.md`](docs/FREEFALL-ANALYSIS.md): no Background
+app-targeted-input mode, no native line-streaming planner dispatch,
+typing/decision use beyond the voice-addressing check, no bundled local
+STT/VAD, no MCP server, and no routines/tasks store yet.
+
 ## Try it (no API key, no display needed)
 
 ```bash
@@ -175,8 +227,23 @@ OPENSKYDIVE_D1_URL=http://127.0.0.1:8000/v1/systemone \
 # Interactive REPL (also: /voice /speed 2 /stop /resume /quit; lines typed while running steer the task):
 python3 -m openskydive
 
-# GUI control window (instruction entry, Run/Stop, cursor speed; needs tkinter + DISPLAY):
+# GUI control window — web Flight Deck by default (served locally, opened
+# in a Chromium/Chrome app window; needs a Chrome/Chromium browser + display):
 python3 -m openskydive --gui
+
+# Legacy Tk control panel (instruction entry, Run/Stop, cursor speed; needs tkinter + DISPLAY):
+python3 -m openskydive --gui --gui-backend tk
+
+# Control modes: drive (default), dry-run (preview only, no desktop input), guide (annotate/speak only)
+python3 -m openskydive --mode dry-run --instruction "scroll down 2"
+python3 -m openskydive --backend openai-compatible --mode guide --instruction "explain the screen"
+
+# Instant commands are on by default; disable them to always call the planner:
+python3 -m openskydive --no-instant-commands --instruction "scroll down 2"
+
+# Optional fast decider for voice-addressing checks (off by default; also OPENSKYDIVE_DECIDER)
+python3 -m openskydive --voice-stream --decider local
+python3 -m openskydive --voice --decider openai-compatible
 
 # Or install as a command:
 python3 -m pip install -e .    # provides `openskydive`
@@ -217,8 +284,12 @@ or retained by OpenSkydive.
 - **User always wins**: if you grab the mouse, the agent pauses until
   you resume it.
 - **Confirmation before irreversible actions** (sending, deleting):
-  denied by default; prompt on a TTY; `--auto-confirm-risky` is an
-  explicit opt-in.
+  denied by default; prompt on a TTY; in the web UI an approval card
+  asks in the browser (auto-deny on timeout, Stop denies pending);
+  `--auto-confirm-risky` is an explicit opt-in.
+- **Secret-safe errors**: provider error messages are redacted of
+  configured API keys/tokens, URL credentials, and token-shaped strings
+  (`openskydive/redact.py`).
 - **Blocked always**: destructive shell patterns (`rm -rf /`, `curl|sh`,
   `sudo shutdown`, credential strings…) can never execute.
 - Every executed action records a deterministic risk score (0–100; IP-literal transfers and credential+transfer score 70, command substitution 60) in
@@ -269,6 +340,12 @@ or retained by OpenSkydive.
   `OPENSKYDIVE_REALTIME_URL`.
 - **No speed/accuracy benchmark claims are made** (OpenAI's 17–26× and
   OSWorld numbers are *their* model's, per `SPEC.md` E6).
+- **Freefall comparison gaps** (not implemented in this pass; see
+  [`docs/FREEFALL-ANALYSIS.md`](docs/FREEFALL-ANALYSIS.md)): Background
+  app-targeted-input mode, native line-by-line streaming planner
+  dispatch/StreamGuard, typed decider use beyond the voice-addressing
+  check, bundled local STT/VAD, an MCP server, and routines/tasks/app
+  notes stores.
 
 ## Benchmarks
 
@@ -287,6 +364,8 @@ Local regression harness only — not an OSWorld/GPT-class claim (see SPEC F14).
 
 - [`SPEC.md`](SPEC.md) — parity matrix (F1–F17) + evidence ledger (E1–E9): what Skydive does, what we do, what is measured vs unknown.
 - [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md) — every recorded run: latencies, live desktop attempts (including the failures), loop notes.
+- [`docs/FREEFALL-ANALYSIS.md`](docs/FREEFALL-ANALYSIS.md) — Freefall reverse-engineering/architecture review and honest feature comparison with OpenSkydive.
+- [`web/README.md`](web/README.md) — web Flight Deck frontend architecture, development/build commands, and generated assets.
 - [`docs/DEXTER.md`](docs/DEXTER.md) — Dexter-1 server setup, `vla_protocol` flow, measured RTX 3050 results.
 - [`docs/D1-OMNI.md`](docs/D1-OMNI.md) — d1-Omni-2B quantized serving guide and pilot measurements.
 - [`docs/MODEL-RESEARCH-2026-12-16.md`](docs/MODEL-RESEARCH-2026-12-16.md) — which small open model can rival Skydive at ms latency (evidence for the Dexter/d1-Omni choices).
