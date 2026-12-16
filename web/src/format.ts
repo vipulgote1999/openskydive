@@ -151,6 +151,27 @@ export function presentEvent(ev: SessionEvent): EventPresentation {
       };
     case "steer":
       return { label: "Steered", detail: ev.text, tone: "user", glyph: "steer" };
+    case "instant":
+      return {
+        label: "Instant command",
+        detail: ev.text || "Matched locally — no model call.",
+        tone: "info",
+        glyph: "sparkle",
+      };
+    case "dry-run":
+      return {
+        label: "Dry-run preview",
+        detail: ev.action || ev.text,
+        tone: "info",
+        glyph: "eye",
+      };
+    case "guide-refused":
+      return {
+        label: "Guide mode — not acted",
+        detail: ev.text || "Guide only points, draws and speaks.",
+        tone: "paused",
+        glyph: "hand",
+      };
     default:
       return {
         label: titleCase((ev.kind || "update").replace(/[-_]/g, " ")),
@@ -159,6 +180,16 @@ export function presentEvent(ev: SessionEvent): EventPresentation {
         glyph: "sparkle",
       };
   }
+}
+
+export const CONTROL_MODES = [
+  { id: "drive", label: "Drive", hint: "Acts on your desktop with real mouse and keyboard input." },
+  { id: "dry-run", label: "Dry-run", hint: "Previews the plan and actions without sending desktop input." },
+  { id: "guide", label: "Guide", hint: "Points, circles and speaks only — never clicks or types." },
+] as const;
+
+export function modeLabel(mode: string): string {
+  return CONTROL_MODES.find((m) => m.id === mode)?.label || mode;
 }
 
 export interface OrbMode {
@@ -191,18 +222,29 @@ export function orbMode(state: SessionState, turns: Turn[]): OrbMode {
   if (state.running) {
     const last = active?.events[active.events.length - 1];
     const doing = last ? presentEvent(last).label.toLowerCase() : "reading the screen";
+    const modePrefix =
+      state.mode === "dry-run"
+        ? "Dry-run preview — no input is sent. "
+        : state.mode === "guide"
+          ? "Guide mode — pointing and drawing only. "
+          : "";
     return {
       mode: "running",
       title: "In flight",
-      subtitle: `Working on it — ${doing}. Watch the flight log fill in live.`,
-      caption: "Agent active",
+      subtitle: `${modePrefix}Working on it — ${doing}. Watch the flight log fill in live.`,
+      caption: state.mode === "drive" ? "Agent active" : modeLabel(state.mode),
     };
   }
   return {
     mode: "idle",
     title: "Standing by",
-    subtitle: "Tell OpenSkydive what to do. It watches the screen, plans the moves, and shows every step here.",
-    caption: "At your service",
+    subtitle:
+      state.mode === "dry-run"
+        ? "Dry-run mode: I plan and preview every action without touching your desktop."
+        : state.mode === "guide"
+          ? "Guide mode: I explain, point and draw — you stay in control of every click."
+          : "Tell OpenSkydive what to do. It watches the screen, plans the moves, and shows every step here.",
+    caption: state.mode === "drive" ? "At your service" : modeLabel(state.mode),
   };
 }
 
