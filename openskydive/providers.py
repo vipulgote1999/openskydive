@@ -401,10 +401,23 @@ class RealtimeAudioProvider:
                 continue  # malformed function arguments: skip, never guess
         return actions
 
+    def _history_event(self, history) -> dict | None:
+        past = [str(h) for h in list(history)[-10:] if str(h)]
+        if not past:
+            return None
+        return {"type": "conversation.item.create",
+                "item": {"type": "message", "role": "user",
+                         "content": [{"type": "input_text",
+                                      "text": "Previous actions: "
+                                      + "; ".join(past)}]}}
+
     def plan_from_audio(self, chunks, frame, history) -> list[Action]:
         events = [{"type": "input_audio_buffer.append",
                    "audio": base64.b64encode(bytes(c)).decode()}
                   for c in chunks]
+        hist = self._history_event(history)
+        if hist is not None:
+            events.insert(0, hist)
         events.append({"type": "input_audio_buffer.commit"})
         events.append({"type": "response.create",
                        "response": {"modalities": ["text"]}})
@@ -412,7 +425,11 @@ class RealtimeAudioProvider:
         return self._actions_from_events(responses)
 
     def plan(self, instruction: str, frame: Frame, history: list[str]) -> list[Action]:
-        events = [{"type": "conversation.item.create",
+        events = []
+        hist = self._history_event(history)
+        if hist is not None:
+            events.append(hist)
+        events += [{"type": "conversation.item.create",
                    "item": {"type": "message", "role": "user",
                             "content": [{"type": "input_text",
                                            "text": instruction}]}},

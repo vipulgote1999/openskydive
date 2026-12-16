@@ -187,6 +187,31 @@ class TestRealtimeAudioProvider(unittest.TestCase):
             self.assertEqual(
                 RealtimeAudioProvider(transport=lambda e: []).timeout, 30.0)
 
+    def test_history_item_sent_when_present(self):
+        from openskydive.providers import RealtimeAudioProvider
+        sent = []
+
+        def transport(events):
+            sent.extend(events)
+            return []
+
+        provider = RealtimeAudioProvider(transport=transport)
+        provider.plan_from_audio([b"\x01"], FRAME,
+                                 ["click x=1 y=2", "type text='hi'"])
+        hist = [e for e in sent
+                if e.get("type") == "conversation.item.create"]
+        self.assertEqual(len(hist), 1)
+        self.assertIn("click x=1 y=2",
+                      hist[0]["item"]["content"][0]["text"])
+        sent.clear()
+        provider.plan("open editor", FRAME, ["open_app name='editor'"])
+        hist = [e for e in sent if "Previous actions" in str(e)]
+        self.assertEqual(len(hist), 1)
+        sent.clear()
+        provider.plan("open editor", FRAME, [])
+        self.assertEqual([e for e in sent if "Previous actions" in str(e)],
+                         [])
+
     def test_plan_from_audio_sends_chunks_and_skips_bad_args(self):
         sent = []
 
