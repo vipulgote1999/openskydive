@@ -142,6 +142,43 @@ class TestInputBackends(unittest.TestCase):
             backend.press_key(("TAB", "ENTER", "ctrl", "s"))
         self.assertEqual(sent[0][-1], "Tab+Return+ctrl+s")
 
+    def test_ensure_focus_reactivates_expected_window(self):
+        # Focus drift (live Calc flow): another window came front
+        # between steps; typing must re-activate the expected window
+        # first instead of landing in the wrong app.
+        import openskydive.input_backends as ib
+        backend = object.__new__(ib.X11InputBackend)
+        backend._expected_window = "111"
+        activated = []
+        backend._active_window_id = lambda: "222"
+        backend._activate_window = lambda wid: activated.append(wid)
+        backend._ensure_focus()
+        self.assertEqual(activated, ["111"])
+
+    def test_ensure_focus_noop_when_expected_is_active(self):
+        import openskydive.input_backends as ib
+        backend = object.__new__(ib.X11InputBackend)
+        backend._expected_window = "111"
+        activated = []
+        backend._active_window_id = lambda: "111"
+        backend._activate_window = lambda wid: activated.append(wid)
+        backend._ensure_focus()
+        self.assertEqual(activated, [])
+
+    def test_press_key_ensures_focus_before_sending(self):
+        from unittest.mock import patch
+        import openskydive.input_backends as ib
+        backend = object.__new__(ib.X11InputBackend)
+        backend._expected_window = "111"
+        backend._active_window_id = lambda: "999"
+        order = []
+        backend._activate_window = lambda wid: order.append(("activate", wid))
+        with patch.object(ib, "_run",
+                          side_effect=lambda argv, **kw: order.append(("run", argv[-1]))):
+            backend.press_key(("Tab",))
+        self.assertEqual(order[0], ("activate", "111"))
+        self.assertEqual(order[-1], ("run", "Tab"))
+
     def test_cursor_speed_bounds(self):
         with self.assertRaises(ValueError):
             ActionExecutor(SyntheticInputBackend(), cursor_speed=99)
