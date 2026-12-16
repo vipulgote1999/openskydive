@@ -1186,3 +1186,21 @@ kind + X11 `list_windows()`/`activate_window(title)` on existing
 plumbing + planner-visible "Open windows:" context (lazy, capped
 300 chars, failures omitted) + mock focus parsing. Live read-only
 probe listed real windows. Full suite: 406 tests OK (41 skips).
+
+### Pill dedup + xed embed top-level fix (2026-12-16)
+
+- TkOverlay canvas listening pill now draws ONLY as fallback when
+  no FloatingStatusWidget exists — the widget is the single
+  listening indicator (RED/GREEN test with recording fake canvas).
+- xed embedding bug found by screenshot: Tk `winfo_id()` is a CHILD
+  window on this Tk build; socket.add_id(child) plugged the child
+  while the decorated top-level shell kept floating (duplicate
+  rendering in runs 2-5). Fix: announce `wm frame` top-level XID
+  (verified: winfo_id …824 vs wm-frame/xdotool …825). Rerun:
+  clean embed, no floating window (xed-panel-wide6.png).
+- Sidebar widening: attempted dconf key + GtkPaned position;
+  both ineffective live (paned position reads 0 via plugin API,
+  new windows do not re-read the key) and dconf restore could
+  clobber a user's dragged width — removed, documented in the
+  plugin; drag the splitter once (xed persists it). Run button
+  remains reachable when clipped, as in the first verification.
