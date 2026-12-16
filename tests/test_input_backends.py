@@ -66,7 +66,7 @@ class TestInputBackends(unittest.TestCase):
         backend = ib.X11InputBackend()
         tried = []
 
-        def fake_run(argv, stdin_text=None):
+        def fake_run(argv, stdin_text=None, **kw):
             tried.append(argv[1])
             if len(tried) == 1:
                 raise ib.BackendUnavailable("gtk-launch failed (2): no such app")
