@@ -532,6 +532,15 @@ dexter_bridge subprocess (target move gesture executed on the synthetic
 desktop), closing the session-level Dexter gap beyond the
 provider-level latency measure.
 
+## Loop 60 — dexter gesture coalescing + live portal dexter session (done, ongoing cycle)
+
+`gestures_to_actions` drops a move immediately before a
+click/double/right-click at identical coords (executors position
+the pointer for the click), so one-action-per-frame sessions
+advance Dexter chunks correctly. A gated live test drives a
+portal session via the shipped bridge and transfers foot focus
+with the coalesced click.
+
 ## Permanently out of scope (unchanged)
 
 macOS/Windows, proprietary OpenAI code/models/benchmark claims,

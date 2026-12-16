@@ -565,3 +565,30 @@ OpenSkydive dexter-session benchmark (dexter-session)
 PASS dexter-session-loop: elapsed=1.486s step_median=509.57ms frames=3 executed=['move x=100 y=80', 'move x=100 y=80', 'move x=100 y=80']
 ALL PASS: True
 ```
+
+## Loop 60 portal dexter-session live test (recorded)
+
+Gated: PortalFrameSource + DexterProvider(bridge subprocess) session click transfers foot focus (asserted by sway node id):
+
+```
+test_dexter_bridge_click_transfers_focus (tests.test_live_wayland.TestLivePortalDexterSession.test_dexter_bridge_click_transfers_focus) ... warn: wayland.c:1854: compositor does not implement the xdg-toplevel-icon protocol
+warn: wayland.c:1854: compositor does not implement the xdg-toplevel-icon protocol
+ err: render.c:4370: TIOCSWINSZ: Bad file descriptor
+/data/data/com.termux/files/usr/lib/python3.13/subprocess.py:1140: ResourceWarning: subprocess 30231 is still running
+  _warn("subprocess %s is still running" % self.pid,
+ResourceWarning: Enable tracemalloc to get the object allocation traceback
+/data/data/com.termux/files/usr/lib/python3.13/subprocess.py:1140: ResourceWarning: subprocess 30399 is still running
+  _warn("subprocess %s is still running" % self.pid,
+ResourceWarning: Enable tracemalloc to get the object allocation traceback
+/data/data/com.termux/files/usr/lib/python3.13/unittest/case.py:606: ResourceWarning: unclosed <socket.socket fd=3, family=1, type=1, proto=0, raddr=/data/data/com.termux/files/home/.runtime/wayland-1>
+  if method() is not None:
+ResourceWarning: Enable tracemalloc to get the object allocation traceback
+ok
+
+----------------------------------------------------------------------
+Ran 1 test in 11.368s
+
+OK
+warn: terminal.c:2034: slave exited with signal 1 (Hangup)
+warn: terminal.c:2034: slave exited with signal 1 (Hangup)
+```
