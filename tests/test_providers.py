@@ -182,6 +182,29 @@ class TestRealtimeAudioProvider(unittest.TestCase):
                             for e in sent))
 
 
+class TestDexterCmdTimeout(unittest.TestCase):
+    def test_cmd_transport_honours_provider_timeout(self):
+        import os
+        import sys
+        import tempfile
+        import time
+        with tempfile.TemporaryDirectory() as d:
+            script = os.path.join(d, "sleep_bridge.py")
+            with open(script, "w") as fh:
+                fh.write("import json,sys,time\n"
+                         "time.sleep(3)\n"
+                         "print(json.dumps({'gestures': []}))\n")
+            env = {"OPENSKYDIVE_DEXTER_CMD": f"{sys.executable} {script}",
+                   "OPENSKYDIVE_PROVIDER_TIMEOUT": "1"}
+            with patch.dict(os.environ, env):
+                from openskydive.providers import DexterProvider
+                provider = DexterProvider()
+                t0 = time.monotonic()
+                with self.assertRaises(ProviderError):
+                    provider.plan("click at 1,2", FRAME, [])
+                self.assertLess(time.monotonic() - t0, 2.5)
+
+
 class TestDexterProvider(unittest.TestCase):
     def test_gesture_mapping(self):
         acts = gestures_to_actions([

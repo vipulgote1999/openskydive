@@ -242,7 +242,7 @@ class DexterProvider:
                                    if self._prev_png else None),
         }
         r = subprocess.run(argv, input=json.dumps(payload), capture_output=True,
-                           text=True, timeout=60)
+                           text=True, timeout=self.timeout or 60)
         if r.returncode != 0:
             raise ProviderError(
                 f"dexter command failed ({r.returncode}): {(r.stderr or '').strip()[:200]}")
