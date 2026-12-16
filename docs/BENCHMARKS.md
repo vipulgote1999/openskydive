@@ -1040,3 +1040,18 @@ because no dialog was open (Alt+S then triggered Calc's Sheet menu);
 Enter in the name field also does not confirm this VCL dialog.
 Data layout in the saved sheet came from the mangled enter-data
 run (row 1 concatenated), though all values are present.
+
+### Calc save — verified sequence succeeds (2026-12-16, final)
+
+Deterministic key normalization (TAB/ENTER) fixed data entry:
+screenshot shows clean Name/Score bold header, Alice/91, Bob/78.
+Save via shipped dialogs helpers driven by direct backend acts:
+open_save_dialog -> ctrl+s failed detection (0.0 diff), File-menu
+click (21,46) + Save item click (45,356) opened the dialog
+(verified); name field click + Ctrl+A + type scores.ods;
+confirm_save_dialog confirmed via mnemonic-alt+s on step 1.
+~/Documents/scores.ods created (11,162 bytes); content.xml contains
+Name/Score/Alice/Bob/91/78; copied to
+/tmp/opencode/real-flows/scores.ods. Key-normalization fix:
+model-emitted uppercase TAB/ENTER keysyms silently no-op in
+xdotool, concatenating entries into one cell.
