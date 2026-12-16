@@ -18,15 +18,21 @@ malformed backend replies raise ``MalformedDecisionError`` (a subclass of
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
+import logging
 import math
 import os
 import re
+import threading
 import time
 import unicodedata
 import urllib.request
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Callable, Literal, Sequence
+
+from . import logging_utils as _logging_utils
+from .redact import redact
 
 if TYPE_CHECKING:
     from .ollaya import OllayaDecider
@@ -39,13 +45,18 @@ __all__ = [
     "OllayaDecider",
     "OpenAICompatibleDecider",
     "Question",
+    "TRAILING_INCOMPLETE",
+    "VoiceGateResult",
     "addressed_to_agent",
     "intent_complete",
+    "is_trailing_partial",
     "needs_replan",
     "resolve_decider",
     "risk",
     "step_done",
     "target",
+    "voice_gate",
+    "voice_gate_sync",
 ]
 
 
@@ -61,6 +72,126 @@ class MalformedDecisionError(DecisionError):
     failures, while callers that need to distinguish a bad backend reply
     (for example to fail closed) can catch this subtype.
     """
+
+
+def _logging_active() -> bool:
+    try:
+        return _logging_utils.get_logging_state() is not None
+    except Exception:
+        return False
+
+
+def _safe_log_endpoint(url: Any, *secrets: Any) -> str:
+    try:
+        text = str(url)
+    except Exception:
+        return "<unprintable>"
+    try:
+        text = re.sub(r"(?i)(://)[^/@?#]*@", r"\1[redacted]@", text)
+        if "?" in text:
+            text = text.split("?", 1)[0] + "?[redacted]"
+        if "#" in text:
+            text = text.split("#", 1)[0] + "#[redacted]"
+        extras = tuple(
+            secret for secret in secrets
+            if isinstance(secret, str) and len(secret) >= 8
+        )
+        return _logging_utils.redact(text, extras)
+    except Exception:
+        try:
+            return _logging_utils.redact(str(url))
+        except Exception:
+            return "[redacted]"
+
+
+def _question_log_dict(q: "Question") -> dict[str, Any]:
+    return {
+        "name": q.name,
+        "kind": q.kind,
+        "instructions": q.instructions,
+        "options": list(q.options) if q.options is not None else None,
+        "levels": q.levels,
+    }
+
+
+def _answer_log_dict(answer: "Answer") -> dict[str, Any]:
+    return {
+        "name": answer.name,
+        "kind": answer.kind,
+        "probability": answer.probability,
+        "choice": answer.choice,
+        "probabilities": (dict(answer.probabilities)
+                          if isinstance(answer.probabilities, dict) else None),
+        "score": answer.score,
+        "confidence": answer.confidence,
+        "latency_ms": answer.latency_ms,
+        "backend": answer.backend,
+    }
+
+
+def _decider_backend_label(decider: Any) -> str:
+    try:
+        backend = getattr(decider, "backend", None)
+        if isinstance(backend, str) and backend.strip():
+            return backend.strip()
+    except Exception:
+        pass
+    try:
+        name = getattr(decider, "name", None)
+        if isinstance(name, str) and name.strip():
+            return name.strip()
+    except Exception:
+        pass
+    return type(decider).__name__ if decider is not None else "none"
+
+
+def _emit_voice_gate_log(decider: Any, text: str, state: dict | None,
+                         result: "VoiceGateResult", *, threshold: Any,
+                         trailing_veto: bool = False,
+                         duration_ms: float = 0.0) -> None:
+    if not _logging_active():
+        return
+    try:
+        probs = dict(getattr(result, "probs", {}) or {})
+        error = getattr(result, "error", None)
+        verdict = bool(getattr(result, "verdict", True))
+        model = getattr(decider, "model", None) if decider is not None else None
+        backend = _decider_backend_label(decider)
+        _logging_utils.log_decision(
+            "decide.voice_gate",
+            questions=[
+                {"name": "addressed_to_agent", "kind": "predicate"},
+                {"name": "intent_complete", "kind": "predicate"},
+            ],
+            state={"text": text, "context": state},
+            answers=probs or None,
+            probability=(min(probs.values()) if probs else None),
+            reason=getattr(result, "reason", ""),
+            duration_ms=round(float(duration_ms), 3),
+            backend=backend,
+            model=model,
+            status="error" if error else "ok",
+            error=error,
+            extra={
+                "threshold": threshold,
+                "thresholds": {
+                    "addressed_to_agent": threshold,
+                    "intent_complete": threshold,
+                },
+                "probs": probs,
+                "cached": bool(getattr(result, "cached", False)),
+                "trailing_partial_veto": bool(trailing_veto),
+                "verdict": verdict,
+                "blocked": (not verdict) and not bool(error),
+                "fail_open": bool(error) or verdict,
+                "error_detail": error,
+                "gate_reason": getattr(result, "reason", ""),
+                "text_chars": len(text or ""),
+                "state_present": state is not None,
+            },
+        )
+    except Exception:
+        pass
 
 
 @dataclass
@@ -126,11 +257,7 @@ def addressed_to_agent() -> Question:
     return Question(
         name="addressed_to_agent",
         kind="predicate",
-        instructions=(
-            "Is this transcript chunk a request or instruction addressed to the computer "
-            "assistant (as opposed to background talk, a phone call, or the user talking "
-            "to someone else)?"
-        ),
+        instructions="`text` is a request or instruction for the computer assistant.",
     )
 
 
@@ -138,10 +265,7 @@ def intent_complete() -> Question:
     return Question(
         name="intent_complete",
         kind="predicate",
-        instructions=(
-            "Is the speaker's request complete enough to act on now, rather than a "
-            "mid-sentence, trailing-off, or self-correcting partial?"
-        ),
+        instructions="`text` contains a complete request.",
     )
 
 
@@ -319,6 +443,21 @@ REQUEST_OPENERS = re.compile(
 )
 
 
+def is_trailing_partial(text: str) -> bool:
+    """True for incomplete voice partials a model may wrongly score high.
+
+    Rejects fragments with fewer than two words and texts ending in a
+    trailing conjunction/article/preposition/filler or unfinished
+    punctuation (the same conservative heuristic used locally).
+    """
+    stripped = (text or "").strip()
+    if not stripped:
+        return True
+    if len(re.findall(r"\w+", stripped)) < 2:
+        return True
+    return bool(TRAILING_INCOMPLETE.search(stripped))
+
+
 def _intent_complete_level(text: str) -> float:
     """Conservative offline heuristic for whether a request is complete.
 
@@ -429,6 +568,7 @@ class LocalDecider:
         start = time.perf_counter()
         out: list[Answer] = []
         for q in questions:
+            # (per-answer latency below is measured from this shared start)
             answer = Answer(name=q.name, kind=q.kind, backend=self.name)
 
             if q.kind == "predicate":
@@ -490,6 +630,48 @@ class LocalDecider:
 
             answer.latency_ms = (time.perf_counter() - start) * 1000.0
             out.append(answer)
+        if _logging_active():
+            try:
+                total_ms = (time.perf_counter() - start) * 1000.0
+                predicate_probs = {
+                    answer.name: answer.probability for answer in out
+                    if answer.kind == "predicate"
+                }
+                choice_probs = {
+                    answer.name: answer.probabilities for answer in out
+                    if answer.kind == "choice"
+                }
+                score_values = {
+                    answer.name: answer.score for answer in out
+                    if answer.kind == "score"
+                }
+                _logging_utils.log_decision(
+                    "decide.local",
+                    questions=[_question_log_dict(q) for q in questions],
+                    state={"text": text, "images": len(images),
+                           "context": state},
+                    answers=[_answer_log_dict(a) for a in out],
+                    probability=(min(predicate_probs.values())
+                                 if predicate_probs else None),
+                    reason="local heuristic",
+                    duration_ms=round(total_ms, 3),
+                    backend=self.name,
+                    model=None,
+                    status="ok",
+                    extra={
+                        "predicate_probs": predicate_probs,
+                        "choice_probs": choice_probs,
+                        "scores": score_values,
+                        "answer_names": [a.name for a in out],
+                        "answer_latency_ms": [a.latency_ms for a in out],
+                        "total_latency_ms": round(total_ms, 3),
+                        "image_count": len(images),
+                        "text_chars": len(text or ""),
+                        "state_present": state is not None,
+                    },
+                )
+            except Exception:
+                pass
         return out
 
 
@@ -616,6 +798,11 @@ class OpenAICompatibleDecider:
         self.model = model
         self.timeout = timeout
         self._transport = transport
+        try:
+            if len(self.api_key) >= 8:
+                _logging_utils.remember_secret(self.api_key)
+        except Exception:
+            pass
 
     def _build_payload(
         self,
@@ -682,62 +869,388 @@ class OpenAICompatibleDecider:
     ) -> list[Answer]:
         if not questions:
             return []
-        if self._transport is None and not self.api_key:
-            raise DecisionError("OPENAI_API_KEY is not set for the decider")
-
+        active = _logging_active()
         start = time.perf_counter()
-        payload = self._build_payload(questions, text, images, state)
+        payload = None
+        response_for_log = None
+        answers_log: list[dict[str, Any]] | None = None
+        error_for_log: str | None = None
         try:
-            if self._transport is not None:
-                response = self._transport(payload)
-            else:
-                response = await asyncio.to_thread(self._post, payload)
-        except DecisionError:
-            raise
-        except Exception as exc:
-            raise DecisionError(f"decider request failed: {type(exc).__name__}") from exc
+            if self._transport is None and not self.api_key:
+                raise DecisionError("OPENAI_API_KEY is not set for the decider")
 
-        answers_raw = _extract_answers(response)
-        out: list[Answer] = []
-        for q in questions:
-            if q.name not in answers_raw:
-                raise MalformedDecisionError(f"missing answer for {q.name!r}")
-            raw = answers_raw[q.name]
-            answer = Answer(name=q.name, kind=q.kind, backend=self.name)
-
-            if q.kind == "predicate":
-                value = _number(
-                    _field_value(raw, "probability", q.name), q.name, "probability"
+            payload = self._build_payload(questions, text, images, state)
+            try:
+                if self._transport is not None:
+                    response = self._transport(payload)
+                else:
+                    response = await asyncio.to_thread(self._post, payload)
+            except DecisionError:
+                raise
+            except Exception as exc:
+                message = redact(str(exc), extra=(self.api_key,))
+                error_for_log = (
+                    f"decider request failed: {type(exc).__name__}: {message}"
                 )
-                answer.probability = _clamp(value, 0.0, 1.0)
-            elif q.kind == "score":
-                levels = q.levels or 5
-                value = _number(_field_value(raw, "score", q.name), q.name, "score")
-                answer.score = _clamp(value, 0.0, float(levels - 1))
-            else:
-                choice = _field_value(raw, "choice", q.name)
-                if not isinstance(choice, str) or not choice.strip():
-                    raise MalformedDecisionError(
-                        f"answer 'choice' for {q.name!r} must be a string"
+                raise DecisionError(
+                    f"decider request failed: {type(exc).__name__}"
+                ) from exc
+
+            response_for_log = response
+            answers_raw = _extract_answers(response)
+            out: list[Answer] = []
+            for q in questions:
+                if q.name not in answers_raw:
+                    raise MalformedDecisionError(f"missing answer for {q.name!r}")
+                raw = answers_raw[q.name]
+                answer = Answer(name=q.name, kind=q.kind, backend=self.name)
+
+                if q.kind == "predicate":
+                    value = _number(
+                        _field_value(raw, "probability", q.name), q.name,
+                        "probability"
                     )
-                options = list(q.options or [])
-                if options:
-                    if choice not in options:
-                        folded = [opt for opt in options if opt.casefold() == choice.casefold()]
-                        if len(folded) == 1:
-                            choice = folded[0]
-                        else:
-                            raise MalformedDecisionError(
-                                f"answer 'choice' for {q.name!r} is not an option"
-                            )
-                answer.choice = choice
-                answer.probabilities = (
-                    {opt: (1.0 if opt == choice else 0.0) for opt in options} if options else {}
-                )
+                    answer.probability = _clamp(value, 0.0, 1.0)
+                elif q.kind == "score":
+                    levels = q.levels or 5
+                    value = _number(_field_value(raw, "score", q.name),
+                                    q.name, "score")
+                    answer.score = _clamp(value, 0.0, float(levels - 1))
+                else:
+                    choice = _field_value(raw, "choice", q.name)
+                    if not isinstance(choice, str) or not choice.strip():
+                        raise MalformedDecisionError(
+                            f"answer 'choice' for {q.name!r} must be a string"
+                        )
+                    options = list(q.options or [])
+                    if options:
+                        if choice not in options:
+                            folded = [opt for opt in options
+                                      if opt.casefold() == choice.casefold()]
+                            if len(folded) == 1:
+                                choice = folded[0]
+                            else:
+                                raise MalformedDecisionError(
+                                    f"answer 'choice' for {q.name!r} is not an option"
+                                )
+                    answer.choice = choice
+                    answer.probabilities = (
+                        {opt: (1.0 if opt == choice else 0.0)
+                         for opt in options} if options else {}
+                    )
 
-            answer.latency_ms = (time.perf_counter() - start) * 1000.0
-            out.append(answer)
-        return out
+                answer.latency_ms = (time.perf_counter() - start) * 1000.0
+                out.append(answer)
+            answers_log = [_answer_log_dict(a) for a in out]
+            return out
+        except BaseException as exc:
+            if error_for_log is None:
+                try:
+                    error_for_log = redact(
+                        f"{type(exc).__name__}: {exc}", extra=(self.api_key,))
+                except Exception:
+                    error_for_log = type(exc).__name__
+            raise
+        finally:
+            if active:
+                try:
+                    assistant = None
+                    if isinstance(response_for_log, dict):
+                        try:
+                            assistant = (
+                                response_for_log.get("choices", [{}])[0]
+                                .get("message", {}).get("content"))
+                        except Exception:
+                            assistant = None
+                    answer_dicts = answers_log or []
+                    response_log = {
+                        "raw": response_for_log,
+                        "answers": answer_dicts,
+                        "assistant_content": assistant,
+                        "predicate_probs": {
+                            item.get("name"): item.get("probability")
+                            for item in answer_dicts
+                            if item.get("kind") == "predicate"
+                        },
+                        "choice_probs": {
+                            item.get("name"): item.get("probabilities")
+                            for item in answer_dicts
+                            if item.get("kind") == "choice"
+                        },
+                    }
+                    _logging_utils.log_model_call(
+                        "decide.openai-compatible",
+                        model=self.model,
+                        backend="openai-compatible",
+                        endpoint=_safe_log_endpoint(
+                            self.base_url.rstrip("/") + "/chat/completions",
+                            self.api_key),
+                        request=payload,
+                        response=response_log,
+                        duration_ms=round(
+                            (time.perf_counter() - start) * 1000.0, 3),
+                        status="error" if error_for_log is not None else "ok",
+                        error=error_for_log,
+                        extra={
+                            "api_key": (
+                                _logging_utils.MARK if self.api_key else ""),
+                            "has_api_key": bool(self.api_key),
+                            "timeout": self.timeout,
+                            "transport": (
+                                "injected" if self._transport is not None
+                                else "urllib"),
+                            "images": len(images),
+                        },
+                    )
+                except Exception:
+                    pass
+
+
+# ---------------------------------------------------------------------------
+# Voice addressing/intent gate
+
+
+VOICE_GATE_THRESHOLD = 0.5
+
+
+@dataclass
+class VoiceGateResult:
+    """Structured outcome of gating a voice transcript through the decider.
+
+    ``verdict`` is True when the transcript may be acted on (or the gate
+    failed open), False when the decider validly says it is not addressed
+    to the agent or not a complete intent. ``probs`` carries the valid
+    probabilities that were returned (when any), ``reason`` is a short
+    human-readable explanation, ``cached`` marks a memoized verdict, and
+    ``error`` carries a redacted failure detail for fail-open results
+    (None on valid/no-decider results).
+    """
+
+    verdict: bool
+    probs: dict[str, float] = field(default_factory=dict)
+    reason: str = ""
+    cached: bool = False
+    error: str | None = None
+
+    def __bool__(self) -> bool:
+        return bool(self.verdict)
+
+
+def _valid_gate_probability(value: Any) -> bool:
+    return (
+        not isinstance(value, bool)
+        and isinstance(value, (int, float))
+        and math.isfinite(float(value))
+        and 0.0 <= float(value) <= 1.0
+    )
+
+
+def _voice_gate_answers(answers: Any) -> tuple[dict[str, float], list[str]]:
+    """Extract predicate probabilities from a decider reply.
+
+    Accepts lists/tuples/generators of Answer-like objects (or dicts), and
+    rejects scalar strings/bytes/None. Returns ``(valid_probs, problems)``.
+    """
+    if isinstance(answers, (str, bytes, bytearray)) or answers is None:
+        normalized: list[Any] = []
+    elif isinstance(answers, (list, tuple)):
+        normalized = list(answers)
+    else:
+        try:
+            normalized = list(answers)
+        except TypeError:
+            normalized = []
+
+    raw_values: dict[str, Any] = {}
+    duplicates: list[str] = []
+    for answer in normalized:
+        if isinstance(answer, dict):
+            name = answer.get("name")
+            probability = answer.get("probability")
+        else:
+            name = getattr(answer, "name", None)
+            probability = getattr(answer, "probability", None)
+        if name in ("addressed_to_agent", "intent_complete"):
+            if name in raw_values:
+                if name not in duplicates:
+                    duplicates.append(name)
+            else:
+                raw_values[name] = probability
+
+    problems: list[str] = []
+    probs: dict[str, float] = {}
+    for name in ("addressed_to_agent", "intent_complete"):
+        if name in duplicates:
+            problems.append(f"duplicate answer for {name!r}")
+        elif name not in raw_values:
+            problems.append(f"missing answer for {name!r}")
+        elif not _valid_gate_probability(raw_values[name]):
+            problems.append(f"invalid probability for {name!r}")
+        else:
+            probs[name] = float(raw_values[name])
+    return probs, problems
+
+
+async def voice_gate(
+    decider: Any,
+    text: str,
+    *,
+    state: dict | None = None,
+    cache: dict[str, bool] | None = None,
+    threshold: float | None = None,
+) -> VoiceGateResult:
+    """Gate a voice transcript with the configured decider (async).
+
+    Asks for both ``addressed_to_agent`` and ``intent_complete`` in one
+    decider call. No decider / empty text / malformed answers / decider
+    exceptions fail open with ``verdict=True``. A valid low probability
+    (``< threshold``) blocks (``verdict=False``). Missing, malformed and
+    out-of-range answers are never cached; valid verdicts are memoized
+    under the exact ``text`` key when ``cache`` is provided.
+    """
+    gate_start = time.perf_counter()
+    log_threshold = threshold if threshold is not None else VOICE_GATE_THRESHOLD
+
+    def _finish(result: "VoiceGateResult", *,
+                trailing_veto: bool = False) -> VoiceGateResult:
+        _emit_voice_gate_log(
+            decider, text, state, result,
+            threshold=log_threshold,
+            trailing_veto=trailing_veto,
+            duration_ms=(time.perf_counter() - gate_start) * 1000.0,
+        )
+        return result
+
+    if cache is not None and text in cache:
+        value = cache[text]
+        if isinstance(value, VoiceGateResult):
+            result = VoiceGateResult(
+                verdict=bool(value.verdict), probs=dict(value.probs),
+                reason="cached", cached=True, error=None)
+        else:
+            result = VoiceGateResult(verdict=bool(value), reason="cached",
+                                     cached=True)
+        return _finish(result)
+    if decider is None:
+        return _finish(VoiceGateResult(verdict=True,
+                                       reason="decider disabled"))
+    if not text:
+        return _finish(VoiceGateResult(verdict=True,
+                                       reason="empty transcript"))
+    effective_threshold = threshold
+    if effective_threshold is None:
+        candidate = getattr(decider, "addressed_threshold", VOICE_GATE_THRESHOLD)
+        try:
+            candidate = float(candidate)
+        except (TypeError, ValueError):
+            candidate = VOICE_GATE_THRESHOLD
+        if not math.isfinite(candidate) or candidate <= 0:
+            candidate = VOICE_GATE_THRESHOLD
+        effective_threshold = candidate
+    log_threshold = effective_threshold
+    try:
+        raw = decider.decide(
+            [addressed_to_agent(), intent_complete()],
+            text=text,
+            state=state,
+        )
+        if inspect.isawaitable(raw):
+            answers = await raw
+        else:
+            answers = raw
+    except Exception as exc:
+        secret = getattr(decider, "api_key", "")
+        detail = redact(f"{type(exc).__name__}: {exc}",
+                        extra=(secret if isinstance(secret, str) else "",))
+        return _finish(VoiceGateResult(
+            verdict=True,
+            reason=f"fail-open: {detail}",
+            error=detail,
+        ))
+
+    probs, problems = _voice_gate_answers(answers)
+    if problems:
+        detail = redact("; ".join(problems))
+        return _finish(VoiceGateResult(
+            verdict=True,
+            probs=probs,
+            reason=f"fail-open: {detail}",
+            error=detail,
+        ))
+
+    addressed = probs["addressed_to_agent"]
+    intent = probs["intent_complete"]
+    addressed_ok = addressed >= effective_threshold
+    intent_ok = intent >= effective_threshold
+    verdict = addressed_ok and intent_ok
+    trailing_veto = False
+    if verdict and is_trailing_partial(text):
+        verdict = False
+        trailing_veto = True
+        reason = "trailing partial or incomplete request"
+    elif verdict:
+        reason = "addressed and complete"
+    elif not addressed_ok and not intent_ok:
+        reason = "not addressed to agent; intent incomplete"
+    elif not addressed_ok:
+        reason = "not addressed to agent"
+    else:
+        reason = "intent incomplete"
+    if cache is not None:
+        cache[text] = verdict
+    return _finish(VoiceGateResult(verdict=verdict, probs=probs,
+                                  reason=reason),
+                   trailing_veto=trailing_veto)
+
+
+def voice_gate_sync(
+    decider: Any,
+    text: str,
+    *,
+    state: dict | None = None,
+    cache: dict[str, bool] | None = None,
+    threshold: float | None = None,
+) -> VoiceGateResult:
+    """Synchronous wrapper around :func:`voice_gate` for thread callbacks.
+
+    Uses ``asyncio.run`` normally and falls back to a short-lived helper
+    thread when called from a thread that already has a running loop.
+    """
+    start = time.perf_counter()
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return asyncio.run(voice_gate(
+            decider, text, state=state, cache=cache, threshold=threshold))
+    box: dict[str, Any] = {}
+
+    def _runner() -> None:
+        try:
+            box["result"] = asyncio.run(voice_gate(
+                decider, text, state=state, cache=cache,
+                threshold=threshold))
+        except Exception as exc:  # defensive: never break the caller
+            box["error"] = exc
+
+    thread = threading.Thread(target=_runner, daemon=True,
+                              name="openskydive-voice-gate")
+    thread.start()
+    thread.join()
+    result = box.get("result")
+    if isinstance(result, VoiceGateResult):
+        return result
+    secret = getattr(decider, "api_key", "")
+    detail = redact(
+        f"{type(box.get('error')).__name__}: {box.get('error')}",
+        extra=(secret if isinstance(secret, str) else "",))
+    result = VoiceGateResult(verdict=True, reason=f"fail-open: {detail}",
+                             error=detail)
+    _emit_voice_gate_log(
+        decider, text, state, result,
+        threshold=threshold if threshold is not None else VOICE_GATE_THRESHOLD,
+        duration_ms=(time.perf_counter() - start) * 1000.0,
+    )
+    return result
 
 
 # ---------------------------------------------------------------------------

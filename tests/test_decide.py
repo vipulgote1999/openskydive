@@ -796,5 +796,183 @@ class TestResolveDecider(unittest.TestCase):
                     )
 
 
+class _GateFake:
+    name = "gate-fake"
+
+    def __init__(self, addressed=0.9, intent=0.9, *, drop=None,
+                 duplicate=None, raw=None, fail=None):
+        self.addressed = addressed
+        self.intent = intent
+        self.drop = drop
+        self.duplicate = duplicate
+        self.raw = raw
+        self.fail = fail
+        self.calls = []
+
+    async def decide(self, questions, *, text="", images=(), state=None):
+        self.calls.append(([q.name for q in questions], text, state))
+        if self.fail is not None:
+            raise self.fail
+        if self.raw is not None:
+            return self.raw
+        out = []
+        for q in questions:
+            if q.name == self.drop:
+                continue
+            probability = (self.addressed if q.name == "addressed_to_agent"
+                           else self.intent)
+            out.append(Answer(q.name, q.kind, probability=probability))
+        if self.duplicate:
+            original = next(a for a in out if a.name == self.duplicate)
+            out.append(Answer(original.name, original.kind,
+                              probability=original.probability))
+        return out
+
+
+class TestVoiceGate(unittest.TestCase):
+    def test_question_wording_and_trailing_partial_helper(self):
+        from openskydive.decide import is_trailing_partial
+        self.assertEqual(
+            addressed_to_agent().instructions,
+            "`text` is a request or instruction for the computer assistant.")
+        self.assertEqual(intent_complete().instructions,
+                         "`text` contains a complete request.")
+        for text in ("open the", "click the save button and", "open",
+                     "click,", "scroll down or"):
+            with self.subTest(text=text):
+                self.assertTrue(is_trailing_partial(text))
+        for text in ("open editor", "click the save button",
+                     "Open the editor."):
+            with self.subTest(text=text):
+                self.assertFalse(is_trailing_partial(text))
+
+    def test_no_decider_and_empty_text_allow(self):
+        from openskydive.decide import voice_gate
+        self.assertTrue(run(voice_gate(None, "open editor")).verdict)
+        d = _GateFake()
+        r = run(voice_gate(d, ""))
+        self.assertTrue(r.verdict)
+        self.assertEqual(d.calls, [])
+
+    def test_valid_pass_block_and_cache(self):
+        from openskydive.decide import voice_gate
+        d = _GateFake()
+        cache = {}
+        r = run(voice_gate(d, "open editor", cache=cache))
+        self.assertTrue(r.verdict)
+        self.assertEqual(r.probs,
+                         {"addressed_to_agent": 0.9, "intent_complete": 0.9})
+        self.assertFalse(r.cached)
+        self.assertIsNone(r.error)
+        self.assertEqual(cache, {"open editor": True})
+        r2 = run(voice_gate(d, "open editor", cache=cache))
+        self.assertTrue(r2.verdict)
+        self.assertTrue(r2.cached)
+        self.assertEqual(len(d.calls), 1)
+        r3 = run(voice_gate(_GateFake(addressed=0.4), "open editor"))
+        self.assertFalse(r3.verdict)
+        self.assertIn("not addressed", r3.reason)
+        r4 = run(voice_gate(_GateFake(intent=0.4), "open editor"))
+        self.assertFalse(r4.verdict)
+        self.assertEqual(r4.reason, "intent incomplete")
+        r5 = run(voice_gate(_GateFake(addressed=0.5, intent=0.5),
+                            "open editor"))
+        self.assertTrue(r5.verdict)
+
+    def test_trailing_veto_blocks_high_model_score(self):
+        from openskydive.decide import voice_gate
+        d = _GateFake(addressed=0.98, intent=0.98)
+        for text in ("open the", "click the save button and",
+                     "click the", "open"):
+            with self.subTest(text=text):
+                r = run(voice_gate(d, text))
+                self.assertFalse(r.verdict)
+                self.assertIn("trailing", r.reason)
+
+    def test_malformed_and_exception_fail_open_redacted_not_cached(self):
+        from openskydive.decide import voice_gate
+        cases = [
+            ("missing", dict(drop="intent_complete")),
+            ("duplicate", dict(duplicate="addressed_to_agent")),
+            ("raw_string", dict(raw="not iterable answers")),
+            ("raw_none", dict(raw=None)),
+            ("bad_bool", dict(raw=[
+                Answer("addressed_to_agent", "predicate", probability=True),
+                Answer("intent_complete", "predicate", probability=0.9),
+            ])),
+            ("out_of_range", dict(raw=[
+                Answer("addressed_to_agent", "predicate", probability=1.1),
+                Answer("intent_complete", "predicate", probability=0.9),
+            ])),
+        ]
+        for label, kwargs in cases:
+            if label == "raw_none":
+                d = _GateFake()
+                d.raw = None
+                # Simulate decider returning literal None rather than a list.
+                async def decide_none(questions, **kw):
+                    d.calls.append(([], "", None))
+                    return None
+                d.decide = decide_none
+            else:
+                d = _GateFake(**kwargs)
+            with self.subTest(case=label):
+                cache = {}
+                r = run(voice_gate(d, "open editor", cache=cache))
+                self.assertTrue(r.verdict)
+                self.assertIsNotNone(r.error)
+                self.assertFalse(r.cached)
+                self.assertEqual(cache, {})
+        secret = "sk-supersecretvalue123456"
+        d = _GateFake(fail=RuntimeError(
+            f"down Authorization: Bearer {secret}"))
+        cache = {}
+        r = run(voice_gate(d, "open editor", cache=cache))
+        self.assertTrue(r.verdict)
+        self.assertIn("RuntimeError", r.error)
+        self.assertNotIn(secret, r.error)
+        self.assertIn("[redacted]", r.error)
+        self.assertEqual(cache, {})
+
+    def test_per_decider_threshold_and_sync_wrapper(self):
+        from openskydive.decide import VoiceGateResult, voice_gate_sync
+
+        class ThresholdDecider(_GateFake):
+            addressed_threshold = 0.60
+
+        d = ThresholdDecider(addressed=0.55, intent=0.9)
+        r = voice_gate_sync(d, "open editor")
+        self.assertIsInstance(r, VoiceGateResult)
+        self.assertFalse(r.verdict)
+        self.assertTrue(voice_gate_sync(
+            ThresholdDecider(addressed=0.60, intent=0.60),
+            "open editor").verdict)
+        # Generic default stays 0.50.
+        self.assertTrue(voice_gate_sync(
+            _GateFake(addressed=0.55, intent=0.55), "open editor").verdict)
+
+    def test_generator_and_dict_answers_accepted(self):
+        from openskydive.decide import voice_gate
+
+        class GenDecider(_GateFake):
+            async def decide(self, questions, **kw):
+                return (
+                    Answer("addressed_to_agent", "predicate",
+                           probability=0.8),
+                    Answer("intent_complete", "predicate", probability=0.8),
+                )
+
+        self.assertTrue(run(voice_gate(GenDecider(), "open editor")).verdict)
+
+        class DictDecider(_GateFake):
+            async def decide(self, questions, **kw):
+                return [
+                    {"name": "addressed_to_agent", "probability": 0.8},
+                    {"name": "intent_complete", "probability": 0.8},
+                ]
+
+        self.assertTrue(run(voice_gate(DictDecider(), "open editor")).verdict)
+
+
 if __name__ == "__main__":
     unittest.main()
