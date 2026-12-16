@@ -797,12 +797,28 @@ class TestFallbackProvider(unittest.TestCase):
         import os
         saved = {k: os.environ.pop(k, None) for k in
                  ("OPENAI_API_KEY", "OPENSKYDIVE_DEXTER_WS_URL",
-                  "OPENSKYDIVE_DEXTER_CMD")}
+                  "OPENSKYDIVE_DEXTER_CMD", "OPENSKYDIVE_D1_URL")}
         try:
             prov, _ = resolve_provider("fallback")
             self.assertEqual(prov.name, "fallback")
             self.assertEqual([p.name for p in prov.providers], ["mock"])
         finally:
+            for k, v in saved.items():
+                if v is not None:
+                    os.environ[k] = v
+
+    def test_resolve_fallback_includes_d1_when_url_set(self):
+        import os
+        saved = {k: os.environ.pop(k, None) for k in
+                 ("OPENAI_API_KEY", "OPENSKYDIVE_DEXTER_WS_URL",
+                  "OPENSKYDIVE_DEXTER_CMD")}
+        os.environ["OPENSKYDIVE_D1_URL"] = "http://127.0.0.1:18080/v1/systemone"
+        try:
+            prov, _ = resolve_provider("fallback")
+            names = [p.name for p in prov.providers]
+            self.assertEqual(names, ["d1-omni", "mock"])
+        finally:
+            os.environ.pop("OPENSKYDIVE_D1_URL", None)
             for k, v in saved.items():
                 if v is not None:
                     os.environ[k] = v
