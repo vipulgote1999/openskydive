@@ -24,6 +24,7 @@ import re
 import unicodedata
 from dataclasses import dataclass
 
+from . import logging_utils as _logging
 from .actions import Action
 
 REPEAT_WINDOW_S = 15.0
@@ -151,6 +152,110 @@ class Intent:
     scale: float = 1.0
 
 
+def _log(event: str, data: dict | None = None, *, level: str = "DEBUG") -> None:
+    """Log an instant-grammar event; never disturb normal execution."""
+    try:
+        if (
+            level in ("WARNING", "ERROR")
+            and _logging.get_logging_state() is None
+        ):
+            return
+        _logging.log_event("instant", event, data or {}, level=level)
+    except Exception:
+        pass
+
+
+def _instruction_fields(raw: object) -> dict:
+    if not isinstance(raw, str):
+        return {"instruction_type": type(raw).__name__}
+    fields: dict = {"instruction_chars": len(raw)}
+    # Full instruction text follows the body-capture policy and is only
+    # included for bounded, reasonable-sized inputs.
+    if _logging.bodies_enabled() and len(raw) <= 2000:
+        fields["instruction"] = raw
+    return fields
+
+
+def _intent_fields(intent: "Intent") -> dict:
+    data = {
+        "kind": intent.kind,
+        "direction": intent.direction,
+        "amount": intent.amount,
+        "button": intent.button,
+        "count": intent.count,
+        "scale": intent.scale,
+    }
+    if intent.keys:
+        data["keys"] = list(intent.keys)
+    if intent.text:
+        data["text_chars"] = len(intent.text)
+        if _logging.bodies_enabled():
+            data["text"] = intent.text
+    return data
+
+
+def _miss(raw: object, reason: str, *, platform: str, app: str | None,
+          **extra) -> None:
+    data = {"reason": reason, "platform": platform}
+    if app is not None:
+        data["app"] = app
+    data.update(_instruction_fields(raw))
+    data.update(extra)
+    _log("miss", data, level="DEBUG")
+    return None
+
+
+def _matched(intent: "Intent", raw: str, *, platform: str,
+             app: str | None) -> "Intent":
+    data = {"platform": platform}
+    if app is not None:
+        data["app"] = app
+    data.update(_instruction_fields(raw))
+    data.update(_intent_fields(intent))
+    _log("matched", data, level="INFO")
+    return intent
+
+
+def _safe_action(intent: Intent, action: Action) -> dict:  # noqa: ARG001
+    args = dict(action.args)
+    if not _logging.bodies_enabled():
+        if isinstance(args.get("text"), str):
+            args["text_chars"] = len(args.pop("text"))
+        if isinstance(args.get("app"), str):
+            args["app_chars"] = len(args.pop("app"))
+    return {"kind": action.kind, "args": args}
+
+
+def _action_summary(action: Action, safe_args: dict) -> str:
+    bits = " ".join(f"{k}={v!r}" for k, v in sorted(safe_args.items()))
+    return f"{action.kind} {bits}".strip()
+
+
+def _planned(intent: Intent, actions: list[Action]) -> list[Action]:
+    safe_actions = [_safe_action(intent, action) for action in actions]
+    data = {
+        "intent_kind": intent.kind,
+        "action_count": len(actions),
+        "actions": safe_actions,
+        "action_summaries": [
+            _action_summary(action, entry["args"])
+            for action, entry in zip(actions, safe_actions)
+        ],
+    }
+    _log("planned", data, level="INFO")
+    return actions
+
+
+def _plan_empty(intent: Intent, reason: str, **extra) -> list[Action]:
+    data = {
+        "reason": reason,
+        "intent_kind": getattr(intent, "kind", None),
+    }
+    data.update(extra)
+    _log("plan_empty", data, level="DEBUG")
+    return []
+
+
 def _quoted(s: str) -> str | None:
     s = s.strip()
     if len(s) >= 2 and s[0] in _QUOTE_PAIRS and s[-1] == _QUOTE_PAIRS[s[0]]:
@@ -244,10 +349,15 @@ def match(
     the planner. `last_scroll` is (time, direction, amount) of the last
     scroll in this session, used by "again" / "a little more"."""
     if not isinstance(text, str):
-        return None
+        return _miss(text, "non_string", platform=platform, app=app)
     raw = text.strip()
-    if not raw or "\n" in raw or "\r" in raw or len(raw) > 400:
-        return None
+    if not raw:
+        return _miss(text, "empty", platform=platform, app=app)
+    if "\n" in raw or "\r" in raw:
+        return _miss(text, "multiline", platform=platform, app=app)
+    if len(raw) > 400:
+        return _miss(text, "too_long", platform=platform, app=app,
+                     max_chars=400)
     request = _POLITE.sub("", raw)
     m = _PLEASE_SUFFIX.search(request)
     if m:
@@ -255,7 +365,8 @@ def match(
     s = (request.replace("’", "'").replace("‘", "'")
          .replace("“", '"').replace("”", '"').rstrip(" .!").strip())
     if not s:
-        return None
+        return _miss(text, "empty_after_normalize", platform=platform,
+                     app=app)
     s = unicodedata.normalize("NFC", s)
     low = s.lower()
 
@@ -264,18 +375,22 @@ def match(
     if m_type:
         rest = m_type.group(1).strip()
         if not rest:
-            return None
+            return _miss(text, "type_missing_text", platform=platform,
+                         app=app)
         q = _quoted(rest)
         if q is not None:
             body = q
         else:
             if _ARTICLE.match(rest) or _TASKY.search(rest):
-                return None
+                return _miss(text, "type_task_like", platform=platform,
+                             app=app)
             body = rest
         if (not body or len(body) > MAX_TYPE_CHARS or "\n" in body
                 or "\r" in body or not body.isprintable()):
-            return None
-        return Intent("type", text=body)
+            return _miss(text, "type_invalid", platform=platform, app=app,
+                         body_chars=len(body))
+        return _matched(Intent("type", text=body), text,
+                        platform=platform, app=app)
 
     # open app: open <name> [app|application] / open the <name>
     m_open = re.fullmatch(r"open\s+(.+)", s, re.I)
@@ -295,8 +410,10 @@ def match(
             or re.search(r"\b(folder|directory|file|page|tab|window|url|website|link)\b", name, re.I)
             or name.lower() in {"it", "this", "that", "up"}
         ):
-            return None
-        return Intent("open", text=name)
+            return _miss(text, "open_rejected", platform=platform, app=app,
+                         name_chars=len(name))
+        return _matched(Intent("open", text=name), text,
+                        platform=platform, app=app)
 
     m = _SCROLL.match(low)
     if m:
@@ -305,11 +422,13 @@ def match(
         if m.group(2):
             notches = int(m.group(2))
             if not 1 <= notches <= MAX_NOTCHES:
-                return None
+                return _miss(text, "scroll_out_of_range", platform=platform,
+                             app=app, requested=notches, max_amount=MAX_NOTCHES)
         elif m.group(3):
             word = m.group(3)
             notches = 8 if "lot" in word else DEFAULT_NOTCHES if word == "more" else 1
-        return Intent("scroll", direction=direction, amount=notches)
+        return _matched(Intent("scroll", direction=direction, amount=notches),
+                        text, platform=platform, app=app)
 
     m = _PAGE_SCROLL.match(low)
     if m:
@@ -319,57 +438,81 @@ def match(
         else:
             pages = float(_NUM.get(m.group(3).lower()) or int(m.group(3)))
             if not 1 <= pages <= MAX_PAGES:
-                return None
-        return Intent("scroll", direction=direction,
-                      amount=max(1, int(round(pages * PAGE_NOTCHES))))
+                return _miss(text, "page_scroll_out_of_range",
+                             platform=platform, app=app, requested=pages,
+                             max_pages=MAX_PAGES)
+        return _matched(Intent("scroll", direction=direction,
+                               amount=max(1, int(round(pages * PAGE_NOTCHES)))),
+                        text, platform=platform, app=app)
 
     m = _PAGE_KEY.match(low)
     if m:
-        return Intent("scroll", direction="down" if m.group(1) == "down" else "up",
-                      amount=PAGE_NOTCHES)
+        return _matched(
+            Intent("scroll", direction="down" if m.group(1) == "down" else "up",
+                   amount=PAGE_NOTCHES),
+            text, platform=platform, app=app)
 
     if _ANOTHER_PAGE.match(low):
         if last_scroll is not None and now is not None:
             t, direction, amount = last_scroll
             if 0 <= now - t <= REPEAT_WINDOW_S and amount > 0:
-                return Intent("repeat", direction=direction, amount=amount)
-        return Intent("scroll", direction="down", amount=PAGE_NOTCHES)
+                return _matched(
+                    Intent("repeat", direction=direction, amount=amount),
+                    text, platform=platform, app=app)
+        return _matched(Intent("scroll", direction="down", amount=PAGE_NOTCHES),
+                        text, platform=platform, app=app)
 
     m = _TAB.match(low)
     if m:
         mod = "super" if platform == "macos" else "ctrl"
         keys = (mod, "Tab") if m.group(1).lower() == "next" else (mod, "shift", "Tab")
-        return Intent("press", keys=keys)
+        return _matched(Intent("press", keys=keys), text,
+                        platform=platform, app=app)
 
     m = _ZOOM.match(low)
     if m:
         mod = "super" if platform == "macos" else "ctrl"
-        return Intent("press", keys=(mod, "=" if m.group(1).lower() == "in" else "-"))
+        return _matched(
+            Intent("press", keys=(mod, "=" if m.group(1).lower() == "in" else "-")),
+            text, platform=platform, app=app)
 
     m_press = re.match(r"^press\s+(.*)$", s, re.I)
     if m_press:
         rest = m_press.group(1).strip()
         keys = _parse_chord(rest, platform)
         if keys is None:
-            return None
-        return Intent("press", keys=keys)
+            return _miss(text, "press_unparseable", platform=platform, app=app)
+        return _matched(Intent("press", keys=keys), text,
+                        platform=platform, app=app)
 
     m = _CLICK.match(low)
     if m:
         modifier = (m.group(1) or "").lower()
         if modifier == "double":
-            return Intent("click", count=2)
+            return _matched(Intent("click", count=2), text,
+                            platform=platform, app=app)
         if modifier == "right":
-            return Intent("click", button="right")
-        return Intent("click")
+            return _matched(Intent("click", button="right"), text,
+                            platform=platform, app=app)
+        return _matched(Intent("click"), text, platform=platform, app=app)
 
     m = _REPEAT.match(low)
-    if m and last_scroll is not None and now is not None:
+    if m:
+        if last_scroll is None or now is None:
+            return _miss(text, "repeat_without_scroll", platform=platform,
+                         app=app)
         t, direction, amount = last_scroll
-        if 0 <= now - t <= REPEAT_WINDOW_S and amount > 0:
+        age = now - t
+        if 0 <= age <= REPEAT_WINDOW_S and amount > 0:
             scale = 0.5 if m.group(2) else 1.0
-            return Intent("repeat", direction=direction, amount=amount, scale=scale)
-    return None
+            return _matched(
+                Intent("repeat", direction=direction, amount=amount,
+                       scale=scale),
+                text, platform=platform, app=app)
+        reason = ("repeat_no_amount" if amount <= 0 else "repeat_expired")
+        return _miss(text, reason, platform=platform, app=app,
+                     age_s=age, amount=amount)
+    return _miss(text, "no_match", platform=platform, app=app)
 
 
 def plan(intent: Intent, width: int, height: int,
@@ -377,40 +520,50 @@ def plan(intent: Intent, width: int, height: int,
     """Turn a matched Intent into OpenSkydive Actions, or [] when it
     cannot be executed on this frame (e.g. click without a pointer)."""
     if width <= 0 or height <= 0:
-        return []
+        return _plan_empty(intent, "invalid_frame_dimensions",
+                           width=width, height=height)
     source = "instant"
     if intent.kind == "scroll":
         amount = max(1, min(MAX_NOTCHES * 2, int(intent.amount)))
-        return [Action("scroll", {"direction": intent.direction, "amount": amount}, source)]
+        return _planned(intent, [
+            Action("scroll", {"direction": intent.direction, "amount": amount}, source)
+        ])
     if intent.kind == "repeat":
         amount = max(1, int(round(intent.amount * intent.scale)))
-        return [Action("scroll", {"direction": intent.direction, "amount": amount}, source)]
+        return _planned(intent, [
+            Action("scroll", {"direction": intent.direction, "amount": amount}, source)
+        ])
     if intent.kind == "press":
         if not intent.keys:
-            return []
+            return _plan_empty(intent, "empty_keys")
         keys = list(intent.keys)
         modifiers, key = _chord_args(tuple(keys))
-        return [Action("key", {
+        return _planned(intent, [Action("key", {
             "keys": keys,
             "modifiers": modifiers,
             "key": key,
-        }, source)]
+        }, source)])
     if intent.kind == "type":
-        return [Action("type", {"text": intent.text}, source)]
+        return _planned(intent, [Action("type", {"text": intent.text}, source)])
     if intent.kind == "open":
-        return [Action("open_app", {"app": intent.text}, source)]
+        return _planned(intent, [Action("open_app", {"app": intent.text}, source)])
     if intent.kind == "click":
         if pointer is None:
-            return []
+            return _plan_empty(intent, "no_pointer", width=width, height=height)
         x, y = int(pointer[0]), int(pointer[1])
         if not (0 <= x < width and 0 <= y < height):
-            return []
+            return _plan_empty(intent, "pointer_out_of_bounds", x=x, y=y,
+                               width=width, height=height)
         if intent.count >= 2:
-            return [Action("double_click", {"x": x, "y": y}, source)]
+            return _planned(intent, [
+                Action("double_click", {"x": x, "y": y}, source)
+            ])
         if intent.button == "right":
-            return [Action("right_click", {"x": x, "y": y}, source)]
-        return [Action("click", {"x": x, "y": y}, source)]
-    return []
+            return _planned(intent, [
+                Action("right_click", {"x": x, "y": y}, source)
+            ])
+        return _planned(intent, [Action("click", {"x": x, "y": y}, source)])
+    return _plan_empty(intent, "unsupported_intent_kind")
 
 
 def instant_actions(
