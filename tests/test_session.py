@@ -716,6 +716,37 @@ class TestSession(unittest.TestCase):
                             for e in sent))
         self.assertIsNone(r.stopped_by)
 
+    def test_audio_instruction_sets_listening_level_during_plan(self):
+        captured = {}
+
+        class CapturingAudioProvider:
+            name = "capture-audio"
+
+            def __init__(self):
+                self.session = None
+
+            def plan_from_audio(self, chunks, frame, history):
+                captured["during"] = self.session.listening_level
+                captured["overlay_levels"] = [
+                    e.get("level") for e in self.session.overlay.events
+                    if e["kind"] == "listening"]
+                return [Action("click", {"x": 7, "y": 8}, "capture-audio")]
+
+        provider = CapturingAudioProvider()
+        s, backend = make_session(provider=provider)
+        provider.session = s
+        self.assertIsNone(s.listening_level)
+        r = s.run_audio_instruction([b"\x01\x02"])
+        self.assertEqual(captured["during"], 0.0)
+        self.assertIsNotNone(captured["during"])
+        self.assertIn(0.0, captured["overlay_levels"])
+        self.assertIsNone(s.listening_level)
+        self.assertEqual(
+            [e.get("level") for e in s.overlay.events if e["kind"] == "listening"][-1],
+            None)
+        self.assertEqual([a.kind for a in backend.executed], ["click"])
+        self.assertIsNone(r.stopped_by)
+
     def test_steer_abandons_slow_audio_plan(self):
         # F3 audio parity: plan_from_audio runs on the same
         # chunked-join thread path as text plans (interruptible by

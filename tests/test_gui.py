@@ -92,6 +92,58 @@ class TestRunGuiHosting(unittest.TestCase):
         fake_win.mainloop.assert_called_once_with()
 
 
+class TestPollStatusListening(unittest.TestCase):
+    def _window(self, *, running, was_running, listening, last_result=None):
+        from types import SimpleNamespace
+
+        from openskydive.gui import ControlWindow
+
+        win = ControlWindow.__new__(ControlWindow)
+        win._was_running = was_running
+        win._was_listening = False
+        win.controller = SimpleNamespace(
+            running=running, last_result=last_result,
+            session=SimpleNamespace(listening_level=listening))
+        win.root = SimpleNamespace(
+            after=lambda ms, fn: setattr(win, "_rescheduled", (ms, fn)))
+        win._rescheduled = None
+        win._status_kwargs = {}
+
+        def config(**kw):
+            win._status_kwargs.update(kw)
+
+        win._status = SimpleNamespace(config=config)
+        return win
+
+    def test_listening_shows_amber_when_idle(self):
+        win = self._window(running=False, was_running=False, listening=0.5)
+        win._poll_status()
+        self.assertEqual(win._status_kwargs, {"text": "● Listening…", "fg": "#FBBF24"})
+        self.assertIsNotNone(win._rescheduled)
+
+    def test_listening_shows_amber_while_running(self):
+        win = self._window(running=True, was_running=True, listening=0.5)
+        win._poll_status()
+        self.assertEqual(win._status_kwargs["text"], "● Listening…")
+        self.assertEqual(win._status_kwargs["fg"], "#FBBF24")
+        self.assertIsNotNone(win._rescheduled)
+
+    def test_finished_transition_takes_precedence_over_listening(self):
+        from types import SimpleNamespace
+
+        win = self._window(running=False, was_running=True, listening=0.5,
+                           last_result=SimpleNamespace(executed=["click"]))
+        win._poll_status()
+        self.assertEqual(win._status_kwargs["text"], "● Done (1 executed)")
+        self.assertFalse(win._was_running)
+
+    def test_ready_restored_when_listening_clears(self):
+        win = self._window(running=False, was_running=False, listening=None)
+        win._was_listening = True
+        win._poll_status()
+        self.assertEqual(win._status_kwargs["text"], "● Ready")
+
+
 class TestParseSpeed(unittest.TestCase):
     def test_parse_speed_clamps_to_session_range(self):
         self.assertEqual(parse_speed("2"), 2.0)

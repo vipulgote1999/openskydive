@@ -53,6 +53,13 @@ class TestOverlay(unittest.TestCase):
         ov.annotate(10, 20, 5, "here")
         self.assertEqual([e["kind"] for e in ov.events], ["overlay_text", "annotate"])
 
+    def test_headless_set_listening_emits_event(self):
+        ov = HeadlessOverlay()
+        ov.set_listening(0.8)
+        ov.set_listening(None)
+        self.assertEqual(ov.events[-2], {"kind": "listening", "level": 0.8})
+        self.assertEqual(ov.events[-1], {"kind": "listening", "level": None})
+
     def test_headless_set_style_validates_and_records(self):
         ov = HeadlessOverlay()
         ov.set_style(bg="RED", fg="#00FF00", font_size=99)
