@@ -371,5 +371,76 @@ class TestLivePortalSessionLoop(unittest.TestCase):
                 foot.terminate()
 
 
+@unittest.skipUnless(
+    os.environ.get("OPENSKYDIVE_LIVE_PORTAL") == "1"
+    and os.environ.get("WAYLAND_DISPLAY")
+    and shutil.which("foot"),
+    "needs portal live wrapper (dbus+sway+pipewire+wireplumber+portal-wlr backend)")
+class TestLivePortalHttpSession(unittest.TestCase):
+    def test_http_provider_drives_portal_session_loop(self):
+        import socket
+        import sys
+        import tempfile
+        from pathlib import Path
+        from openskydive.input_backends import WaylandInputBackend
+        from openskydive.portal import PortalFrameSource
+        from openskydive.providers import OpenAICompatibleProvider
+        from openskydive.safety import SafetyGuard
+        from openskydive.session import AgentSession, SessionConfig
+
+        root = Path(__file__).resolve().parent.parent
+        server_script = root / "scripts" / "mock_openai_server.py"
+        sock = socket.socket()
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+        sock.close()
+        server = subprocess.Popen(
+            [sys.executable, str(server_script), "--port", str(port)],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        foot = None
+        src = None
+        try:
+            deadline = time.time() + 10
+            while time.time() < deadline:
+                try:
+                    with socket.create_connection(("127.0.0.1", port), timeout=0.5):
+                        break
+                except OSError:
+                    time.sleep(0.1)
+            else:
+                self.fail("fixture server did not start")
+            with tempfile.TemporaryDirectory() as d:
+                proof = os.path.join(d, "proof.txt")
+                foot = subprocess.Popen(["foot"])
+                src = PortalFrameSource(capture_timeout=45)
+                provider = OpenAICompatibleProvider(
+                    "test-key", base_url=f"http://127.0.0.1:{port}/v1")
+                session = AgentSession(
+                    src, WaylandInputBackend(), provider,
+                    guard=SafetyGuard(), overlay=None,
+                    config=SessionConfig(fps=1, frame_wait_timeout=25.0,
+                                         first_frame_timeout=60.0))
+                time.sleep(3.0)
+                result = session.run_instruction(
+                    f"type echo portal-http > {proof}")
+                self.assertTrue(result.executed, result.events)
+                deadline = time.time() + 8
+                while time.time() < deadline and not os.path.exists(proof):
+                    time.sleep(0.25)
+                self.assertTrue(os.path.exists(proof),
+                                "foot shell received no typed command via HTTP-driven session")
+                self.assertEqual(open(proof).read().strip(), "portal-http")
+        finally:
+            if src is not None:
+                src.close()
+            if foot is not None:
+                foot.terminate()
+            server.terminate()
+            try:
+                server.wait(timeout=5)
+            except Exception:
+                server.kill()
+
+
 if __name__ == "__main__":
     unittest.main()
