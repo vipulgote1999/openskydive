@@ -7,6 +7,92 @@ for measured results with live outputs.
 
 ## [Unreleased]
 
+### Speed optimizations
+- Reduced executor pacing delays (preserving cursor-speed scaling; `wait`
+  is 0-delay), added early frame-producer wakeups and adaptive
+  `post_action_settle_s` (0.05 s default, `SessionConfig`-only) for
+  desktop actions, and deduped consecutive identical static frames in the
+  model-facing stream. See `docs/SPEED-OPTIMIZATION.md` (local synthetic/
+  mock/fake-transport numbers only).
+- `OpenAICompatibleProvider` uses a bounded (16-entry) content-digest-keyed,
+  locked PNG/base64 cache; `DexterProvider` reuses a leased persistent
+  websocket/config/view/warmup across sequential grounding calls and a
+  content-keyed JPEG cache, reconnecting on resolution changes/stale
+  sockets. Every provider/wrapper exposes `clear_caches()` and `close()`;
+  caches store no `Frame` references and are cleared at task end.
+
+### Local Hex STT integration
+- Added stdlib `openskydive/hex_stt.py` and `scripts/hex_stt.py` wrapper
+  around the local external **Hex** CLI (`hex transcribe --json`,
+  Parakeet Unified English). CLI/overlay `resolve_speech_input()` selects
+  Hex automatically when `OPENSKYDIVE_STT_CMD` is unset and a recorder is
+  available; GUI `VoiceTranscriber` uses
+  `OPENSKYDIVE_GUI_STT=hex|whisper|auto` (default `auto`: Hex then
+  faster-whisper fallback).
+- Temp WAVs are deleted on completion/failure/timeout, structured `busy`
+  replies retry bounded (2 retries/3 attempts), errors are redacted/
+  bounded, and models remain external (not bundled). See `docs/LOCAL-STT.md`.
+
+### Completion verification
+- Added optional `openskydive/verify.py` (`HeuristicVerifier` and strict
+  screenshot `OpenAICompatibleVerifier`) with CLI `--verify
+  off|heuristic|local|openai-compatible[:model]` (env
+  `OPENSKYDIVE_VERIFIER`, default off) and `--max-re-verifications N`
+  (default 2; 0 = one attempt). The session verifies completion claims
+  before accepting them, retries rejected claims with verifier feedback,
+  records `SessionResult.verified`/`verification_reason`/`verification`,
+  emits `verify`/`verify-error`/`unverified` events, and stops with
+  `stopped_by=unverified` when exhausted.
+- Stop/steer precedence is preserved (including during verification),
+  dry-run previews are never completion evidence, verifier errors are
+  redacted, and a screenshot is sent only when a screenshot verifier is
+  configured.
+
+### Decision layer
+- Optional fast decider (`openskydive/decide.py`, `--decider
+  off|local|openai-compatible[:model]|ollaya[:model]`, env
+  `OPENSKYDIVE_DECIDER`) adds typed
+  `addressed_to_agent`/`intent_complete`/`target`/`step_done`/`risk`/
+  `needs_replan` builders. Hardened local risk heuristics with 7 more
+  languages, format-character stripping, mark/accent handling, and
+  underscore/hyphen-joined words (Freefall PRs #981/#629/#695).
+  `MalformedDecisionError` distinguishes malformed replies from transport
+  failures, and OpenAI-compatible Claude/Anthropic models omit rejected
+  `temperature` (#1062/#872).
+- Voice checking now asks `addressed_to_agent` + `intent_complete` in one
+  call, requires both valid probabilities >= 0.5, caches successful
+  verdicts per stream (failures never cached), and fails open with
+  redacted warnings (#1181). Added `OllayaDecider` (`openskydive/ollaya.py`)
+  for the local typed Ollaya HTTP daemon. Currently gates `--voice-stream`
+  addressing/intent, not the main planner. `docs/OLLAYA.md` records live
+  status honestly: daemon 0.12.0 active, but `laya:multilingual` is not
+  installed and model download is blocked by network failure — live
+  `POST /api/decide` remains unverified (unit/fake-transport only).
+
+### Safety, security, and robustness
+- Web UI HTTP/SSE hardening: loopback-only binding, `Host`/`Origin`
+  validation, required JSON `Content-Type`, 64 KiB body cap, chunked
+  `Transfer-Encoding` rejection with connection close, non-finite JSON
+  constant rejection, strict field types, and finite speed validation.
+- Race-safe approval handling: Stop permanently denies pending approvals
+  and rejects late/concurrent confirms; approval card is an accessible
+  `alertdialog` with focus trap/restore, Escape deny, and countdown
+  announcements; snapshot lock ordering prevents snapshot/confirm
+  deadlocks. Controller mode changes are atomic with submit; close joins
+  workers; stop joins hung plans.
+- Instant/safety PR hardening: curly-quote/NFC/whitespace/chord parsing
+  and right-modifier/punctuation aliases (#1101/#719/#1170/#1161/#642/
+  #280); shell deny rules for remote scripts via separators/substitution,
+  forced recursive `rm` variants, and backslash-newline continuations
+  (#1040/#430/#417/#1041).
+- Provider-leased connections/caches, `clear_caches()`/`close()` privacy
+  cleanup, interrupted-write refusal after close, and secret redaction
+  for errors across provider/decider/verifier/STT paths.
+- Replay validation (#218/#493/#764): line-numbered malformed JSON/field/
+  non-finite `action_args` diagnostics, missing/inaccessible path errors,
+  preserved truncated-tail behavior, structured script exit codes, and
+  instant-command replay coverage.
+
 ### Web UI
 - Migrated the default `--gui` control surface to the **web Flight Deck**:
   a React 19 + TypeScript + Vite frontend (`web/`) served by a stdlib-only
@@ -19,38 +105,14 @@ for measured results with live outputs.
   SSE fan-out, generated bloom/cursor cutout assets, reduced-motion and
   narrow-layout support.
 - Risky-action approval card in the browser (`confirm_via_ui` default
-  for the web GUI, `/api/confirm`, SSE `confirm_request`/`confirm_resolved`,
-  30 s auto-deny timeout; Stop denies pending approvals). CLI/Tk
-  confirmation behavior is unchanged.
-
-### Control modes and instant commands
-- `--mode drive|dry-run|guide` plus web UI mode switching: Drive uses
-  real input; Dry-run records `would_execute` previews and emits
-  `dry-run` events without sending desktop input; Guide annotates/speaks
-  only and refuses acting commands with `guide-refused`. Prompt-based
-  providers receive per-mode hints.
-- Instant local command matching (`openskydive/instant.py`): scroll/pages,
-  click/double/right-click, quoted/guarded `type`, `press` chords,
-  safe `open`, and 15 s `again`/`a little more`, executed through the same
-  safety guard, mode handling and input executor; `--no-instant-commands`
-  disables it.
-
-### Decision layer and safety
-- Optional fast decider layer (`openskydive/decide.py`):
-  `--decider off|local|openai-compatible` (or `OPENSKYDIVE_DECIDER`) with
-  typed `addressed_to_agent`/`target`/`step_done`/`risk`/`needs_replan`
-  questions, offline local heuristics, and structured OpenAI-compatible
-  JSON responses. Wired into `--voice-stream` voice-addressing checks
-  and fails open on decider errors.
-- Provider error secret redaction (`openskydive/redact.py`): configured
-  API keys/tokens, `Authorization` headers, URL credentials, query
-  tokens, and token-shaped strings are scrubbed from error messages.
-
-### Docs and tests
-- Added `docs/FREEFALL-ANALYSIS.md` (Freefall architecture review and
-  OpenSkydive comparison) and `web/README.md` (web UI dev/build docs).
-- Added tests for instant commands, control modes, web UI approvals/API,
-  decision layer, voice decider wiring, CLI controls, and redaction.
+  for the web GUI, `POST /api/confirm`, SSE `confirm_request`/
+  `confirm_resolved`, `pendingConfirm` snapshot field, 30 s auto-deny
+  timeout; Stop permanently denies pending approvals and rejects late
+  confirms). CLI/Tk confirmation behavior is unchanged.
+- Accessibility/state fixes (approval card focus/keyboard/Escape
+  semantics, live/unverified state handling, format labels for
+  `verify`/`verify-error`/`unverified` and approval states) and rebuilt
+  static bundle `index-DpIZiYvv.js` (`index-BdgjV6pQ.css`).
 
 ### Providers
 - Dexter-1 0.8B backend now speaks the real upstream binary
@@ -60,6 +122,20 @@ for measured results with live outputs.
   to Actions. Live-verified 2026-12-16 on RTX 3050 (model loaded on
   `cuda:0`, ~300 ms/model call). Client deps moved to the
   `openskydive[dexter]` extra. See `docs/DEXTER.md`.
+
+### Docs and tests
+- Added `docs/FREEFALL-ANALYSIS.md` (Freefall architecture review and
+  OpenSkydive comparison), `docs/FREEFALL-OPEN-PRS.md` (open-PR triage),
+  `docs/GHIDRA-FREEFALL.md` (static Ghidra binary analysis),
+  `docs/LOCAL-STT.md`, `docs/SPEED-OPTIMIZATION.md`, `docs/OLLAYA.md`,
+  and `web/README.md` (web UI dev/build docs). Updated README, web
+  README, benchmarks, and analysis docs.
+- Added/expanded tests for speed changes, Hex STT, completion
+  verification (unit + session integration), Ollaya/decider hardening,
+  voice decider caching/dual predicates, web UI approvals/API races/
+  verification streaming, replay validation, safety PR rules, and GUI
+  summary formatting. Fresh full headless suite: **793 tests OK
+  (skipped=42)** on 2026-12-16.
 
 ## [0.2.0]
 
