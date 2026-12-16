@@ -134,6 +134,54 @@ def _caption_layout(text: str, measure, x0: int = 12
     return items
 
 
+def _glyph_ink_rect(bb, ch: str, ascent: int, descent: int, pad: int = 1):
+    """Approximate ink rectangle for one glyph inside its Tk cell bbox
+    (F5 glyph shaping): whitespace -> None; horizontal trim by char
+    class ink fraction (centered, padded, clamped to the bbox);
+    vertical band by class (x-height, cap/tall, descender, low
+    punctuation, top accents). Heuristic by design — conservative
+    fractions + pad avoid clipping ink; multi-char text falls back
+    to the whole bbox at the call site."""
+    if not ch or not ch.strip():
+        return None
+    x1, y1, x2, y2 = bb
+    if x2 <= x1 or y2 <= y1:
+        return None
+    baseline = y1 + ascent
+    if ch in "iljI.,:;|'!":
+        frac = 0.45
+    elif ch in "WM@%":
+        frac = 0.95
+    elif ch in "ftr":
+        frac = 0.75
+    else:
+        frac = 0.82
+    w = x2 - x1
+    ink_w = w * frac
+    ix0 = x1 + (w - ink_w) / 2.0
+    ix1 = ix0 + ink_w
+    if ch in "gjpqy,":
+        iy0, iy1 = baseline - 0.59 * ascent, y2
+    elif ch in ".,:;":
+        iy0, iy1 = baseline - 0.12 * ascent, baseline + 0.02 * ascent
+    elif ch in "'`\"^~":
+        iy0, iy1 = y1, baseline - 0.45 * ascent
+    elif ch in "aceimnorsuvwxz":
+        iy0, iy1 = baseline - 0.59 * ascent, baseline
+    elif ch.isupper() or ch.isdigit() or ch in "bdfhklt":
+        iy0, iy1 = baseline - 0.72 * ascent, baseline
+    else:
+        iy0, iy1 = y1, y2
+    import math
+    rx0 = max(x1, int(math.floor(ix0)) - pad)
+    rx1 = min(x2, int(math.ceil(ix1)) + pad)
+    ry0 = max(y1, int(math.floor(iy0)) - pad)
+    ry1 = min(y2, int(math.ceil(iy1)) + pad)
+    if rx1 <= rx0 or ry1 <= ry0:
+        return None
+    return (rx0, ry0, rx1, ry1)
+
+
 def _oval_ring_rects(x1, y1, x2, y2, stroke_width: float = 4.0
                      ) -> list[tuple[int, int, int, int]]:
     """Glyph-perfect (per-row) rectangles covering an oval's stroke
@@ -597,6 +645,8 @@ class TkOverlay:
         self.on_stop = on_stop or (lambda: None)
         self.bg, self.fg = bg, fg
         self._font_size = 13
+        self._glyph_ascent = 14
+        self._glyph_descent = 3
         self._last_text = ""
         self.root = tk.Tk()
         self.root.title("OpenSkydive")
@@ -716,6 +766,21 @@ class TkOverlay:
                         continue
             except Exception:
                 pass
+            try:
+                if self.canvas.type(item) == "text":
+                    txt = str(self.canvas.itemcget(item, "text") or "")
+                    if len(txt) == 1:
+                        bb = self.canvas.bbox(item)
+                        if bb:
+                            ink = _glyph_ink_rect(
+                                bb, txt, self._glyph_ascent,
+                                self._glyph_descent)
+                            if ink:
+                                rects.append((ink[0], ink[1],
+                                              ink[2] - ink[0], ink[3] - ink[1]))
+                                continue
+            except Exception:
+                pass
             bb = self.canvas.bbox(item)
             if bb:
                 rects.append((bb[0], bb[1], bb[2] - bb[0], bb[3] - bb[1]))
@@ -825,6 +890,9 @@ class TkOverlay:
             font = tkfont.Font(root=self.root, family="TkDefaultFont",
                                size=self._font_size)
             layout = _caption_layout(self._last_text, font.measure, x0=12)
+            metrics = font.metrics()
+            self._glyph_ascent = int(metrics.get("ascent", self._glyph_ascent))
+            self._glyph_descent = int(metrics.get("descent", self._glyph_descent))
         except Exception:
             layout = None
         if layout is None:
@@ -901,6 +969,14 @@ def resolve_overlay(kind: str, on_stop=None):
                         "wayland layer-shell overlay (gtk-layer-shell)")
             except BackendUnavailable:
                 pass
+            # Positioned rendering before text-only notify: Tk via
+            # XWayland (DISPLAY is usually exported there too).
+            if os.environ.get("DISPLAY"):
+                try:
+                    return (TkOverlay(on_stop=on_stop),
+                            "tk overlay window (XWayland)")
+                except BackendUnavailable:
+                    pass
             try:
                 return WaylandOverlay(), "wayland overlay (notify-send)"
             except BackendUnavailable:
