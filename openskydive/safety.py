@@ -27,6 +27,478 @@ _TRANSFER_RE = re.compile(r"\b(curl|wget|upload|post|send|fetch|nc|ncat)\b", re.
 _URL_RE = re.compile(r"https?://|\b(?:\d{1,3}\.){3}\d{1,3}\b")
 _IP_RE = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
 _CMDSUB_RE = re.compile(r"\$\(|`")
+_CONTINUATION_RE = re.compile(r"\\\r?\n")
+
+_INTERPRETERS = (
+    r"(?:sh|bash|zsh|dash|ksh|fish|python[0-9.]*|perl|ruby|node|php|lua|tclsh|awk)"
+)
+_SHELL_CMD_PREFIX = (
+    r"(?:(?:sudo|doas|env|nohup|time|command|exec)\s+(?:-\S+\s+)*)*"
+    r"(?:(?:[A-Za-z_]\w*=\S+)\s+)*(?:[\w./-]*/)?"
+)
+_REMOTE_DOWNLOAD = r"\b(?:curl|wget)\b"
+_REMOTE_DOWNLOAD_RE = re.compile(_REMOTE_DOWNLOAD, re.I)
+_REMOTE_SCRIPT_PATTERNS = [
+    # Download piped/chained into a shell/interpreter, including through
+    # tee: curl ... | sh, curl ... && bash, wget ...; sh, curl ... | tee f | sh
+    re.compile(
+        _REMOTE_DOWNLOAD
+        + r"(?:(?!&&|;)[^\n])*?(?:\|\|?|&&|;)\s*"
+        + _SHELL_CMD_PREFIX
+        + _INTERPRETERS
+        + r"\b",
+        re.I,
+    ),
+    # sh/bash/zsh -c "$(curl ...)" or shell -c "`wget ...`"
+    re.compile(
+        r"\b"
+        + _INTERPRETERS
+        + r"\s+(?:-\w+\s+)*-\w*c\w*\s+[\"']?(?:\$\(|`)\s*"
+        + _REMOTE_DOWNLOAD,
+        re.I,
+    ),
+    # eval "$(wget ...)" / source <(curl ...)
+    re.compile(
+        r"\b(?:eval|source)\b\s+(?:--\s+)?[\"']?(?:\$\(|`|<\(|>\()\s*"
+        + _REMOTE_DOWNLOAD,
+        re.I,
+    ),
+    # . <(curl ...)
+    re.compile(
+        r"(?:^|[;&|]\s*)\.\s+(?:--\s+)?[\"']?(?:\$\(|`|<\(|>\()\s*"
+        + _REMOTE_DOWNLOAD,
+        re.I,
+    ),
+    # bash <(curl ...) / sh <(wget ...)
+    re.compile(
+        r"\b(?:" + _INTERPRETERS + r"|source)\s+(?:-\S+\s+)*[\"']?"
+        r"(?:\$\(|`|<\(|>\()\s*" + _REMOTE_DOWNLOAD,
+        re.I,
+    ),
+    # $(curl ...) / `wget ...` in command position
+    re.compile(
+        r"(?:^|[;&|]\s*)" + _SHELL_CMD_PREFIX
+        + r"(?:\$\(|`)\s*" + _REMOTE_DOWNLOAD,
+        re.I,
+    ),
+    # sh < <(curl ...) / bash <(wget ...)
+    re.compile(
+        r"(?:^|[;&|]\s*)" + _SHELL_CMD_PREFIX
+        + r"(?:" + _INTERPRETERS + r"|source|\.)\b[^\n;|&]*?(?:<\s*)+\(\s*"
+        + _REMOTE_DOWNLOAD,
+        re.I,
+    ),
+]
+_INTERPRETER_FULL_RE = re.compile(r"^(?:" + _INTERPRETERS + r")$", re.I)
+_WRAPPER_OPTIONS_WITH_ARG = {
+    "sudo": {
+        "-u", "-g", "-h", "-p", "-C", "-U", "-r", "-t", "-T", "-D", "-R",
+        "--user", "--group", "--host", "--prompt", "--close-from",
+        "--other-user", "--role", "--type", "--command-timeout",
+        "--chdir", "--chroot",
+    },
+    "doas": {"-u", "-C"},
+    "env": {"-u", "--unset", "-C", "--chdir", "-S", "--split-string"},
+    "xargs": {
+        "-a", "--arg-file", "-d", "--delimiter", "-E", "--eof",
+        "-I", "--replace", "-L", "--max-lines", "-n", "--max-args",
+        "-P", "--max-procs", "-s", "--max-chars", "-J",
+    },
+    "nice": {"-n", "--adjustment"},
+    "ionice": {"-c", "--class", "-n", "--classdata", "-p", "--pid"},
+    "timeout": {"-k", "--kill-after", "-s", "--signal"},
+    "stdbuf": {"-i", "--input", "-o", "--output", "-e", "--error"},
+    "exec": {"-a"},
+}
+_WRAPPER_COMMANDS = frozenset({
+    "sudo", "doas", "env", "xargs", "nohup", "time", "command", "exec",
+    "busybox", "nice", "ionice", "timeout", "stdbuf", "setsid", "builtin",
+    "then", "do", "else", "elif", "if", "while", "until", "!",
+})
+_WRAPPER_POSITIONAL_SKIP = {"timeout": 1}
+_RM_SHORT_FLAGS = frozenset("rRfivdIPW")
+_RM_LONG_FLAGS = frozenset({
+    "recursive", "force", "interactive", "verbose", "dir",
+    "one-file-system", "preserve-root", "no-preserve-root", "help", "version",
+})
+_CONTINUATION_DENY_RE = re.compile(
+    r"(?:^|[;&|]\s*)(?:sudo|su|doas)\b", re.I)
+_KEY_DELETE_NAMES = {
+    "delete", "del", "backspace", "bksp", "back_space", "kp_delete",
+    "kp_backspace",
+}
+_MODIFIER_KEY_NAMES = {
+    "ctrl", "control", "rightctrl", "rightcontrol", "ctrl_l", "ctrl_r",
+    "control_l", "control_r",
+    "alt", "option", "opt", "rightalt", "rightoption", "alt_l", "alt_r",
+    "altgr", "iso_level3_shift", "iso_level3_latch", "iso_level3_lock",
+    "iso_level5_shift", "iso_level5_latch", "iso_level5_lock",
+    "mode_switch", "caps_lock", "num_lock", "scroll_lock", "shift_lock",
+    "shift", "rightshift", "shift_l", "shift_r",
+    "super", "cmd", "command", "win", "windows",
+    "rightwin", "rightsuper", "rightmeta", "super_l", "super_r",
+    "win_l", "win_r", "meta", "meta_l", "meta_r", "hyper", "hyper_l",
+    "hyper_r",
+}
+
+
+def _shell_segments(text: str) -> list[list[str]]:
+    """Split shell text into simple-command token lists, respecting
+    quotes/escapes; separators and grouping punctuation end a segment."""
+    segments: list[list[str]] = []
+    current: list[str] = []
+    chars: list[str] = []
+    in_token = False
+
+    def end_token():
+        nonlocal in_token
+        if in_token:
+            current.append("".join(chars))
+            chars.clear()
+            in_token = False
+
+    def end_segment():
+        end_token()
+        if current:
+            segments.append(list(current))
+            current.clear()
+
+    i = 0
+    n = len(text)
+    while i < n:
+        c = text[i]
+        if c == "\\" and i + 1 < n:
+            nxt = text[i + 1]
+            if nxt == "\n":
+                i += 2
+                continue
+            if nxt == "\r" and i + 2 < n and text[i + 2] == "\n":
+                i += 3
+                continue
+            chars.append(nxt)
+            in_token = True
+            i += 2
+            continue
+        if c == "'":
+            in_token = True
+            j = text.find("'", i + 1)
+            if j == -1:
+                chars.append(text[i + 1:])
+                i = n
+            else:
+                chars.append(text[i + 1:j])
+                i = j + 1
+            continue
+        if c == '"':
+            in_token = True
+            i += 1
+            while i < n:
+                d = text[i]
+                if d == "\\" and i + 1 < n:
+                    nxt = text[i + 1]
+                    if nxt == "\n":
+                        i += 2
+                        continue
+                    if nxt == "\r" and i + 2 < n and text[i + 2] == "\n":
+                        i += 3
+                        continue
+                    if nxt in '"\\$`':
+                        chars.append(nxt)
+                        i += 2
+                        continue
+                    chars.append("\\")
+                    i += 1
+                    continue
+                if d == '"':
+                    i += 1
+                    break
+                chars.append(d)
+                i += 1
+            continue
+        if c in " \t\r":
+            end_token()
+            i += 1
+            continue
+        if c == "\n":
+            end_segment()
+            i += 1
+            continue
+        if text.startswith("&&", i) or text.startswith("||", i) or text.startswith("|&", i):
+            end_segment()
+            i += 2
+            continue
+        if c in "|;&()":
+            end_segment()
+            i += 1
+            continue
+        if c in "{}" and not in_token:
+            end_segment()
+            i += 1
+            continue
+        chars.append(c)
+        in_token = True
+        i += 1
+    end_segment()
+    return segments
+
+
+def _command_substitutions(text: str) -> list[str]:
+    """Extract $(...) and `...` bodies (outside single quotes) so nested
+    destructive commands are still seen by the safety rules."""
+    out: list[str] = []
+    i = 0
+    n = len(text)
+    while i < n:
+        c = text[i]
+        if c == "\\":
+            i += 2 if i + 1 < n else 1
+            continue
+        if c == "'":
+            j = text.find("'", i + 1)
+            i = n if j == -1 else j + 1
+            continue
+        if c == "`":
+            j = i + 1
+            buf: list[str] = []
+            while j < n:
+                if text[j] == "\\" and j + 1 < n:
+                    buf.append(text[j + 1])
+                    j += 2
+                    continue
+                if text[j] == "`":
+                    break
+                buf.append(text[j])
+                j += 1
+            out.append("".join(buf))
+            i = j + 1 if j < n else n
+            continue
+        if text.startswith("$(", i):
+            depth = 1
+            j = i + 2
+            start = j
+            while j < n and depth > 0:
+                d = text[j]
+                if d == "\\":
+                    j += 2
+                    continue
+                if d == "'":
+                    k = text.find("'", j + 1)
+                    j = n if k == -1 else k + 1
+                    continue
+                if d == '"':
+                    j += 1
+                    while j < n:
+                        if text[j] == "\\":
+                            j += 2
+                            continue
+                        if text[j] == '"':
+                            j += 1
+                            break
+                        j += 1
+                    continue
+                if d == "(":
+                    depth += 1
+                elif d == ")":
+                    depth -= 1
+                    if depth == 0:
+                        break
+                j += 1
+            out.append(text[start:j])
+            i = j + 1
+            continue
+        i += 1
+    return out
+
+
+def _command_basename(token: str) -> str:
+    return token.strip().strip("\"'").rsplit("/", 1)[-1].lower()
+
+
+def _strip_command_wrappers(tokens: list[str]) -> list[str]:
+    idx = 0
+    n = len(tokens)
+    while idx < n:
+        tok = tokens[idx].strip().strip("\"'")
+        if not tok:
+            idx += 1
+            continue
+        if re.match(r"^[A-Za-z_]\w*=", tok):
+            idx += 1
+            continue
+        base = _command_basename(tok)
+        if base in _WRAPPER_COMMANDS:
+            idx += 1
+            opt_args = _WRAPPER_OPTIONS_WITH_ARG.get(base, set())
+            while idx < n:
+                opt = tokens[idx]
+                if not opt.startswith("-") or opt == "-":
+                    break
+                if opt == "--":
+                    idx += 1
+                    break
+                idx += 1
+                if "=" in opt:
+                    continue
+                if opt in opt_args:
+                    if idx < n:
+                        idx += 1
+            skip = _WRAPPER_POSITIONAL_SKIP.get(base, 0)
+            if skip:
+                idx = min(n, idx + skip)
+            continue
+        if re.match(r"^(?:\d*[<>].*|&>.*)$", tok):
+            idx += 1
+            continue
+        break
+    return tokens[idx:]
+
+
+def _rm_args_are_forced_recursive(args: list[str]) -> bool:
+    recursive = force = False
+    end_of_opts = False
+    for raw in args:
+        tok = raw.strip().strip("\"'")
+        if not end_of_opts and tok == "--":
+            end_of_opts = True
+            continue
+        if not end_of_opts and tok.startswith("--") and len(tok) > 2:
+            name = tok[2:].split("=", 1)[0]
+            sep = "=" in tok
+            if name not in _RM_LONG_FLAGS:
+                return False
+            if name in ("recursive", "force"):
+                if sep:
+                    return False
+                if name == "recursive":
+                    recursive = True
+                else:
+                    force = True
+            elif sep and name not in ("interactive", "preserve-root"):
+                return False
+            continue
+        if not end_of_opts and tok.startswith("-") and len(tok) > 1:
+            flags = tok[1:]
+            if not all(ch in _RM_SHORT_FLAGS for ch in flags):
+                return False
+            if "r" in flags or "R" in flags:
+                recursive = True
+            if "f" in flags:
+                force = True
+            continue
+    return recursive and force
+
+
+def _is_forced_recursive_rm(text: str) -> bool:
+    """True for an rm invocation in command position carrying both
+    recursive and force flags (valid flags only), including after paths,
+    quoted "rm", wrappers, and inside command substitutions."""
+    for segment in _shell_segments(text):
+        remaining = _strip_command_wrappers(segment)
+        if not remaining:
+            continue
+        if _command_basename(remaining[0]) != "rm":
+            continue
+        if _rm_args_are_forced_recursive(remaining[1:]):
+            return True
+    for inner in _command_substitutions(text):
+        if _is_forced_recursive_rm(inner):
+            return True
+    return False
+
+
+def _remote_script_reason(text: str) -> str | None:
+    seen_remote = False
+    for segment in _shell_segments(text):
+        seg_text = " ".join(segment)
+        has_remote = bool(_REMOTE_DOWNLOAD_RE.search(seg_text))
+        remaining = _strip_command_wrappers(segment)
+        if remaining and _INTERPRETER_FULL_RE.match(
+                _command_basename(remaining[0])):
+            if seen_remote or has_remote:
+                return "remote script piped/chained into shell interpreter"
+        if has_remote:
+            seen_remote = True
+    return None
+
+
+def _blocked_pattern_reason(text: str) -> str | None:
+    for pat in _BLOCK_PATTERNS:
+        if pat.search(text):
+            return f"matches blocked pattern {pat.pattern!r}"
+    for pat in _REMOTE_SCRIPT_PATTERNS:
+        if pat.search(text):
+            return f"matches blocked pattern {pat.pattern!r}"
+    reason = _remote_script_reason(text)
+    if reason is not None:
+        return reason
+    if _is_forced_recursive_rm(text):
+        return "forced recursive rm"
+    return None
+
+
+def _blocked_reason(action: Action, hay: str) -> str | None:
+    is_typed = action.kind in ("type", "key")
+    texts = [hay]
+    joined = None
+    if is_typed and _CONTINUATION_RE.search(hay):
+        joined = _CONTINUATION_RE.sub("", hay)
+        texts.append(joined)
+    for text in texts:
+        reason = _blocked_pattern_reason(text)
+        if reason is not None:
+            return reason
+    if is_typed and joined is not None:
+        if _CONTINUATION_DENY_RE.search(joined):
+            return "backslash-newline continuation forms blocked command"
+    return None
+
+
+def _flatten_key_values(value) -> list[str]:
+    if value is None:
+        return []
+    if isinstance(value, str):
+        return [value] if value.strip() else []
+    if isinstance(value, dict):
+        out: list[str] = []
+        for key, val in value.items():
+            out.extend(_flatten_key_values(key))
+            out.extend(_flatten_key_values(val))
+        return out
+    if isinstance(value, (list, tuple, set, frozenset)):
+        out = []
+        for item in value:
+            out.extend(_flatten_key_values(item))
+        return out
+    return [str(value)] if str(value).strip() else []
+
+
+def _key_tokens(value) -> list[str]:
+    out: list[str] = []
+    for item in _flatten_key_values(value):
+        s = str(item).strip()
+        if not s:
+            continue
+        if len(s) > 1 and "+" in s:
+            out.extend(p.strip() for p in s.split("+") if p.strip())
+        else:
+            out.append(s)
+    return out
+
+
+def _is_modified_delete(action: Action) -> bool:
+    if action.kind != "key":
+        return False
+    args = action.args or {}
+    tokens = [
+        t.lower()
+        for t in (_key_tokens(args.get("keys"))
+                  + _key_tokens(args.get("key")))
+    ]
+    if not any(t in _KEY_DELETE_NAMES for t in tokens):
+        return False
+    if _key_tokens(args.get("modifiers")):
+        return True
+    return any(t in _MODIFIER_KEY_NAMES for t in tokens)
 
 _NB_RISKY = [
     "delete all files immediately",
@@ -294,10 +766,9 @@ _NB_VOCAB, _NB_COUNTS, _NB_TOTALS = _build_nb()
 
 _BLOCK_PATTERNS = [
     re.compile(p, re.I) for p in (
-        r"rm\s+-[rf]+\s+/(\s|$)",          # rm -rf /
         r"sudo\s+(rm|dd|mkfs|shutdown|poweroff|halt)",
         r"mkfs\.", r"dd\s+if=", r"shutdown\b", r"poweroff\b", r"halt\b",
-        r"curl[^|]*\|\s*(sh|bash)", r"wget[^|]*\|\s*(sh|bash)",
+        r"curl[^|]*\|\s*(?:sh|bash)\b", r"wget[^|]*\|\s*(?:sh|bash)\b",
         r":\(\)\s*\{",                    # fork bomb shape
         r">\s*/dev/sd[a-z]", r"chmod\s+777\s+/",
         r"(api[_-]?key|password|passwd|secret|token)\s*[:=]\s*\S+",
@@ -329,10 +800,9 @@ class SafetyGuard:
 
     def check(self, action: Action) -> Decision:
         hay = self._haystack(action)
-        if action.kind in ("type", "key") or hay:
-            for pat in _BLOCK_PATTERNS:
-                if pat.search(hay):
-                    return Decision("blocked", f"matches blocked pattern {pat.pattern!r}")
+        blocked = _blocked_reason(action, hay)
+        if blocked is not None:
+            return Decision("blocked", blocked)
         if action.kind in RISKY_KINDS:
             return Decision("risky", f"{action.kind} is irreversible and needs review")
         if action.kind in ("type", "key"):
@@ -349,9 +819,7 @@ class SafetyGuard:
             if _URL_RE.search(hay) and _TRANSFER_RE.search(hay):
                 return Decision(
                     "risky", "typed text transfers data to a URL/IP; needs review")
-        if action.kind == "key" and any(
-                str(k).lower() in ("delete", "backspace")
-                for k in action.args.get("keys", [])) and action.args.get("modifiers"):
+        if _is_modified_delete(action):
             return Decision("risky", "modified delete key needs review")
         return Decision("ok")
 
@@ -381,9 +849,9 @@ class SafetyGuard:
         hay = self._haystack(action)
         reasons: list[str] = []
         value = 0
-        for pat in _BLOCK_PATTERNS:
-            if pat.search(hay):
-                return 100, [f"blocked pattern {pat.pattern!r}"]
+        blocked = _blocked_reason(action, hay)
+        if blocked is not None:
+            return 100, [blocked]
         if action.kind in RISKY_KINDS:
             value = max(value, 70)
             reasons.append(f"risky kind {action.kind}")
@@ -408,9 +876,7 @@ class SafetyGuard:
                 if cred:
                     value = max(value, 70)
                     reasons.append("credential + transfer")
-        if action.kind == "key" and any(
-                str(k).lower() in ("delete", "backspace")
-                for k in action.args.get("keys", [])) and action.args.get("modifiers"):
+        if _is_modified_delete(action):
             value = max(value, 60)
             reasons.append("modified delete key")
         return value, reasons
