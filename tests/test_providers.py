@@ -88,6 +88,36 @@ class TestOpenAICompatibleProvider(unittest.TestCase):
         self.assertEqual(acts[0].kind, "click")
         self.assertEqual(seen["payload"]["messages"][1]["content"][1]["type"], "image_url")
 
+    def test_plan_stream_sends_frame_sequence_with_timestamps(self):
+        # F1 (model-facing half): plan_stream must send every recent
+        # frame, in order, with per-frame timing context so the model
+        # sees motion/passage of time — not just the newest PNG.
+        import openskydive.frames as frames_mod
+        captured = []
+
+        def transport(payload):
+            captured.append(payload)
+            return {"choices": [{"message": {"content":
+                    '{"actions":[{"kind":"click","x":3,"y":4}]}'}}]}
+
+        provider = OpenAICompatibleProvider("k", transport=transport)
+        src = SyntheticFrameSource(320, 200)
+        seq = [src.grab(i) for i in range(3)]
+        acts = provider.plan_stream("click the moving box", seq, [])
+        self.assertEqual(acts[0].kind, "click")
+        content = captured[0]["messages"][-1]["content"]
+        images = [c for c in content if c["type"] == "image_url"]
+        self.assertEqual(len(images), 3)
+        text_blob = " ".join(c.get("text", "") for c in content
+                             if c["type"] == "text")
+        self.assertIn("frame seq=2", text_blob)   # newest labelled last
+        self.assertIn("timestamp", text_blob.lower())
+
+    def test_plan_stream_empty_frames_is_clear_error(self):
+        provider = OpenAICompatibleProvider("k", transport=lambda p: {})
+        with self.assertRaises(ProviderError):
+            provider.plan_stream("click", [], [])
+
     def test_provider_timeout_from_env(self):
         import os
         saved = (os.environ.get("OPENSKYDIVE_PROVIDER_TIMEOUT"),
