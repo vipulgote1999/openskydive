@@ -20,7 +20,55 @@ import threading
 import time
 from array import array
 
+from . import logging_utils as _logging
 from .frames import BackendUnavailable
+
+
+def _log(event: str, data: dict | None = None, *, level: str = "DEBUG") -> None:
+    try:
+        if (
+            level in ("WARNING", "ERROR")
+            and _logging.get_logging_state() is None
+        ):
+            return
+        _logging.log_event("wlvirtual", event, data or {}, level=level)
+    except Exception:
+        pass
+
+
+def _error_fields(exc: BaseException) -> dict:
+    try:
+        message = f"{type(exc).__name__}: {exc}"
+    except Exception:
+        message = type(exc).__name__
+    return {"error_type": type(exc).__name__, "error": message}
+
+
+def _errors_fields(errors: list[BaseException]) -> list[dict]:
+    return [_error_fields(exc) for exc in errors]
+
+
+def _text_fields(text: object) -> dict:
+    data: dict = {
+        "text_chars": len(text) if isinstance(text, str) else None,
+        "text_type": type(text).__name__,
+    }
+    if isinstance(text, str) and _logging.bodies_enabled():
+        data["text"] = _logging.sanitize_payload(text)
+    return data
+
+
+def _safe_keys(keys: object) -> list[str] | None:
+    if isinstance(keys, (list, tuple)):
+        try:
+            return [str(k) for k in keys]
+        except Exception:
+            return None
+    return None
+
+
+def _duration(started: float) -> float:
+    return round((time.monotonic() - started) * 1000, 3)
 
 EVDEV: dict[str, int] = {}
 for _i, _c in enumerate("qwertyuiop"):
@@ -75,6 +123,10 @@ def generate_keymap() -> bytes:
         try:
             xkb = ctypes.CDLL("libxkbcommon.so")
         except OSError as exc:
+            _log("keymap_failed", {
+                "reason": "libxkbcommon_unavailable",
+                **_error_fields(exc),
+            }, level="WARNING")
             raise BackendUnavailable(
                 "libxkbcommon unavailable (needed to generate the "
                 "wlvirtual keymap; install libxkbcommon + xkb rules data)") from exc
@@ -95,6 +147,8 @@ def generate_keymap() -> bytes:
     xkb.xkb_context_unref.argtypes = [ctypes.c_void_p]
     ctx = xkb.xkb_context_new(0)
     if not ctx:
+        _log("keymap_failed", {"reason": "xkb_context_new_failed"},
+             level="WARNING")
         raise BackendUnavailable("xkb_context_new failed")
     km = None
     try:
@@ -104,11 +158,16 @@ def generate_keymap() -> bytes:
             if km:
                 break
         if not km:
+            _log("keymap_failed", {"reason": "xkb_keymap_new_failed"},
+                 level="WARNING")
             raise BackendUnavailable(
                 "xkb_keymap_new_from_names failed (xkb rules data missing?)")
         text = xkb.xkb_keymap_get_as_string(km, 1)
         if not text:
+            _log("keymap_failed", {"reason": "xkb_keymap_get_as_string_failed"},
+                 level="WARNING")
             raise BackendUnavailable("xkb_keymap_get_as_string failed")
+        _log("keymap_generated", {"bytes": len(text)}, level="DEBUG")
         return text
     finally:
         if km:
@@ -122,11 +181,18 @@ class WlVirtualKeyboardClient:
     def __init__(self):
         wd = os.environ.get("WAYLAND_DISPLAY")
         if not wd:
+            _log("connect_rejected", {
+                "reason": "missing_wayland_display",
+            }, level="WARNING")
             raise BackendUnavailable(
                 "wlvirtual requires WAYLAND_DISPLAY (not set).")
         sock_path = wd if "/" in wd else os.path.join(
             os.environ.get("XDG_RUNTIME_DIR", "/run/user/1000"), wd)
         if not os.path.exists(sock_path):
+            _log("connect_rejected", {
+                "reason": "socket_not_found",
+                "socket_path": sock_path,
+            }, level="WARNING")
             raise BackendUnavailable(f"Wayland socket not found: {sock_path}")
         self._sock_path = sock_path
         self._sock: socket.socket | None = None
@@ -143,6 +209,22 @@ class WlVirtualKeyboardClient:
         self._vk_id = -1
         self._t0 = 0.0
         self._lock = threading.RLock()
+        self._held_keys: list[int] = []
+        self._held_mods: int = 0
+        self.last_cleanup_errors: list[Exception] = []
+
+    def _ensure_held_state(self) -> None:
+        if not hasattr(self, "_held_keys"):
+            self._held_keys = []
+        if not hasattr(self, "_held_mods"):
+            self._held_mods = 0
+        if not hasattr(self, "last_cleanup_errors"):
+            self.last_cleanup_errors = []
+
+    @property
+    def held_keys(self) -> list[int]:
+        self._ensure_held_state()
+        return list(self._held_keys)
 
     # -- wire helpers ------------------------------------------------------
     def _alloc(self) -> int:
@@ -171,8 +253,14 @@ class WlVirtualKeyboardClient:
             msg, _ = _parse_string(raw, 8) if len(raw) > 8 else ("", 0)
             self._display_error = (
                 f"compositor error on object {err_obj} code {err_code}: {msg}")
+            _log("compositor_error", {
+                "object": err_obj,
+                "code": err_code,
+                "message": msg[:500],
+            }, level="WARNING")
 
     def _pump_until(self, cond, timeout: float = 10.0) -> bool:
+        started = time.monotonic()
         self._sock.settimeout(0.5)
         deadline = time.time() + timeout
         while time.time() < deadline:
@@ -183,12 +271,23 @@ class WlVirtualKeyboardClient:
                     4096, socket.CMSG_SPACE(4 * 4))
             except socket.timeout:
                 continue
-            except OSError:
+            except OSError as exc:
+                _log("pump_error", {
+                    "reason": "recv_error",
+                    "timeout_s": timeout,
+                    "duration_ms": _duration(started),
+                    **_error_fields(exc),
+                }, level="DEBUG")
                 return False
             for level, typ, adata in anc:
                 if level == socket.SOL_SOCKET and typ == socket.SCM_RIGHTS:
                     self._fds.extend(array("i", adata[:len(adata) // 4 * 4]))
             if not data:
+                _log("pump_error", {
+                    "reason": "connection_closed",
+                    "timeout_s": timeout,
+                    "duration_ms": _duration(started),
+                }, level="DEBUG")
                 return False
             self._buf += data
             while len(self._buf) >= 8:
@@ -199,26 +298,57 @@ class WlVirtualKeyboardClient:
                 raw = bytes(self._buf[8:size])
                 del self._buf[:size]
                 self._parse(obj, opcode, raw)
-        return cond()
+        result = cond()
+        if not result and not self._display_error:
+            _log("pump_timeout", {
+                "timeout_s": timeout,
+                "sync_done": bool(getattr(self, "_sync_done", False)),
+                "duration_ms": _duration(started),
+            }, level="WARNING")
+        return result
 
     def _ensure_connected(self) -> None:
         if self._sock is not None:
             return
+        started = time.monotonic()
         try:
             sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
             sock.connect(self._sock_path)
         except OSError as exc:
+            _log("connect_failed", {
+                "reason": "socket_connect_failed",
+                "socket_path": self._sock_path,
+                "duration_ms": _duration(started),
+                **_error_fields(exc),
+            }, level="WARNING")
             raise BackendUnavailable(
                 f"cannot connect to Wayland socket {self._sock_path}: {exc}") from exc
         self._sock = sock
         try:
             self._handshake()
-        except BackendUnavailable:
+        except BackendUnavailable as exc:
+            _log("connect_failed", {
+                "reason": "handshake_failed",
+                "socket_path": self._sock_path,
+                "duration_ms": _duration(started),
+                **_error_fields(exc),
+            }, level="WARNING")
             self.close()
             raise
         except Exception as exc:
+            _log("connect_failed", {
+                "reason": "handshake_error",
+                "socket_path": self._sock_path,
+                "duration_ms": _duration(started),
+                **_error_fields(exc),
+            }, level="WARNING")
             self.close()
             raise BackendUnavailable(f"wlvirtual handshake failed: {exc}") from exc
+        _log("connected", {
+            "socket_path": self._sock_path,
+            "duration_ms": _duration(started),
+            "global_count": len(self._globals),
+        }, level="INFO")
 
     def _handshake(self) -> None:
         self._cb_id = self._alloc()
@@ -236,6 +366,11 @@ class WlVirtualKeyboardClient:
             elif iface == "zwp_virtual_keyboard_manager_v1":
                 vk_name, vk_ver = name, ver
         if seat_name is None or vk_name is None:
+            _log("handshake_failed", {
+                "reason": "missing_protocol",
+                "has_seat": seat_name is not None,
+                "has_virtual_keyboard_manager": vk_name is not None,
+            }, level="WARNING")
             raise BackendUnavailable(
                 "compositor lacks wl_seat or "
                 "zwp_virtual_keyboard_manager_v1 (virtual keyboard unsupported)")
@@ -265,6 +400,9 @@ class WlVirtualKeyboardClient:
         if self._display_error:
             raise BackendUnavailable(self._display_error)
         if not self._sync_done:
+            _log("handshake_failed", {
+                "reason": "keymap_not_acknowledged",
+            }, level="WARNING")
             raise BackendUnavailable(
                 "compositor closed connection after keymap upload "
                 "(keymap rejected?)")
@@ -281,35 +419,88 @@ class WlVirtualKeyboardClient:
                    _u32(depressed) + _u32(0) + _u32(0) + _u32(0))
 
     def type_text(self, text: str) -> None:
+        started = time.monotonic()
+        meta = {"action": "type_text", **_text_fields(text)}
         with self._lock:
             self._ensure_connected()
-            for ch in text:
-                shift = False
-                if ch == "\n":
-                    code = KEY_RETURN
-                elif ch == "\r":
-                    continue
-                elif ch.isupper():
-                    base = ch.lower()
-                    if base not in EVDEV:
+            self._ensure_held_state()
+            shift_down = False
+            mods_dirty = False
+            held_code: int | None = None
+            failed = False
+            try:
+                for ch in text:
+                    shift = False
+                    if ch == "\n":
+                        code = KEY_RETURN
+                    elif ch == "\r":
+                        continue
+                    elif ch.isupper():
+                        base = ch.lower()
+                        if base not in EVDEV:
+                            raise ValueError(f"unsupported character for wlvirtual: {ch!r}")
+                        code, shift = EVDEV[base], True
+                    elif ch in SHIFTED:
+                        code, shift = EVDEV[SHIFTED[ch]], True
+                    elif ch in EVDEV:
+                        code = EVDEV[ch]
+                    else:
                         raise ValueError(f"unsupported character for wlvirtual: {ch!r}")
-                    code, shift = EVDEV[base], True
-                elif ch in SHIFTED:
-                    code, shift = EVDEV[SHIFTED[ch]], True
-                elif ch in EVDEV:
-                    code = EVDEV[ch]
-                else:
-                    raise ValueError(f"unsupported character for wlvirtual: {ch!r}")
-                if shift:
-                    self._mods(1)
-                    self._key(KEY_LEFTSHIFT, True)
-                self._key(code, True)
-                time.sleep(0.02)
-                self._key(code, False)
-                if shift:
-                    self._key(KEY_LEFTSHIFT, False)
-                    self._mods(0)
-                time.sleep(0.01)
+                    if shift:
+                        self._mods(1)
+                        mods_dirty = True
+                        shift_down = True
+                        self._key(KEY_LEFTSHIFT, True)
+                    held_code = code
+                    self._key(code, True)
+                    time.sleep(0.02)
+                    self._key(code, False)
+                    held_code = None
+                    if shift:
+                        self._key(KEY_LEFTSHIFT, False)
+                        shift_down = False
+                        self._mods(0)
+                        mods_dirty = False
+                    time.sleep(0.01)
+            except BaseException as exc:
+                failed = True
+                _log("action_failed", {
+                    **meta,
+                    "duration_ms": _duration(started),
+                    **_error_fields(exc),
+                }, level="WARNING")
+                raise
+            finally:
+                errors: list[Exception] = []
+                if held_code is not None:
+                    try:
+                        self._key(held_code, False)
+                    except Exception as exc:
+                        errors.append(exc)
+                if shift_down:
+                    try:
+                        self._key(KEY_LEFTSHIFT, False)
+                    except Exception as exc:
+                        errors.append(exc)
+                if mods_dirty or shift_down:
+                    try:
+                        self._mods(0)
+                    except Exception as exc:
+                        errors.append(exc)
+                if errors:
+                    self.last_cleanup_errors = errors
+                    _log("cleanup_failed", {
+                        "action": "type_text",
+                        "error_count": len(errors),
+                        "errors": _errors_fields(errors),
+                    }, level="WARNING")
+                    if not failed:
+                        raise errors[0]
+        _log("action_complete", {
+            **meta,
+            "duration_ms": _duration(started),
+            "cleanup_error_count": len(self.last_cleanup_errors),
+        }, level="INFO")
 
     def _roundtrip(self) -> None:
         """wl_display.sync roundtrip: guarantees prior requests on this
@@ -323,29 +514,190 @@ class WlVirtualKeyboardClient:
     def key_down(self, evdev_code: int, modifiers: int = 0) -> None:
         """Hold a key (raw evdev code) down until key_up(). Syncs after
         the press so other connections can rely on the modifier state."""
+        started = time.monotonic()
         with self._lock:
             self._ensure_connected()
-            if modifiers:
-                self._mods(modifiers)
-            self._key(int(evdev_code), True)
-            self._roundtrip()
+            self._ensure_held_state()
+            code = int(evdev_code)
+            meta = {
+                "action": "key_down",
+                "evdev_code": code,
+                "modifiers": int(modifiers),
+            }
+            mods_set = False
+            key_set = False
+            try:
+                if modifiers:
+                    self._mods(modifiers)
+                    mods_set = True
+                    self._held_mods |= int(modifiers)
+                self._key(code, True)
+                key_set = True
+                if code not in self._held_keys:
+                    self._held_keys.append(code)
+                self._roundtrip()
+            except BaseException as exc:
+                _log("action_failed", {
+                    **meta,
+                    "duration_ms": _duration(started),
+                    **_error_fields(exc),
+                }, level="WARNING")
+                if key_set:
+                    try:
+                        self._key(code, False)
+                    except Exception as cleanup_exc:
+                        _log("cleanup_failed", {
+                            "action": "key_down",
+                            "phase": "release_key",
+                            **_error_fields(cleanup_exc),
+                        }, level="WARNING")
+                    if code in self._held_keys:
+                        self._held_keys.remove(code)
+                if mods_set:
+                    try:
+                        self._mods(0)
+                    except Exception as cleanup_exc:
+                        _log("cleanup_failed", {
+                            "action": "key_down",
+                            "phase": "clear_modifiers",
+                            **_error_fields(cleanup_exc),
+                        }, level="WARNING")
+                    self._held_mods = 0
+                raise
+        _log("action_complete", {
+            **meta,
+            "duration_ms": _duration(started),
+            "held_keys": len(self._held_keys),
+            "held_mods": self._held_mods,
+        }, level="INFO")
 
     def key_up(self, evdev_code: int) -> None:
+        started = time.monotonic()
         with self._lock:
             self._ensure_connected()
-            self._key(int(evdev_code), False)
-            self._mods(0)
+            self._ensure_held_state()
+            code = int(evdev_code)
+            meta = {"action": "key_up", "evdev_code": code}
+            failed = False
+            errors: list[Exception] = []
+            try:
+                self._key(code, False)
+            except BaseException as exc:
+                failed = True
+                _log("action_failed", {
+                    **meta,
+                    "duration_ms": _duration(started),
+                    **_error_fields(exc),
+                }, level="WARNING")
+                raise
+            finally:
+                if code in self._held_keys:
+                    self._held_keys.remove(code)
+                self._held_mods = 0
+                try:
+                    self._mods(0)
+                except Exception as exc:
+                    errors.append(exc)
+                    self.last_cleanup_errors = errors
+                    _log("cleanup_failed", {
+                        "action": "key_up",
+                        "phase": "clear_modifiers",
+                        "errors": _errors_fields(errors),
+                    }, level="WARNING")
+                    if not failed:
+                        raise
+        _log("action_complete", {
+            **meta,
+            "duration_ms": _duration(started),
+            "held_keys": len(self._held_keys),
+            "held_mods": self._held_mods,
+        }, level="INFO")
+
+    def release_all(self) -> list[tuple[str, object]]:
+        """Idempotently lift all keys held via key_down() and clear mods."""
+        started = time.monotonic()
+        self._ensure_held_state()
+        released: list[tuple[str, object]] = []
+        errors: list[Exception] = []
+        keys = list(self._held_keys)
+        self._held_keys.clear()
+        mods = self._held_mods
+        self._held_mods = 0
+        # Do not open a new connection just to clean up.
+        if getattr(self, "_sock", None) is None and not keys:
+            _log("release_all", {
+                "action": "release_all",
+                "noop": True,
+                "socket_connected": False,
+                "released_count": 0,
+                "mods": mods,
+            }, level="DEBUG")
+            return released
+        for code in reversed(keys):
+            try:
+                self._key(int(code), False)
+            except Exception as exc:
+                errors.append(exc)
+            released.append(("key", code))
+        if mods:
+            try:
+                self._mods(0)
+            except Exception as exc:
+                errors.append(exc)
+            released.append(("mods", mods))
+        self.last_cleanup_errors = errors
+        if errors:
+            _log("cleanup_failed", {
+                "action": "release_all",
+                "released_count": len(released),
+                "released": released,
+                "error_count": len(errors),
+                "errors": _errors_fields(errors),
+                "duration_ms": _duration(started),
+            }, level="WARNING")
+        else:
+            _log("release_all", {
+                "action": "release_all",
+                "noop": False,
+                "socket_connected": getattr(self, "_sock", None) is not None,
+                "released_count": len(released),
+                "released": released,
+                "mods": mods,
+                "error_count": 0,
+                "duration_ms": _duration(started),
+            }, level="INFO")
+        return released
+
+    def let_go(self) -> list[tuple[str, object]]:
+        released = self.release_all()
+        _log("let_go", {
+            "action": "let_go",
+            "released_count": len(released),
+            "released": released,
+        }, level="DEBUG")
+        return released
 
     @staticmethod
     def _key_plan(keys) -> tuple[list[tuple[int, int]], int, bool]:
         """Parse (mods[(evdev,mask)...], main_code, needs_shift). Pure."""
         keys = [str(k) for k in keys]
         if not keys:
+            _log("key_plan_failed", {
+                "action": "press_key",
+                "reason": "no_keys",
+                "keys": keys,
+            }, level="WARNING")
             raise ValueError("no keys given")
         mods = []
         main = keys[-1]
         for m in keys[:-1]:
             if m.lower() not in _MODIFIERS:
+                _log("key_plan_failed", {
+                    "action": "press_key",
+                    "reason": "unsupported_modifier",
+                    "keys": keys,
+                    "modifier": m,
+                }, level="WARNING")
                 raise ValueError(f"unsupported modifier for wlvirtual: {m!r}")
             mods.append(_MODIFIERS[m.lower()])
         shift = False
@@ -358,34 +710,123 @@ class WlVirtualKeyboardClient:
             code = EVDEV[SHIFTED[main]]
             shift = True
         else:
+            _log("key_plan_failed", {
+                "action": "press_key",
+                "reason": "unsupported_key",
+                "keys": keys,
+                "main_key": main,
+            }, level="WARNING")
             raise ValueError(f"unsupported key for wlvirtual: {main!r}")
         return mods, code, shift
 
     def press_key(self, keys) -> None:
+        started = time.monotonic()
         mods, code, shift = self._key_plan(keys)  # validate before connecting
+        meta = {
+            "action": "press_key",
+            "keys": _safe_keys(keys),
+            "modifier_count": len(mods),
+            "main_code": code,
+            "shift": shift,
+        }
         with self._lock:
             self._ensure_connected()
+            self._ensure_held_state()
             mask = sum(m for _c, m in mods) | (1 if shift else 0)
-            if shift:
-                self._mods(mask)
-                self._key(KEY_LEFTSHIFT, True)
-            else:
-                self._mods(mask)
-            for evdev_code, _mask in mods:
-                self._key(evdev_code, True)
-            self._key(code, True)
-            time.sleep(0.02)
-            self._key(code, False)
-            for evdev_code, _mask in reversed(mods):
-                self._key(evdev_code, False)
-            if shift:
-                self._key(KEY_LEFTSHIFT, False)
-            self._mods(0)
+            mods_pressed: list[int] = []
+            main_down = False
+            shift_down = False
+            mods_dirty = False
+            failed = False
+            try:
+                if shift:
+                    mods_dirty = True
+                    self._mods(mask)
+                    shift_down = True
+                    self._key(KEY_LEFTSHIFT, True)
+                else:
+                    mods_dirty = True
+                    self._mods(mask)
+                for evdev_code, _mask in mods:
+                    mods_pressed.append(evdev_code)
+                    self._key(evdev_code, True)
+                main_down = True
+                self._key(code, True)
+                time.sleep(0.02)
+                self._key(code, False)
+                main_down = False
+                for evdev_code, _mask in reversed(mods):
+                    self._key(evdev_code, False)
+                    if evdev_code in mods_pressed:
+                        mods_pressed.remove(evdev_code)
+                if shift:
+                    self._key(KEY_LEFTSHIFT, False)
+                    shift_down = False
+                self._mods(0)
+                mods_dirty = False
+            except BaseException as exc:
+                failed = True
+                _log("action_failed", {
+                    **meta,
+                    "duration_ms": _duration(started),
+                    **_error_fields(exc),
+                }, level="WARNING")
+                raise
+            finally:
+                errors: list[Exception] = []
+                if main_down:
+                    try:
+                        self._key(code, False)
+                    except Exception as exc:
+                        errors.append(exc)
+                for evdev_code in reversed(mods_pressed):
+                    try:
+                        self._key(evdev_code, False)
+                    except Exception as exc:
+                        errors.append(exc)
+                if shift_down:
+                    try:
+                        self._key(KEY_LEFTSHIFT, False)
+                    except Exception as exc:
+                        errors.append(exc)
+                if mods_dirty or shift_down:
+                    try:
+                        self._mods(0)
+                    except Exception as exc:
+                        errors.append(exc)
+                if errors:
+                    self.last_cleanup_errors = errors
+                    _log("cleanup_failed", {
+                        "action": "press_key",
+                        "error_count": len(errors),
+                        "errors": _errors_fields(errors),
+                    }, level="WARNING")
+                    if not failed:
+                        raise errors[0]
+        _log("action_complete", {
+            **meta,
+            "duration_ms": _duration(started),
+            "cleanup_error_count": len(self.last_cleanup_errors),
+        }, level="INFO")
 
     def close(self) -> None:
-        if self._sock is not None:
+        try:
+            self.release_all()
+        except Exception as exc:
+            _log("cleanup_failed", {
+                "action": "close",
+                "phase": "release_all",
+                **_error_fields(exc),
+            }, level="WARNING")
+        sock = getattr(self, "_sock", None)
+        if sock is not None:
             try:
-                self._sock.close()
-            except Exception:
-                pass
+                sock.close()
+            except Exception as exc:
+                _log("cleanup_failed", {
+                    "action": "close",
+                    "phase": "socket_close",
+                    **_error_fields(exc),
+                }, level="WARNING")
             self._sock = None
+        _log("closed", {"had_socket": sock is not None}, level="DEBUG")
