@@ -23,11 +23,22 @@ import threading
 import time
 
 from .frames import BackendUnavailable
-from .wlvirtual import _u32, _wstring
+from .wlvirtual import _parse_string, _u32, _wstring
 
 BTN_LEFT = 272
 BTN_RIGHT = 273
 _BTN_MIDDLE = 274
+
+
+def select_output(outputs: dict, want_name: str | None) -> int | None:
+    """Pick a bound wl_output object id by name (or first bound)."""
+    if not outputs:
+        return None
+    if want_name:
+        for oid, (name, _size) in outputs.items():
+            if name == want_name:
+                return oid
+    return next(iter(outputs))
 
 
 class WlVirtualPointerClient:
@@ -55,6 +66,7 @@ class WlVirtualPointerClient:
         self._ptr_id = -1
         self._output_id = -1
         self._extent = (1280, 720)
+        self._outputs: dict[int, list] = {}
         self._t0 = 0.0
         self._lock = threading.RLock()
 
@@ -78,10 +90,15 @@ class WlVirtualPointerClient:
             self._globals[name] = (iface, ver)
         elif obj == self._cb_id and opcode == 0:
             self._sync_done = True
-        elif obj == self._output_id and opcode == 1 and len(raw) >= 12:
+        elif opcode == 1 and obj in self._outputs and len(raw) >= 12:
             _flags, mw, mh = struct.unpack_from("<Iii", raw, 0)
             if mw > 0 and mh > 0:
-                self._extent = (mw, mh)
+                self._outputs[obj][1] = (mw, mh)
+                if obj == self._output_id:
+                    self._extent = (mw, mh)
+        elif opcode == 2 and obj in self._outputs and len(raw) >= 4:
+            name, _off = _parse_string(raw, 0)
+            self._outputs[obj][0] = name
         elif obj == 1 and opcode == 0 and len(raw) >= 8:
             err_obj, err_code = struct.unpack_from("<II", raw, 0)
             msg = ""
@@ -161,19 +178,24 @@ class WlVirtualPointerClient:
         self._send(self._reg_id, 0, _u32(mgr[0]) +
                    _wstring("zwlr_virtual_pointer_manager_v1") +
                    _u32(min(mgr[1], 2)) + _u32(self._mgr_id))
-        for _name, (_iface, _ver) in self._globals.items():
+        for _name, (_iface, _ver) in list(self._globals.items()):
             if _iface == "wl_output":
-                self._output_id = self._alloc()
+                oid = self._alloc()
+                self._outputs[oid] = [None, (1280, 720)]
                 self._send(self._reg_id, 0, _u32(_name) + _wstring("wl_output") +
-                           _u32(min(_ver, 2)) + _u32(self._output_id))
-                break
-        if self._output_id >= 0:
+                           _u32(min(_ver, 4)) + _u32(oid))
+        if self._outputs:
             self._cb_id = self._alloc()
             self._sync_done = False
             self._send(1, 0, _u32(self._cb_id))
             self._pump_until(lambda: self._sync_done, timeout=2)
             if self._display_error:
                 raise BackendUnavailable(self._display_error)
+            want = os.environ.get("OPENSKYDIVE_WAYLAND_OUTPUT", "").strip() or None
+            chosen = select_output(self._outputs, want)
+            if chosen is not None:
+                self._output_id = chosen
+                self._extent = self._outputs[chosen][1]
         self._ptr_id = self._alloc()
         self._send(self._mgr_id, 0, _u32(self._seat_id) + _u32(self._ptr_id))
         self._cb_id = self._alloc()

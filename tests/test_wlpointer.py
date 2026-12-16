@@ -37,5 +37,31 @@ class TestWlPointerGating(unittest.TestCase):
                     backend.move(10, 10)
 
 
+    def test_parse_output_name_and_mode_events(self):
+        import struct
+        from openskydive.wlpointer import WlVirtualPointerClient, select_output
+        from openskydive.wlvirtual import _wstring
+        client = object.__new__(WlVirtualPointerClient)
+        client._reg_id = -1
+        client._cb_id = -1
+        client._output_id = 41
+        client._outputs = {41: [None, (1280, 720)], 42: [None, (1280, 720)]}
+        client._extent = (1280, 720)
+        client._display_error = None
+        client._globals = {}
+        # Mode event on the NON-selected output: stored, extent unchanged
+        client._parse(42, 1, struct.pack("<Iiii", 0, 1920, 1080, 60000))
+        self.assertEqual(client._outputs[42][1], (1920, 1080))
+        self.assertEqual(client._extent, (1280, 720))
+        # Name event (wl_output v4) records the output name
+        client._parse(42, 2, _wstring("HDMI-A-1"))
+        self.assertEqual(client._outputs[42][0], "HDMI-A-1")
+        # Mode event on the SELECTED output updates the extent
+        client._parse(41, 1, struct.pack("<Iiii", 0, 800, 600, 60000))
+        self.assertEqual(client._extent, (800, 600))
+        self.assertEqual(select_output(client._outputs, "HDMI-A-1"), 42)
+        self.assertEqual(select_output(client._outputs, "DP-9"), 41)
+
+
 if __name__ == "__main__":
     unittest.main()
