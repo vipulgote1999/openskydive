@@ -621,3 +621,33 @@ Ran 1 test in 7.185s
 
 OK
 ```
+
+## Loop 63 live portal realtime audio session (recorded)
+
+Gated: recorder chunks -> realtime fake transport -> portal frame -> wlvirtual click transfers foot focus (sway node id):
+
+```
+test_audio_chunks_click_transfers_focus (tests.test_live_wayland.TestLivePortalRealtimeSession.test_audio_chunks_click_transfers_focus) ... warn: wayland.c:1854: compositor does not implement the xdg-toplevel-icon protocol
+warn: wayland.c:1854: compositor does not implement the xdg-toplevel-icon protocol
+ err: render.c:4370: TIOCSWINSZ: Bad file descriptor
+/data/data/com.termux/files/usr/lib/python3.13/subprocess.py:1140: ResourceWarning: subprocess 7111 is still running
+  _warn("subprocess %s is still running" % self.pid,
+ResourceWarning: Enable tracemalloc to get the object allocation traceback
+/data/data/com.termux/files/usr/lib/python3.13/subprocess.py:1140: ResourceWarning: subprocess 7128 is still running
+  _warn("subprocess %s is still running" % self.pid,
+ResourceWarning: Enable tracemalloc to get the object allocation traceback
+/data/data/com.termux/files/usr/lib/python3.13/unittest/case.py:606: ResourceWarning: unclosed file <_io.BufferedReader name=4>
+  if method() is not None:
+ResourceWarning: Enable tracemalloc to get the object allocation traceback
+/data/data/com.termux/files/usr/lib/python3.13/unittest/case.py:606: ResourceWarning: unclosed <socket.socket fd=3, family=1, type=1, proto=0, raddr=/data/data/com.termux/files/home/.runtime/wayland-1>
+  if method() is not None:
+ResourceWarning: Enable tracemalloc to get the object allocation traceback
+ok
+
+----------------------------------------------------------------------
+Ran 1 test in 8.978s
+
+OK
+warn: terminal.c:2034: slave exited with signal 1 (Hangup)
+warn: terminal.c:2034: slave exited with signal 1 (Hangup)
+```

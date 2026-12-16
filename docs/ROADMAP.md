@@ -555,6 +555,14 @@ click at the first xterm's center transfers focus from the second
 xterm (xdotool `getactivewindow`), completing the Dexter live
 matrix (synthetic + portal + X11).
 
+## Loop 63 — live portal realtime audio session (done, ongoing cycle)
+
+A gated test drives `run_audio_instruction` over PortalFrameSource
+with recorder chunks from StreamingAudioChunkSource and a fake
+realtime transport: the returned click executes via wlvirtual and
+transfers foot focus (sway node id), proving the audio-driven
+live path with a fake transport (real endpoint still unverified).
+
 ## Permanently out of scope (unchanged)
 
 macOS/Windows, proprietary OpenAI code/models/benchmark claims,
