@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import queue
 import sys
 from pathlib import Path
@@ -56,6 +57,13 @@ def build_session(args):
     notices.append(f"input: {note}")
     provider, note = resolve_provider(args.backend)
     notices.append(f"provider: {note}")
+    decider_spec = (getattr(args, "decider", None)
+                    or os.environ.get("OPENSKYDIVE_DECIDER", "off")).strip()
+    decider = None
+    if decider_spec and decider_spec.lower() != "off":
+        from .decide import resolve_decider
+        decider = resolve_decider(decider_spec)
+        notices.append(f"decider: {getattr(decider, 'name', decider_spec)}")
     if getattr(args, "model", None) and hasattr(provider, "model"):
         provider.model = args.model
     if getattr(args, "base_url", None) and hasattr(provider, "base_url"):
@@ -96,7 +104,22 @@ def build_session(args):
         usage_limit_s=getattr(args, "usage_limit_s", None),
         interruptible_plans=getattr(args, "interruptible_plans", True),
         announce_actions=args.announce,
+        mode=getattr(args, "mode", "drive") or "drive",
+        instant_commands=getattr(args, "instant_commands", True),
+        decider=decider,
+        confirm_via_ui=bool(
+            getattr(args, "gui", False)
+            and getattr(args, "gui_backend", "web") == "web"
+            and not getattr(args, "auto_confirm_risky", False)),
     )
+    mode = config.mode
+    if mode != "drive":
+        notice = {
+            "dry-run": "mode: dry-run (previews actions, sends no desktop input)",
+            "guide": "mode: guide (annotates and speaks only; acting commands refused)",
+        }.get(mode)
+        if notice:
+            notices.append(notice)
     session = AgentSession(frame_source, input_backend, provider,
                            guard=SafetyGuard(confirmer), overlay=overlay,
                            speech_output=speech_output, config=config)
@@ -115,7 +138,9 @@ def _print_result(result, out=None) -> None:
             line += f" — {ev.text}"
         print(line, file=out)
     print(f"  => planned={result.planned} executed={len(result.executed)} "
-          f"blocked={len(result.blocked)} denied={len(result.denied)} "
+          + (f"dry_run={len(result.would_execute)} "
+             if getattr(result, "would_execute", None) else "")
+          + f"blocked={len(result.blocked)} denied={len(result.denied)} "
           f"stopped_by={result.stopped_by or '-'} "
           f"frames={result.frames_consumed}/{result.frames_produced}", file=out)
 
@@ -203,6 +228,27 @@ def _set_listening(session, level) -> None:
         setter(level)
 
 
+def _addressed_to_agent(session, text: str) -> bool:
+    """Optional fast decision check for voice transcripts. Returns True
+    when no decider is configured (legacy behavior) or the probability is
+    >= 0.5; failures fail open so a flaky decider never swallows a request."""
+    decider = getattr(getattr(session, "config", None), "decider", None)
+    if decider is None or not text:
+        return True
+    try:
+        import asyncio
+        from .decide import addressed_to_agent
+        answer = asyncio.run(decider.decide(
+            [addressed_to_agent()], text=text,
+            state={"mode": getattr(session.config, "mode", "drive")}))
+        if not answer:
+            return True
+        p = answer[0].probability
+        return p is None or float(p) >= 0.5
+    except Exception:
+        return True
+
+
 def _run_voice_stream(session, stream, global_esc: bool = True,
                       toggle_shortcut: bool = False,
                       listen_shortcut: bool = False, listen_ptt: bool = False):
@@ -221,7 +267,8 @@ def _run_voice_stream(session, stream, global_esc: bool = True,
             if partial is None:
                 break
             _set_listening(session, 0.6)
-            if partial != last_acted and is_actionable_partial(partial):
+            if (partial != last_acted and is_actionable_partial(partial)
+                    and _addressed_to_agent(session, partial)):
                 last_acted = partial
                 saved = session.config.max_steps
                 session.config.max_steps = 1
@@ -239,13 +286,14 @@ def _run_voice_stream(session, stream, global_esc: bool = True,
         stream.close()
         _set_listening(session, None)
     final = stream.last_partial or last_acted
-    if final and final != last_acted:
+    if final and final != last_acted and _addressed_to_agent(session, final):
         final_result = _run_instruction(session, final, "voice", global_esc,
                                    toggle_shortcut=toggle_shortcut,
                                    listen_shortcut=listen_shortcut,
                                    listen_ptt=listen_ptt)
         _print_result(final_result)
-    elif final and not partial_results:
+    elif (final and not partial_results
+          and _addressed_to_agent(session, final)):
         final_result = _run_instruction(session, final, "voice", global_esc,
                                    toggle_shortcut=toggle_shortcut,
                                    listen_shortcut=listen_shortcut,
@@ -485,6 +533,20 @@ def main(argv=None) -> int:
     p.add_argument("--stream-frames", type=int, default=8,
                    help="recent frames sent per plan_stream call (1=latest only, default 8; more frames = slower live-model calls)")
     p.add_argument("--cursor-speed", type=float, default=1.0)
+    p.add_argument("--mode", choices=["drive", "dry-run", "guide"],
+                   default="drive",
+                   help="control mode: drive (real input), dry-run (preview "
+                        "actions only, no desktop input) or guide (annotations "
+                        "and speech only; acting commands refused)")
+    p.add_argument("--instant-commands", action=argparse.BooleanOptionalAction,
+                   default=True,
+                   help="match simple commands (scroll, click, type, open, "
+                        "press keys, again) locally without a model call "
+                        "(default on)")
+    p.add_argument("--decider", choices=["off", "local", "openai-compatible"],
+                   default=None,
+                   help="optional fast decision backend for voice addressing "
+                        "checks (default: OPENSKYDIVE_DECIDER or off)")
     p.add_argument("--model", help="override provider model (OpenAI-compatible)")
     p.add_argument("--base-url", help="override provider base URL")
     p.add_argument("--global-esc", action=argparse.BooleanOptionalAction, default=True,
