@@ -111,6 +111,14 @@ export function SparkleIcon(props: IconProps) {
     </svg>
   );
 }
+export function EyeIcon(props: IconProps) {
+  return (
+    <svg {...base(props)}>
+      <path d="M2.8 12s3.3-6.2 9.2-6.2S21.2 12 21.2 12s-3.3 6.2-9.2 6.2S2.8 12 2.8 12Z" />
+      <circle cx="12" cy="12" r="2.7" />
+    </svg>
+  );
+}
 export function ShieldIcon(props: IconProps) {
   return (
     <svg {...base(props)}>
@@ -212,6 +220,7 @@ export function XIcon(props: IconProps) {
 export function ActionGlyph({ name, size = 16 }: { name: string; size?: number }) {
   const map: Record<string, React.ComponentType<IconProps>> = {
     cursor: CursorIcon,
+    eye: EyeIcon,
     keyboard: KeyboardIcon,
     window: WindowIcon,
     scroll: ScrollIcon,
