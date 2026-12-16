@@ -1409,6 +1409,8 @@ class D1OmniProvider:
                     "type": "choice",
                     "instructions": (
                         "In which cell of a 3x3 grid is the element needed "
+                        "for the spoken instruction in the attached audio?"
+                        if audio_wav is not None else
                         f"for this instruction: \"{instruction}\"?"),
                     "criteria": criteria,
                 },
