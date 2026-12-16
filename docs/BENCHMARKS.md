@@ -484,3 +484,28 @@ PASS circle-and-type: elapsed=0.074s step_median=34.77ms frames=3 executed=["ann
 PASS risky-denied: elapsed=0.035s step_median=31.79ms frames=2 executed=[] denied=["send_message text='hello from benchmark'"]
 ALL PASS: True
 ```
+
+## Loop 51 wlpointer multi-output extent (recorded)
+
+Gated live focus-click test under headless sway with OPENSKYDIVE_WAYLAND_OUTPUT=HEADLESS-1 (named output extent selection):
+
+```
+test_pointer_click_transfers_focus (tests.test_live_wayland.TestLiveWlPointerClickFocus.test_pointer_click_transfers_focus) ... warn: wayland.c:1854: compositor does not implement the xdg-toplevel-icon protocol
+warn: wayland.c:1854: compositor does not implement the xdg-toplevel-icon protocol
+warn: input.c:2580: compositor sent pointer_leave event without a pointer_enter event: surface=0xb400007d33ba8630
+ err: render.c:4370: TIOCSWINSZ: Bad file descriptor
+/data/data/com.termux/files/usr/lib/python3.13/subprocess.py:1140: ResourceWarning: subprocess 10048 is still running
+  _warn("subprocess %s is still running" % self.pid,
+ResourceWarning: Enable tracemalloc to get the object allocation traceback
+/data/data/com.termux/files/usr/lib/python3.13/subprocess.py:1140: ResourceWarning: subprocess 10240 is still running
+  _warn("subprocess %s is still running" % self.pid,
+ResourceWarning: Enable tracemalloc to get the object allocation traceback
+ok
+
+----------------------------------------------------------------------
+Ran 1 test in 7.376s
+
+OK
+warn: terminal.c:2034: slave exited with signal 1 (Hangup)
+warn: terminal.c:2034: slave exited with signal 1 (Hangup)
+```

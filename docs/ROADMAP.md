@@ -466,6 +466,13 @@ trigrams, and the Dexter cmd transport now honours
 tested with a sleeping fake bridge). Still a tiny seed-trained
 toy model — production ML remains not-done (F11).
 
+## Loop 51 — wlpointer multi-output extent (done, ongoing cycle)
+
+The virtual pointer now binds every wl_output (v4 name+mode
+events), tracks per-output sizes, and selects the extent from
+`OPENSKYDIVE_WAYLAND_OUTPUT` (or the first output) — absolute
+motion no longer assumes a single 1280x720 display.
+
 ## Permanently out of scope (unchanged)
 
 macOS/Windows, proprietary OpenAI code/models/benchmark claims,

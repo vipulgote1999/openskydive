@@ -50,7 +50,7 @@ X11 → synthetic and tells you which it chose.
 |---|---|
 | frames/input `synthetic` | Generated desktop + simulated pointer — no display, no key, fully testable |
 | `x11` | Capture in-process via libX11 `XGetImage` (scrot/maim/import fallback; `OPENSKYDIVE_X11_SCREEN=N` selects the monitor); input via `xdotool` (argv-only, no shell) |
-| `wayland` | Capture via `grim` (wlroots; `OPENSKYDIVE_WAYLAND_OUTPUT` selects the output) or xdg-desktop-portal; input via `ydotool`/`wtype`/built-in wlvirtual+wlpointer (pure-Python virtual keyboard+pointer) **only where the compositor permits** — never bypasses Wayland security, never falls through to X11 |
+| `wayland` | Capture via `grim` (wlroots; `OPENSKYDIVE_WAYLAND_OUTPUT` selects the output) or xdg-desktop-portal; input via `ydotool`/`wtype`/built-in wlvirtual+wlpointer (pure-Python virtual keyboard+pointer, multi-output aware) **only where the compositor permits** — never bypasses Wayland security, never falls through to X11 |
 | provider `mock` | Deterministic keyword planner (default/demo) |
 | provider `openai-compatible` | Any OpenAI-compatible `/chat/completions` endpoint, your key in `OPENAI_API_KEY` |
 | provider `realtime-audio` | Experimental realtime-audio adapter (audio chunks → function-call actions; needs `websockets` + API key + `OPENSKYDIVE_REALTIME_URL`, fake-transport proven incl. audio session steps, chunk-source streaming + `--voice-audio-stream` CLI) |
