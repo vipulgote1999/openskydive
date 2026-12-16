@@ -545,3 +545,13 @@ PASS portal-http-session-loop: elapsed=15.781s step_median=4697.78ms frames=3 ex
 ALL PASS: True
 warn: terminal.c:2034: slave exited with signal 1 (Hangup)
 ```
+
+## Loop 58 live X11 HTTP-session benchmark (recorded)
+
+scripts/benchmark.py --live-x11-http-session under Xvfb+openbox (3-step cap; stateless fixture mock):
+
+```
+OpenSkydive LIVE X11 HTTP-session benchmark (live-x11-http-session)
+PASS x11-http-session-loop: elapsed=9.27s step_median=3073.51ms frames=3 executed=["type text='echo x11-http > /data/data/com.termux/files/usr/tmp/tmpb9c3rn8p/proof.txt\\n'", "type text='echo x11-http > /data/data/com.termux/files/usr/tmp/tmpb9c3rn8p/proof.txt\\n'", "type text='echo x11-http > /data/data/com.termux/files/usr/tmp/tmpb9c3rn8p/proof.txt\\n'"]
+ALL PASS: True
+```

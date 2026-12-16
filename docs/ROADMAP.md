@@ -517,6 +517,13 @@ descriptions as a `Previous actions:` conversation item in both
 `plan` and `plan_from_audio` (only when history is non-empty, so
 empty-history event streams are unchanged).
 
+## Loop 58 — live X11 HTTP-session benchmark (done, ongoing cycle)
+
+`scripts/benchmark.py --live-x11-http-session` completes the live
+provider x desktop matrix (mock/HTTP x portal/X11): the fixture
+HTTP provider drives an xlib-capture/xdotool AgentSession against
+xterm with a proof file, 3-step cap for the stateless fixture.
+
 ## Permanently out of scope (unchanged)
 
 macOS/Windows, proprietary OpenAI code/models/benchmark claims,
