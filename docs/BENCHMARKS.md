@@ -947,3 +947,30 @@ max_steps — by design the repeat-limit backstop exists for this.
 type/open_app/annotate are outside Dexter's gesture vocabulary.
 Dexter fits the fast single-step grounding role; deepseek-style
 multi-step instruction planning remains the chat provider's job.
+
+## Live real-desktop flows — Excalidraw / Google / LibreOffice (recorded 2026-12-16)
+
+HybridProvider (Dexter grounding + deepseek-v4.1-flash planning),
+REAL xdotool input on DISPLAY :0, visible TkOverlay, safety guard on.
+Browser windows opened on the live desktop; Calc save verified by
+file existence. Bugs found & fixed during these runs:
+gtk-launch display-name ids ("Google Chrome"/"LibreOffice Calc" ->
+google-chrome/libreoffice-calc candidates), executor
+BackendUnavailable no longer kills the instruction (action-failed
+event + continue), off-screen coordinates clamped to the frame,
+tool timeouts converted to BackendUnavailable (gtk-launch 30 s).
+
+```
+draw-excalidraw (run1): open_app app='Google Chrome' FAILED gtk-launch no such application -> instruction died (pre-fix)
+draw-excalidraw (run2, fixed): Chrome opened, typed excalidraw.com + https://excalidraw.com into omnibox, Enter x3, ctrl+l loop -> repeat-limit stop, 181.3s; screenshot: Google search results for excalidraw.com, canvas never reached, no diagram drawn
+google-image-search: new tab opened, typed https://images.google.com into omnibox (dropdown visible, not submitted), wandered clicks incl. off-screen x=3400 (pre-clamp), deadline 320.6s
+libreoffice-calc (run1): gtk-launch libreoffice-calc TimeoutExpired 10s crashed task (pre-fix)
+libreoffice-calc (run2, fixed): launch within 30s, Calc icon in taskbar but window stayed behind the chat window; model clicked the chat window (1278,730)/(1222,728) + Escape, provider-error stop, 226.9s, scores.ods NOT created
+```
+
+Net: app launching + browser navigation partially work live;
+reliable window raising/focus, Excalidraw canvas drawing, and
+autonomous Calc data entry do not yet — the live model needs
+focus management (windowactivate after launch) and steadier
+grounding than deepseek-v4.1-flash at seconds-per-step provides
+on a busy real desktop.
