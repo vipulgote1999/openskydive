@@ -118,6 +118,18 @@ class TestOpenAICompatibleProvider(unittest.TestCase):
         with self.assertRaises(ProviderError):
             provider.plan_stream("click", [], [])
 
+    def test_malformed_action_entries_are_skipped_not_fatal(self):
+        # Live deepseek at stream_frames=1 returned {"wait": 2}
+        # (no "kind") — one malformed entry must not kill the whole
+        # plan; valid entries still execute.
+        def transport(payload):
+            return {"choices": [{"message": {"content":
+                    '{"actions":[{"wait": 2}, {"kind":"click","x":1,"y":2}, "junk"]}'}}]}
+
+        provider = OpenAICompatibleProvider("k", transport=transport)
+        acts = provider.plan("click at 1,2", FRAME, [])
+        self.assertEqual([a.kind for a in acts], ["click"])
+
     def test_plan_prompt_teaches_termination_and_lists_done_actions(self):
         # Live-loop fix (deepseek repeated clicks until deadline):
         # the system prompt must say when to return empty actions,
