@@ -20,7 +20,9 @@ Python dependencies are needed at runtime.
 from __future__ import annotations
 
 import copy
+import inspect
 import json
+import math
 import mimetypes
 import os
 import queue
@@ -31,7 +33,7 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import unquote, urlparse
+from urllib.parse import unquote, urlparse, urlsplit
 
 from .frames import BackendUnavailable
 from .gui import _log_result, _result_summary, parse_speed
@@ -39,6 +41,15 @@ from .gui import _log_result, _result_summary, parse_speed
 STATIC_DIR = Path(__file__).resolve().parent / "webui" / "static"
 MAX_BODY = 64 * 1024
 _EVENT_SKIP = {"instruction", "input_mode", "perceived"}
+_LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
+
+
+def _require_str_field(data: dict, key: str) -> str:
+    """Fetch a required non-empty string field without coercing other types."""
+    value = data.get(key)
+    if not isinstance(value, str) or value == "":
+        raise ValueError(f"{key} must be a non-empty string")
+    return value
 
 
 def _event_dict(ev) -> dict:
@@ -74,6 +85,7 @@ class WebUiController:
         self.last_result = None
         self._turn_seq = 0
         self._active_turn_id: str | None = None
+        self._turn_stopped = False
         self._closed = False
         self.speed = 1.0
         try:
@@ -86,11 +98,14 @@ class WebUiController:
         self._last_state_sig = None
         self._poller: threading.Thread | None = None
         self._stop_poller = threading.Event()
+        self._run_threads: list[threading.Thread] = []
+        # Lock order: _confirm_lock before _lock whenever both are held.
         self._confirm_lock = threading.Lock()
         self._confirm_event = threading.Event()
         self._pending_confirm: dict | None = None
         self._confirm_decision: bool | None = None
         self._confirm_seq = 0
+        self._confirm_local = threading.local()
         self._install_listener()
         self._install_confirmer()
 
@@ -106,13 +121,43 @@ class WebUiController:
         self._prev_confirmer = getattr(guard, "confirmer", None)
         guard.confirmer = self._ask_confirmation
 
+    def _confirm_timeout_seconds(self) -> float:
+        """Configured approval timeout, sanitized (explicit 0 allowed)."""
+        raw = getattr(getattr(self.session, "config", None),
+                      "confirm_timeout_s", 30.0)
+        if raw is None:
+            return 30.0
+        try:
+            value = float(raw)
+        except (TypeError, ValueError):
+            return 30.0
+        if not math.isfinite(value):
+            return 30.0
+        if value < 0:
+            return 0.0
+        return value
+
+    def _deny_pending_locked(self) -> bool:
+        """Permanently deny and clear any pending approval (lock held)."""
+        pending = self._pending_confirm
+        if pending is None:
+            return False
+        self._pending_confirm = None
+        self._confirm_decision = False
+        self._confirm_event.set()
+        return True
+
     def _ask_confirmation(self, action) -> bool:
         """Blocking confirmer called from the session worker thread; asks
         the browser over SSE and waits for /api/confirm (auto-deny on
         timeout). Never performs the action itself."""
-        timeout = float(getattr(getattr(self.session, "config", None),
-                                "confirm_timeout_s", 30.0) or 30.0)
+        timeout = self._confirm_timeout_seconds()
+        self._confirm_local.last_timeout_action = None
         with self._confirm_lock:
+            with self._lock:
+                stopped_before = self._closed or self._turn_stopped
+            if stopped_before:
+                return False
             self._confirm_seq += 1
             req_id = f"confirm-{self._confirm_seq}"
             req = {
@@ -127,30 +172,51 @@ class WebUiController:
             self._pending_confirm = req
             self._confirm_decision = None
             self._confirm_event.clear()
-        self._broadcast({"type": "confirm_request", "request": dict(req)})
+            # Broadcast while holding _confirm_lock so no confirm/stop can
+            # resolve the request before the card has been announced.
+            self._broadcast({"type": "confirm_request", "request": dict(req)})
         got = self._confirm_event.wait(timeout)
+        timed_out = not got
         with self._confirm_lock:
+            # A stop/close resolves pending to False under this lock and
+            # clears it; only the single resolution accepted by confirm()
+            # or stop() can set the decision.  Re-check stop/close here so
+            # an approval accepted just before stop cannot run after it.
             approved = bool(self._confirm_decision) if got else False
-            pending = self._pending_confirm
-            self._pending_confirm = None
+            with self._lock:
+                if self._closed or self._turn_stopped:
+                    approved = False
+            if self._pending_confirm is not None and \
+                    self._pending_confirm.get("id") == req_id:
+                self._pending_confirm = None
             self._confirm_decision = None
-        self._broadcast({
-            "type": "confirm_resolved",
-            "requestId": req_id,
-            "approved": approved,
-            "timedOut": not got,
-        })
+            self._confirm_event.clear()
+            if timed_out:
+                self._confirm_local.last_timeout_action = action.describe()
+            # Broadcast under the lock for the same ordering guarantee as
+            # confirm_request: a follow-up request cannot overtake this one.
+            self._broadcast({
+                "type": "confirm_resolved",
+                "requestId": req_id,
+                "approved": approved,
+                "timedOut": timed_out,
+            })
         return approved
 
     def confirm(self, request_id: str, approve: bool):
         """Resolve a pending approval card request. Returns (ok, error)."""
+        if not isinstance(request_id, str) or not request_id:
+            return False, "Approval request id is required"
+        if type(approve) is not bool:
+            return False, "Approval decision must be a boolean"
         with self._confirm_lock:
             pending = self._pending_confirm
             if pending is None:
                 return False, "No approval is pending"
-            if request_id and str(request_id) != pending["id"]:
+            if request_id != pending["id"]:
                 return False, "Approval request id does not match"
-            self._confirm_decision = bool(approve)
+            self._confirm_decision = approve
+            self._pending_confirm = None
             self._confirm_event.set()
         return True, ""
 
@@ -175,6 +241,16 @@ class WebUiController:
         evd = _event_dict(ev)
         if evd.get("kind") in _EVENT_SKIP:
             return
+        if evd.get("kind") == "denied-risky":
+            timed_out_action = getattr(
+                self._confirm_local, "last_timeout_action", None)
+            if timed_out_action is not None:
+                self._confirm_local.last_timeout_action = None
+                if evd.get("action") == timed_out_action or not evd.get("action"):
+                    text = str(evd.get("text") or "")
+                    lower = text.lower()
+                    if "timed out" not in lower and "timeout" not in lower:
+                        evd["text"] = (text + " — approval timed out").strip(" —")
         with self._lock:
             turn = None
             if self._active_turn_id is not None:
@@ -258,6 +334,8 @@ class WebUiController:
             return self._state_locked()
 
     def _snapshot_locked(self) -> dict:
+        # Caller must hold _confirm_lock and _lock (lock order: confirm
+        # lock first) so _pending_confirm is read on its owning lock.
         return {
             "turns": copy.deepcopy(self.turns),
             "state": self._state_locked(),
@@ -266,90 +344,154 @@ class WebUiController:
         }
 
     def snapshot(self) -> dict:
-        with self._lock:
-            return self._snapshot_locked()
+        with self._confirm_lock:
+            with self._lock:
+                return self._snapshot_locked()
 
     # -- actions --------------------------------------------------------
     def submit(self, instruction, input_mode: str = "text"):
         """Start a run. Returns (ok, error_message)."""
-        text = (instruction or "").strip()
+        if not isinstance(instruction, str):
+            return False, "Instruction must be a non-empty string"
+        text = instruction.strip()
         if not text:
             return False, "Instruction is empty"
-        with self._lock:
-            if self.running:
-                return False, "A task is already running"
-            self._turn_seq += 1
-            turn_id = f"t{self._turn_seq}"
-            turn = {
-                "id": turn_id,
-                "instruction": text,
-                "inputMode": input_mode,
-                "status": "running",
-                "startedAt": time.time(),
-                "finishedAt": None,
-                "events": [],
-                "summary": None,
-                "executed": [],
-                "wouldExecute": [],
-                "blocked": [],
-                "denied": [],
-                "stoppedBy": None,
-            }
-            self.turns.append(turn)
-            self.running = True
-            self._active_turn_id = turn_id
-            snap = self._snapshot_locked()
-        self._broadcast({"type": "turn_started", "turnId": turn_id,
-                         "turn": copy.deepcopy(turn), "snapshot": snap})
-        threading.Thread(target=self._execute, args=(text, input_mode, turn_id),
-                         daemon=True, name="openskydive-webui-run").start()
+        with self._confirm_lock:
+            with self._lock:
+                if self._closed:
+                    return False, "Controller is closed"
+                if self.running:
+                    return False, "A task is already running"
+                self._turn_seq += 1
+                turn_id = f"t{self._turn_seq}"
+                turn = {
+                    "id": turn_id,
+                    "instruction": text,
+                    "inputMode": input_mode,
+                    "status": "running",
+                    "startedAt": time.time(),
+                    "finishedAt": None,
+                    "events": [],
+                    "summary": None,
+                    "executed": [],
+                    "wouldExecute": [],
+                    "blocked": [],
+                    "denied": [],
+                    "stoppedBy": None,
+                }
+                self.turns.append(turn)
+                self.running = True
+                self._turn_stopped = False
+                self._active_turn_id = turn_id
+                snap = self._snapshot_locked()
+                self._run_threads = [
+                    t for t in self._run_threads if t.is_alive()]
+                worker = threading.Thread(
+                    target=self._execute, args=(text, input_mode, turn_id),
+                    daemon=True, name="openskydive-webui-run")
+                self._run_threads.append(worker)
+                # Announce turn_started before the worker can emit events;
+                # _lock is held (and re-entrant for _broadcast), so the
+                # worker's first event broadcast cannot overtake it.
+                self._broadcast({
+                    "type": "turn_started", "turnId": turn_id,
+                    "turn": copy.deepcopy(turn), "snapshot": snap,
+                })
+                worker.start()
         return True, ""
+
+    def _run_instruction(self, text: str, mode: str):
+        """Call session.run_instruction, supporting legacy one-arg sessions
+        by signature inspection (never by catching/replaying TypeError)."""
+        fn = self.session.run_instruction
+        try:
+            sig = inspect.signature(fn)
+        except (TypeError, ValueError):
+            return fn(text, input_mode=mode)
+        accepts_input_mode = False
+        positional_only_input_mode = False
+        for p in sig.parameters.values():
+            if p.kind is inspect.Parameter.VAR_KEYWORD:
+                accepts_input_mode = True
+                break
+            if p.name == "input_mode":
+                if p.kind is inspect.Parameter.POSITIONAL_ONLY:
+                    positional_only_input_mode = True
+                elif p.kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                                inspect.Parameter.KEYWORD_ONLY):
+                    accepts_input_mode = True
+        if accepts_input_mode:
+            return fn(text, input_mode=mode)
+        if positional_only_input_mode:
+            return fn(text, mode)
+        return fn(text)
 
     def _execute(self, text: str, mode: str, turn_id: str) -> None:
         try:
-            try:
-                result = self.session.run_instruction(text, input_mode=mode)
-            except TypeError:
-                result = self.session.run_instruction(text)
+            result = self._run_instruction(text, mode)
         except Exception as exc:  # surfaced in UI, never crashes the server
             result = f"error: {exc}"
+        # Log before publishing running=False / turn completion, and skip
+        # logging entirely once close() has begun: close() joins this
+        # thread, so no stdout write can outlive close()/shutdown.
         with self._lock:
-            turn = next((t for t in self.turns if t["id"] == turn_id), None)
-            self.running = False
-            self.last_result = result
-            if turn is not None:
-                if isinstance(result, str):
-                    turn["status"] = "error"
-                    turn["summary"] = result[:200]
-                    turn["error"] = result
-                else:
-                    stopped = getattr(result, "stopped_by", None)
-                    turn["status"] = "stopped" if stopped else "done"
-                    turn["stoppedBy"] = stopped
-                    turn["summary"] = _result_summary(result)
-                    turn["executed"] = list(getattr(result, "executed", []) or [])
-                    turn["wouldExecute"] = list(
-                        getattr(result, "would_execute", []) or [])
-                    turn["blocked"] = list(getattr(result, "blocked", []) or [])
-                    turn["denied"] = list(getattr(result, "denied", []) or [])
-                turn["finishedAt"] = time.time()
-            finished = copy.deepcopy(turn) if turn is not None else None
-            snap = self._snapshot_locked()
+            still_open = not self._closed
+        if still_open:
+            try:
+                _log_result(text, result)
+            except Exception:
+                pass
         try:
-            _log_result(text, result)
-        except Exception:
-            pass
-        self._broadcast({"type": "turn_finished", "turnId": turn_id,
-                         "turn": finished, "snapshot": snap})
+            with self._confirm_lock:
+                with self._lock:
+                    turn = next((t for t in self.turns
+                                 if t["id"] == turn_id), None)
+                    self.running = False
+                    self.last_result = result
+                    if turn is not None:
+                        if isinstance(result, str):
+                            turn["status"] = "error"
+                            turn["summary"] = result[:200]
+                            turn["error"] = result
+                        else:
+                            stopped = getattr(result, "stopped_by", None)
+                            # Any non-None stopped_by — including
+                            # "unverified", a normal terminal SessionResult
+                            # verdict — is reported as a stopped (not
+                            # error) turn; status "error" is reserved for
+                            # raised exceptions / string results.
+                            turn["status"] = "stopped" if stopped else "done"
+                            turn["stoppedBy"] = stopped
+                            turn["summary"] = _result_summary(result)
+                            turn["executed"] = list(
+                                getattr(result, "executed", []) or [])
+                            turn["wouldExecute"] = list(
+                                getattr(result, "would_execute", []) or [])
+                            turn["blocked"] = list(
+                                getattr(result, "blocked", []) or [])
+                            turn["denied"] = list(
+                                getattr(result, "denied", []) or [])
+                        turn["finishedAt"] = time.time()
+                    finished = copy.deepcopy(turn) if turn is not None else None
+                    snap = self._snapshot_locked()
+            self._broadcast({"type": "turn_finished", "turnId": turn_id,
+                             "turn": finished, "snapshot": snap})
+        finally:
+            with self._lock:
+                try:
+                    self._run_threads.remove(threading.current_thread())
+                except ValueError:
+                    pass
 
     def stop(self) -> None:
         # Unblock a worker waiting on an approval card: stopping always
-        # counts as denying the pending risky action.
-        with getattr(self, "_confirm_lock", threading.Lock()):
-            pending = getattr(self, "_pending_confirm", None)
-            if pending is not None:
-                self._confirm_decision = False
-                self._confirm_event.set()
+        # permanently denies the pending risky action and rejects any
+        # late/concurrent confirm().
+        with self._confirm_lock:
+            self._deny_pending_locked()
+            with self._lock:
+                if self.running:
+                    self._turn_stopped = True
         try:
             self.session.stop()
         except Exception:
@@ -358,7 +500,9 @@ class WebUiController:
 
     def steer(self, text):
         """Queue mid-task steering. Returns (ok, error_message)."""
-        text = (text or "").strip()
+        if not isinstance(text, str):
+            return False, "Steer text must be a non-empty string"
+        text = text.strip()
         if not text:
             return False, "Steer text is empty"
         if not self.running:
@@ -381,20 +525,25 @@ class WebUiController:
         return speed
 
     def set_mode(self, mode: str) -> str:
-        """Switch control mode while idle: drive | dry-run | guide."""
-        if self.running:
-            raise ValueError("Cannot change mode while a task is running")
-        setter = getattr(self.session, "set_mode", None)
-        if callable(setter):
-            mode = setter(mode)
-        else:
-            if mode not in ("drive", "dry-run", "guide"):
-                raise ValueError(
-                    f"unknown mode: {mode!r} (expected drive, dry-run or guide)")
-            cfg = getattr(self.session, "config", None)
-            if cfg is None:
-                raise ValueError("session has no configuration")
-            cfg.mode = mode
+        """Switch control mode while idle: drive | dry-run | guide.
+
+        Checking ``running`` and applying the mode change happen atomically
+        under the controller lock so submit() cannot start a turn midway."""
+        with self._lock:
+            if self.running:
+                raise ValueError("Cannot change mode while a task is running")
+            setter = getattr(self.session, "set_mode", None)
+            if callable(setter):
+                mode = setter(mode)
+            else:
+                if mode not in ("drive", "dry-run", "guide"):
+                    raise ValueError(
+                        f"unknown mode: {mode!r} "
+                        "(expected drive, dry-run or guide)")
+                cfg = getattr(self.session, "config", None)
+                if cfg is None:
+                    raise ValueError("session has no configuration")
+                cfg.mode = mode
         self._broadcast({"type": "state", "state": self.state()})
         return mode
 
@@ -427,20 +576,27 @@ class WebUiController:
                 pass
 
     def close(self) -> None:
-        if self._closed:
-            return
-        self._closed = True
-        self._stop_poller.set()
-        with getattr(self, "_confirm_lock", threading.Lock()):
-            if getattr(self, "_pending_confirm", None) is not None:
-                self._confirm_decision = False
-                try:
-                    self._confirm_event.set()
-                except Exception:
-                    pass
-        poller = self._poller
-        if poller is not None and poller.is_alive():
+        with self._confirm_lock:
+            with self._lock:
+                self._closed = True
+                self._stop_poller.set()
+                poller = self._poller
+                threads = list(self._run_threads)
+            self._deny_pending_locked()
+        if (poller is not None and poller.is_alive()
+                and poller is not threading.current_thread()):
             poller.join(timeout=1.0)
+        # Bounded join of run workers, including any that just finished
+        # logging; no worker may keep writing to stdout after close().
+        deadline = time.monotonic() + 2.0
+        for thread in threads:
+            if thread is threading.current_thread():
+                continue
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            if thread.is_alive():
+                thread.join(timeout=remaining)
         with self._lock:
             subs = list(self._subs)
         for q in subs:
@@ -468,24 +624,101 @@ def _make_handler(owner: "WebUiServer"):
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Cache-Control", "no-store")
+            if self.close_connection:
+                self.send_header("Connection", "close")
             self.end_headers()
             self.wfile.write(body)
 
         def _send_error_json(self, status: int, message: str) -> None:
             self._send_json(status, {"ok": False, "error": message})
 
+        def _reject_close(self, status: int, message: str) -> None:
+            # Rejections that may leave a request body unread must close the
+            # connection so the unread bytes cannot desync keep-alive.
+            self.close_connection = True
+            self._send_error_json(status, message)
+
+        @staticmethod
+        def _parse_authority(authority: str):
+            if not authority:
+                return None
+            try:
+                parsed = urlsplit("//" + authority)
+                hostname = (parsed.hostname or "").lower()
+                port = parsed.port
+            except ValueError:
+                return None
+            if not hostname or parsed.username or parsed.password:
+                return None
+            if parsed.path or parsed.query or parsed.fragment:
+                return None
+            return hostname, 80 if port is None else port
+
+        def _host_allowed(self):
+            host = self._parse_authority(
+                (self.headers.get("Host") or "").strip())
+            if host is None:
+                return None
+            actual_port = int(self.server.server_address[1])
+            if host[0] not in _LOOPBACK_HOSTS or host[1] != actual_port:
+                return None
+            return host
+
+        def _origin_allowed(self, host) -> bool:
+            origin = self.headers.get("Origin")
+            if origin is None:
+                return True
+            origin = origin.strip()
+            if not origin or origin == "null":
+                return False
+            try:
+                parsed = urlsplit(origin)
+                if parsed.scheme != "http" or parsed.username or parsed.password:
+                    return False
+                if parsed.path not in ("", "/") or parsed.query or parsed.fragment:
+                    return False
+                hostname = (parsed.hostname or "").lower()
+                port = parsed.port if parsed.port is not None else 80
+            except ValueError:
+                return False
+            if hostname not in _LOOPBACK_HOSTS:
+                return False
+            return (hostname, port) == host
+
+        def _content_type_is_json(self) -> bool:
+            ctype = self.headers.get("Content-Type")
+            if not ctype:
+                return False
+            base = ctype.split(";", 1)[0].strip().lower()
+            return base == "application/json"
+
         def _read_json(self) -> dict:
+            if self.headers.get("Transfer-Encoding") is not None:
+                # Chunked bodies are not parsed; unread chunk bytes would
+                # desync keep-alive, so refuse and close the connection.
+                self.close_connection = True
+                raise ValueError("Transfer-Encoding is not supported")
             try:
                 length = int(self.headers.get("Content-Length", "0") or 0)
             except ValueError:
+                self.close_connection = True
                 raise ValueError("invalid Content-Length")
-            if length < 0 or length > MAX_BODY:
+            if length < 0:
+                self.close_connection = True
+                raise ValueError("invalid Content-Length")
+            if length > MAX_BODY:
+                self.close_connection = True
                 raise ValueError("request body too large")
             raw = self.rfile.read(length) if length else b""
             if not raw.strip():
                 return {}
+
+            def _reject_constant(value):
+                raise ValueError(f"unsupported JSON constant: {value}")
+
             try:
-                data = json.loads(raw.decode("utf-8"))
+                data = json.loads(raw.decode("utf-8"),
+                                  parse_constant=_reject_constant)
             except Exception as exc:
                 raise ValueError(f"invalid JSON: {exc}")
             if not isinstance(data, dict):
@@ -493,6 +726,9 @@ def _make_handler(owner: "WebUiServer"):
             return data
 
         def do_GET(self):
+            if self._host_allowed() is None:
+                self._reject_close(403, "forbidden host")
+                return
             path = urlparse(self.path).path
             if path == "/api/snapshot":
                 self._send_json(200, owner.controller.snapshot())
@@ -593,6 +829,20 @@ def _make_handler(owner: "WebUiServer"):
         def do_POST(self):
             path = urlparse(self.path).path
             controller = owner.controller
+            host = self._host_allowed()
+            if host is None:
+                self._reject_close(403, "forbidden host")
+                return
+            if not self._origin_allowed(host):
+                self._reject_close(403, "forbidden origin")
+                return
+            if self.headers.get("Transfer-Encoding") is not None:
+                self._reject_close(400, "Transfer-Encoding is not supported")
+                return
+            if not self._content_type_is_json():
+                self._reject_close(415,
+                                   "Content-Type must be application/json")
+                return
             try:
                 data = self._read_json()
             except ValueError as exc:
@@ -600,14 +850,24 @@ def _make_handler(owner: "WebUiServer"):
                 return
 
             if path == "/api/run":
-                ok, err = controller.submit(str(data.get("instruction", "")))
+                try:
+                    instruction = _require_str_field(data, "instruction")
+                except ValueError as exc:
+                    self._send_error_json(400, str(exc))
+                    return
+                ok, err = controller.submit(instruction)
                 if not ok:
                     self._send_error_json(409, err)
                     return
                 self._send_json(200, {"ok": True,
                                       "snapshot": controller.snapshot()})
             elif path == "/api/steer":
-                ok, err = controller.steer(str(data.get("text", "")))
+                try:
+                    text = _require_str_field(data, "text")
+                except ValueError as exc:
+                    self._send_error_json(400, str(exc))
+                    return
+                ok, err = controller.steer(text)
                 if not ok:
                     self._send_error_json(409, err)
                     return
@@ -625,7 +885,8 @@ def _make_handler(owner: "WebUiServer"):
                 self._send_json(200, {"ok": True, "speed": speed})
             elif path == "/api/mode":
                 try:
-                    mode = controller.set_mode(str(data.get("mode", "")))
+                    mode = _require_str_field(data, "mode")
+                    mode = controller.set_mode(mode)
                 except ValueError as exc:
                     status = 409 if "running" in str(exc).lower() else 400
                     self._send_error_json(status, str(exc))
@@ -633,8 +894,15 @@ def _make_handler(owner: "WebUiServer"):
                 self._send_json(200, {"ok": True, "mode": mode,
                                       "state": controller.state()})
             elif path == "/api/confirm":
-                ok, err = controller.confirm(str(data.get("requestId", "")),
-                                             bool(data.get("approve", False)))
+                try:
+                    request_id = _require_str_field(data, "requestId")
+                    approve = data.get("approve")
+                    if type(approve) is not bool:
+                        raise ValueError("approve must be a boolean")
+                except ValueError as exc:
+                    self._send_error_json(400, str(exc))
+                    return
+                ok, err = controller.confirm(request_id, approve)
                 if not ok:
                     self._send_error_json(409, err)
                     return
