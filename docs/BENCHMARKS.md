@@ -1026,3 +1026,17 @@ Calc save retries (same session state, dialog open with scores.ods typed):
 Neither model clicks the Save button at ~(1458,955) reliably;
 scores.ods still not created after three save attempts. Data entry
 itself was verified correct in retry 1's screenshot.
+
+### Calc save — verified dialog-confirm sequence succeeds (2026-12-16)
+
+After opening the dialog via File > Save (Ctrl+S via xdotool key did
+not open it in that focus state), the shipped escalation
+(dialogs.confirm_save_dialog) confirmed via its FIRST step:
+mnemonic Alt+S while the dialog was verified open. Result:
+~/Documents/scores.ods created (10,862 bytes) containing
+Name/Score/Alice/Bob/91/78 (content.xml verified), copied to
+/tmp/opencode/real-flows/scores.ods. Earlier Alt+S failures were
+because no dialog was open (Alt+S then triggered Calc's Sheet menu);
+Enter in the name field also does not confirm this VCL dialog.
+Data layout in the saved sheet came from the mangled enter-data
+run (row 1 concatenated), though all values are present.
