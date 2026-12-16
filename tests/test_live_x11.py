@@ -86,6 +86,28 @@ class TestLiveTkOverlay(unittest.TestCase):
             self.assertEqual(stopped, [True])
 
 
+    def test_overlay_style_change_visible_in_screenshot(self):
+        from openskydive.overlay import TkOverlay
+        overlay = TkOverlay()
+        try:
+            with TemporaryDirectory() as d:
+                before = os.path.join(d, "before.png")
+                after = os.path.join(d, "after.png")
+                overlay.show_text("style proof")
+                overlay.pump()
+                time.sleep(0.5)
+                _shot(before)
+                overlay.set_style(bg="#ff0000", fg="#ffffff", font_size=24)
+                overlay.pump()
+                time.sleep(0.5)
+                _shot(after)
+                self.assertEqual(overlay.bg, "#ff0000")
+                self.assertNotEqual(open(before, "rb").read(),
+                                    open(after, "rb").read())
+        finally:
+            overlay.close()
+
+
 @unittest.skipUnless(LIVE, "live global-grab test needs X11 + xdotool + xterm")
 class TestLiveGlobalGrab(unittest.TestCase):
     def test_global_escape_captured_while_xterm_focused(self):
