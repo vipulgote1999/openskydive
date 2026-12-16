@@ -98,13 +98,32 @@ def _make_root(tk, parent=None):
     return tk.Tk()
 
 
-class ControlWindow:
-    """Tk window: instruction entry + Run/Stop + cursor-speed scale.
+def _rounded_rect(canvas, x1, y1, x2, y2, r, **kw):
+    """Canvas rounded-rectangle via a smoothed polygon (Tk has no
+    native rounded rect widget)."""
+    pts = [x1 + r, y1, x2 - r, y1, x2, y1, x2, y1 + r,
+           x2, y2 - r, x2, y2, x2 - r, y2, x1 + r, y2,
+           x1, y2, x1, y2 - r, x1, y1 + r, x1, y1]
+    return canvas.create_polygon(pts, smooth=True, **kw)
 
-    Standalone by default (own Tk root); pass `parent` (a host-app
-    widget) to embed as a Toplevel — the host then owns the mainloop
-    and lifecycle, we only own the toplevel's widgets/status polling.
-    """
+
+class ControlWindow:
+    """Floating dark control panel (Skydive-style): rounded panel,
+    instruction entry, accent Run / outlined Stop, cursor-speed row,
+    live status. Standalone by default (own Tk root); pass `parent`
+    (a host-app widget) to embed as a Toplevel — the host then owns
+    the mainloop and lifecycle, we only own the widgets/status
+    polling. Widget attribute names (_entry, _run_button,
+    _stop_button, _speed_var, _status) are the live-test seam."""
+
+    _BG = "#0B1220"
+    _PANEL = "#111827"
+    _FIELD = "#1B2436"
+    _EDGE = "#2B3A55"
+    _TEXT = "#F3F4F6"
+    _MUTED = "#8B98B8"
+    _ACCENT = "#2563EB"
+    _DANGER = "#F87171"
 
     def __init__(self, controller: GuiController, parent=None):
         try:
@@ -117,31 +136,79 @@ class ControlWindow:
         self.controller = controller
         self.root = _make_root(tk, parent)
         self.root.title("OpenSkydive")
-        tk.Label(self.root, text="Instruction:").pack(anchor="w", padx=8, pady=(8, 0))
-        self._entry = tk.Entry(self.root, width=64)
-        self._entry.pack(fill="x", padx=8, pady=4)
+        self.root.configure(bg=self._BG)
+        self.root.geometry("540x248")
+        font = ("DejaVu Sans", 11)
+        # Rounded panel backing (canvas lowered behind all widgets).
+        panel = tk.Canvas(self.root, width=540, height=248,
+                          bg=self._BG, highlightthickness=0)
+        panel.place(x=0, y=0, width=540, height=248)
+        _rounded_rect(panel, 6, 6, 534, 242, 18,
+                      fill=self._PANEL, outline=self._EDGE, width=2)
+        # Header: title left, live status right.
+        tk.Label(self.root, text="✿  OpenSkydive", bg=self._PANEL,
+                 fg=self._TEXT, font=("DejaVu Sans", 14, "bold"),
+                 anchor="w").place(x=22, y=12, width=260, height=24)
+        self._status = tk.Label(self.root, text="● Ready", bg=self._PANEL,
+                                fg="#34D399", font=("DejaVu Sans", 10),
+                                anchor="e")
+        self._status.place(x=280, y=16, width=238, height=20)
+        # Instruction entry.
+        self._entry = tk.Entry(
+            self.root, bg=self._FIELD, fg=self._TEXT,
+            insertbackground=self._TEXT, relief="flat", bd=0,
+            highlightthickness=1, highlightbackground=self._EDGE,
+            highlightcolor=self._ACCENT, font=("DejaVu Sans", 12))
+        self._entry.place(x=22, y=46, width=496, height=36)
         self._entry.bind("<Return>", lambda _e: self._on_run())
-        row = tk.Frame(self.root)
-        row.pack(fill="x", padx=8, pady=4)
-        self._run_button = tk.Button(row, text="▶ Run", command=self._on_run)
-        self._run_button.pack(side="left")
-        self._stop_button = tk.Button(row, text="■ Stop", command=self._on_stop)
-        self._stop_button.pack(side="left", padx=6)
-        tk.Label(row, text="Cursor speed:").pack(side="left", padx=(16, 0))
+        tk.Label(self.root,
+                 text="Tell it what to do — type or speak · Esc Esc stops anytime",
+                 bg=self._PANEL, fg=self._MUTED,
+                 font=("DejaVu Sans", 9), anchor="w").place(x=22, y=88, width=496, height=16)
+        # Actions.
+        self._run_button = tk.Button(
+            self.root, text="▶  Run", command=self._on_run,
+            bg=self._ACCENT, fg="white", activebackground="#1D4ED8",
+            activeforeground="white", relief="flat", bd=0,
+            font=("DejaVu Sans", 11, "bold"), cursor="hand2")
+        self._run_button.place(x=22, y=110, width=118, height=36)
+        self._stop_button = tk.Button(
+            self.root, text="■  Stop", command=self._on_stop,
+            bg=self._FIELD, fg=self._DANGER, activebackground=self._FIELD,
+            activeforeground="#FCA5A5", relief="flat", bd=0,
+            highlightthickness=1, highlightbackground="#7F1D2B",
+            font=("DejaVu Sans", 11, "bold"), cursor="hand2")
+        self._stop_button.place(x=150, y=110, width=104, height=36)
+        # Cursor-speed row: label + slider + value (fixed alignment).
+        tk.Label(self.root, text="Cursor speed", bg=self._PANEL,
+                 fg=self._MUTED, font=("DejaVu Sans", 10),
+                 anchor="w").place(x=22, y=160, width=160, height=18)
+        self._speed_value = tk.Label(self.root, text="1.0×", bg=self._PANEL,
+                                     fg=self._TEXT,
+                                     font=("DejaVu Sans", 10, "bold"),
+                                     anchor="e")
+        self._speed_value.place(x=448, y=160, width=70, height=18)
         self._speed_var = tk.DoubleVar(value=1.0)
         self._speed_scale = tk.Scale(
-            row, from_=0.1, to=10.0, resolution=0.1, orient="horizontal",
-            variable=self._speed_var, showvalue=True, length=160,
+            self.root, from_=0.1, to=10.0, resolution=0.1,
+            orient="horizontal", variable=self._speed_var, showvalue=False,
+            bg=self._PANEL, fg=self._TEXT, troughcolor=self._FIELD,
+            highlightthickness=0, relief="flat", bd=0,
             command=lambda _v: self._on_speed())
-        self._speed_scale.pack(side="left")
-        self._status = tk.Label(self.root, text="Ready", anchor="w")
-        self._status.pack(fill="x", padx=8, pady=(4, 8))
+        self._speed_scale.place(x=22, y=180, width=496, height=26)
+        # Footer: current provider/backend at a glance.
+        session = getattr(controller, "session", None)
+        provider = getattr(getattr(session, "provider", None), "name", "?")
+        backend = getattr(getattr(session, "input_backend", None), "name", "?")
+        tk.Label(self.root, text=f"{provider} · {backend}",
+                 bg=self._PANEL, fg=self._MUTED,
+                 font=("DejaVu Sans", 8), anchor="w").place(x=22, y=214, width=496, height=14)
         self._was_running = False
 
     # -- handlers (main thread only) ------------------------------------
     def _on_run(self) -> None:
         if self.controller.submit(self._entry.get()):
-            self._status.config(text="Running…")
+            self._status.config(text="● Running…", fg="#FBBF24")
             self.controller.start_worker()
             self._was_running = True
             self.root.after(100, self._poll_status)
@@ -153,15 +220,17 @@ class ControlWindow:
         if self._was_running:
             self._was_running = False
             self._status.config(
-                text=_result_summary(self.controller.last_result))
+                text="● " + _result_summary(self.controller.last_result),
+                fg="#34D399")
 
     def _on_stop(self) -> None:
         self.controller.stop()
-        self._status.config(text="Stopped")
+        self._status.config(text="● Stopped", fg=self._DANGER)
 
     def _on_speed(self) -> None:
         try:
-            self.controller.set_speed(self._speed_var.get())
+            speed = self.controller.set_speed(self._speed_var.get())
+            self._speed_value.config(text=f"{speed:.1f}×")
         except ValueError:
             pass  # Scale always yields a float; defensive only
 
