@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, type CSSProperties } from "react";
+import { useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import type { SessionState, Turn } from "../types";
 import {
   CONTROL_MODES,
@@ -27,10 +27,38 @@ export function PresencePanel({ state, turns, onSpeedChange, onModeChange, onSto
   const now = useNow(active);
   const [speedDraft, setSpeedDraft] = useState(state.speed);
   const [dragging, setDragging] = useState(false);
+  const draggingRef = useRef(false);
+  const committedSpeedRef = useRef(state.speed);
+  const lastPropSpeedRef = useRef(state.speed);
 
   useEffect(() => {
-    if (!dragging) setSpeedDraft(state.speed);
+    const propChanged = state.speed !== lastPropSpeedRef.current;
+    lastPropSpeedRef.current = state.speed;
+    if (dragging || !propChanged) return;
+    setSpeedDraft(state.speed);
+    committedSpeedRef.current = state.speed;
   }, [state.speed, dragging]);
+
+  const commitSpeed = (rawValue: number) => {
+    const value = Number(rawValue);
+    if (!Number.isFinite(value)) return;
+    if (value === committedSpeedRef.current) return;
+    committedSpeedRef.current = value;
+    onSpeedChange(value);
+  };
+
+  const startDrag = () => {
+    draggingRef.current = true;
+    setDragging(true);
+  };
+
+  const finishDrag = (rawValue: number) => {
+    if (draggingRef.current) {
+      draggingRef.current = false;
+      setDragging(false);
+    }
+    commitSpeed(rawValue);
+  };
 
   const activeTurn = [...turns].reverse().find((t) => t.status === "running");
   const latestTurn = turns.length ? turns[turns.length - 1] : null;
@@ -51,7 +79,7 @@ export function PresencePanel({ state, turns, onSpeedChange, onModeChange, onSto
     ? focusTurn.status === "running"
       ? focusTurn.events.filter((e) =>
           ["executed", "overlay", "speak", "dry-run"].includes(e.kind)).length
-      : focusTurn.executed.length || focusTurn.wouldExecute.length
+      : focusTurn.executed.length + (focusTurn.wouldExecute?.length ?? 0)
     : 0;
 
   const level = state.listeningLevel;
@@ -171,17 +199,27 @@ export function PresencePanel({ state, turns, onSpeedChange, onModeChange, onSto
           step={0.1}
           value={speedDraft}
           aria-label="Cursor speed"
+          aria-valuetext={`${speedDraft.toFixed(1)}× cursor pace`}
           style={{ "--fill": `${fillPct}%` } as CSSProperties}
-          onPointerDown={() => setDragging(true)}
-          onPointerUp={(e) => {
-            setDragging(false);
-            onSpeedChange(Number(e.currentTarget.value));
+          onPointerDown={(e) => {
+            try {
+              e.currentTarget.setPointerCapture(e.pointerId);
+            } catch {
+              /* pointer capture is a nice-to-have for older engines */
+            }
+            startDrag();
           }}
-          onKeyUp={(e) => onSpeedChange(Number(e.currentTarget.value))}
+          onPointerUp={(e) => finishDrag(Number(e.currentTarget.value))}
+          onPointerCancel={(e) => finishDrag(Number(e.currentTarget.value))}
+          onLostPointerCapture={(e) => finishDrag(Number(e.currentTarget.value))}
+          onBlur={(e) => finishDrag(Number(e.currentTarget.value))}
+          onKeyUp={(e) => {
+            if (!draggingRef.current) commitSpeed(Number(e.currentTarget.value));
+          }}
           onChange={(e) => {
             const v = Number(e.target.value);
             setSpeedDraft(v);
-            if (!dragging) onSpeedChange(v);
+            if (!draggingRef.current) commitSpeed(v);
           }}
         />
         <div className="speed__ticks" aria-hidden="true">
