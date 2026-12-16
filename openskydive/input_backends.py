@@ -172,10 +172,48 @@ class X11InputBackend:
         _run(["xdotool", "type", "--clearmodifiers", "--", text])
     def press_key(self, keys):
         _run(["xdotool", "key", "+".join(str(k) for k in keys)])
+    def _visible_window_ids(self) -> list[str]:
+        try:
+            r = subprocess.run(["xdotool", "search", "--onlyvisible", "."],
+                               capture_output=True, text=True, timeout=10,
+                               stdin=subprocess.DEVNULL)
+            if r.returncode != 0:
+                return []
+            return [ln.strip() for ln in r.stdout.splitlines() if ln.strip()]
+        except Exception:
+            return []
+
+    def _activate_window(self, win_id) -> None:
+        for argv in (["xdotool", "windowactivate", "--sync", str(win_id)],
+                     ["xdotool", "windowraise", str(win_id)]):
+            try:
+                subprocess.run(argv, capture_output=True, text=True,
+                               timeout=10, stdin=subprocess.DEVNULL,
+                               check=True)
+            except Exception:
+                pass
+
+    def _focus_new_window(self, before, attempts: int = 16) -> bool:
+        """Poll for a window that appeared after launch and activate
+        it (new windows can stay behind fullscreen/chrome windows on
+        a busy desktop — live Calc flow failed exactly this way)."""
+        for _ in range(attempts):
+            new = [w for w in self._visible_window_ids() if w not in before]
+            if new:
+                self._activate_window(new[-1])
+                return True
+            time.sleep(0.5)
+        return False
+
     def open_app(self, app):
         if not shutil.which("gtk-launch"):
             raise BackendUnavailable("gtk-launch not found; cannot launch apps over X11 input.")
+        before = set(self._visible_window_ids())
         _gtk_launch(app)
+        try:
+            self._focus_new_window(before)
+        except Exception:
+            pass  # focus is best-effort; launch already succeeded
     def send_message(self, text):
         self.type_text(text)
         self.press_key(("Return",))
