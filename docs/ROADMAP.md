@@ -496,6 +496,13 @@ real localhost socket typed an echo proof into foot via wlvirtual
 default capture timeout raised 15s->30s after the measured slow
 first-link on this host.
 
+## Loop 55 — live portal HTTP-session benchmark (done, ongoing cycle)
+
+`scripts/benchmark.py --live-portal-http-session` measures the
+full portal session loop driven by the fixture HTTP provider on
+a real socket (perceive -> HTTP plan -> wlvirtual type ->
+re-perceive), complementing the mock-provider live-session mode.
+
 ## Permanently out of scope (unchanged)
 
 macOS/Windows, proprietary OpenAI code/models/benchmark claims,

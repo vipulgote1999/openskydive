@@ -533,3 +533,15 @@ Ran 1 test in 122.618s
 OK
 warn: terminal.c:2034: slave exited with signal 1 (Hangup)
 ```
+
+## Loop 55 live portal HTTP-session benchmark (recorded)
+
+scripts/benchmark.py --live-portal-http-session under the full portal stack (3-step cap; stateless fixture mock re-types the same command each step):
+
+```
+warn: wayland.c:1854: compositor does not implement the xdg-toplevel-icon protocol
+OpenSkydive LIVE portal HTTP-session benchmark (live-portal-http-session)
+PASS portal-http-session-loop: elapsed=15.781s step_median=4697.78ms frames=3 executed=["type text='echo bench-http > /data/data/com.termux/files/usr/tmp/tmpaz67984j/proof.txt\\n'", "type text='echo bench-http > /data/data/com.termux/files/usr/tmp/tmpaz67984j/proof.txt\\n'", "type text='echo bench-http > /data/data/com.termux/files/usr/tmp/tmpaz67984j/proof.txt\\n'"]
+ALL PASS: True
+warn: terminal.c:2034: slave exited with signal 1 (Hangup)
+```
