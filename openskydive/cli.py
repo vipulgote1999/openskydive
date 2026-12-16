@@ -331,6 +331,8 @@ def main(argv=None) -> int:
                     "(digital twin of OpenAI Skydive's published spec). "
                     "Not affiliated with OpenAI.")
     p.add_argument("--demo", action="store_true", help="headless end-to-end demo")
+    p.add_argument("--gui", action="store_true",
+                   help="open the Tk control window (instruction entry, Run/Stop, cursor speed); needs tkinter + DISPLAY")
     p.add_argument("--instruction", help="run one instruction and exit")
     p.add_argument("--backend", default="auto",
                    choices=["auto", "mock", "dexter", "openai-compatible", "fallback", "realtime-audio"])
@@ -376,6 +378,11 @@ def main(argv=None) -> int:
                    help="opt-in: write text/timing event records (JSONL, no frames) to this file")
     args = p.parse_args(argv)
 
+    if getattr(args, "gui", False) and args.overlay == "auto":
+        # The control window is its own Tk root; avoid a second Tk
+        # interpreter from the overlay by defaulting it to headless.
+        args.overlay = "headless"
+
     if args.demo:
         return run_demo(args)
 
@@ -386,6 +393,15 @@ def main(argv=None) -> int:
         return 2
     for n in notices:
         print(f"({n})")
+
+    if getattr(args, "gui", False):
+        from .gui import run_gui
+        try:
+            run_gui(session)
+        except (BackendUnavailable, ProviderError, ValueError) as exc:
+            print(f"openskydive: {exc}", file=sys.stderr)
+            return 2
+        return 0
 
     if args.voice_audio_stream:
         source, note = resolve_audio_chunk_source()
