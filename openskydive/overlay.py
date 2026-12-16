@@ -35,6 +35,13 @@ ANNOTATE_TAG = "annotate"
 LISTEN_TAG = "listening"
 
 
+def stop_button_default_pos(screen_w: int, screen_h: int) -> tuple[int, int]:
+    """Default on-screen Stop button position: top-center, just below
+    the floating status widget (y=14..~50). Kept away from the
+    bottom dock/taskbar corner where it hid buttons (user-reported)."""
+    return max(0, int(screen_w) // 2), 56
+
+
 def screen_geometry(width: int, height: int) -> str:
     """Tk window geometry covering the whole display at (0, 0) (F5):
     annotate(x, y) then lands on the actual screen coordinates."""
@@ -991,8 +998,42 @@ class TkOverlay:
         self.canvas.pack(fill="both", expand=True)
         stop = tk.Button(self.root, text="■ Stop OpenSkydive (Esc Esc)",
                          command=self.on_stop, bg="#b91c1c", fg="white")
-        stop.place(x=8, y=max(0, self._screen_h - 44))
+        # Default top-center below the floating widget (out of the
+        # taskbar/dock corner) and draggable anywhere by the user.
+        _sx, _sy = stop_button_default_pos(self._screen_w, self._screen_h)
+        stop.place(x=_sx, y=_sy, anchor="n")
         self._stop_button = stop
+        stop._drag_off = None
+        stop._dragged = False
+
+        def _stop_press(ev):
+            stop._drag_off = (ev.x_root - stop.winfo_x(),
+                              ev.y_root - stop.winfo_y())
+            stop._dragged = False
+
+        def _stop_motion(ev):
+            off = getattr(stop, "_drag_off", None)
+            if off is None:
+                return
+            nx = int(ev.x_root - off[0])
+            ny = int(ev.y_root - off[1])
+            if abs(nx - stop.winfo_x()) > 2 or abs(ny - stop.winfo_y()) > 2:
+                stop._dragged = True
+            nx = max(0, min(max(0, self._screen_w - 40), nx))
+            ny = max(0, min(max(0, self._screen_h - 24), ny))
+            stop.place_configure(x=nx, y=ny, anchor="nw")
+            self._update_shape()
+
+        def _stop_release(_ev):
+            # A drag must not fire the stop command.
+            if getattr(stop, "_dragged", False):
+                stop._dragged = False
+                return "break"
+            stop._drag_off = None
+
+        stop.bind("<ButtonPress-1>", _stop_press)
+        stop.bind("<B1-Motion>", _stop_motion)
+        stop.bind("<ButtonRelease-1>", _stop_release)
         self._shape_dpy = None
         self._shape_lib = None
         # Persistent floating status pill: a separate borderless
