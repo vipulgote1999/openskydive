@@ -238,6 +238,80 @@ class StreamingSpeechInput:
             self._thread.join(timeout=2.0)
 
 
+class StreamingAudioChunkSource:
+    """Binary audio chunk source: external recorder command on stdout,
+    read in a thread into a queue of byte chunks (never retained
+    beyond the caller's consumption)."""
+
+    name = "streaming-audio-chunks"
+
+    def __init__(self, argv: list[str]):
+        self.argv = argv
+        self._queue: queue.Queue = queue.Queue()
+        self._proc = None
+        self._thread = None
+        self.error: str | None = None
+
+    def start(self) -> bool:
+        try:
+            self._proc = subprocess.Popen(
+                self.argv, stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL)
+        except Exception as exc:
+            self.error = str(exc)
+            return False
+        self._thread = threading.Thread(
+            target=self._reader, daemon=True,
+            name="openskydive-audio-chunks")
+        self._thread.start()
+        return True
+
+    def _reader(self) -> None:
+        try:
+            fd = self._proc.stdout.fileno()
+            while True:
+                chunk = os.read(fd, 4096)
+                if not chunk:
+                    break
+                self._queue.put(chunk)
+        except Exception as exc:
+            self.error = str(exc)
+        finally:
+            self._queue.put(None)  # EOF sentinel
+
+    def chunks(self):
+        """Yield byte chunks until EOF (call start() first)."""
+        while True:
+            item = self._queue.get(timeout=30)
+            if item is None:
+                return
+            yield item
+
+    def close(self) -> None:
+        if self._proc is not None and self._proc.poll() is None:
+            try:
+                self._proc.terminate()
+            except Exception:
+                pass
+        if self._thread is not None:
+            self._thread.join(timeout=2.0)
+
+
+def resolve_audio_chunk_source():
+    cmd = os.environ.get("OPENSKYDIVE_RECORD_STREAM_CMD", "").strip()
+    if cmd:
+        try:
+            argv = shlex.split(cmd)
+        except ValueError:
+            argv = []
+        if argv:
+            return StreamingAudioChunkSource(argv), (
+                f"streaming audio chunks via OPENSKYDIVE_RECORD_STREAM_CMD ({argv[0]})")
+    return None, ("streaming audio chunk source unavailable "
+                  "(set OPENSKYDIVE_RECORD_STREAM_CMD to a recorder "
+                  "command writing raw audio to stdout)")
+
+
 def resolve_speech_stream():
     cmd = os.environ.get("OPENSKYDIVE_STT_STREAM_CMD", "").strip()
     if cmd:

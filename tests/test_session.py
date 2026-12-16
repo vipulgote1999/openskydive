@@ -220,6 +220,37 @@ class TestSession(unittest.TestCase):
                             for e in sent))
         self.assertIsNone(r.stopped_by)
 
+    def test_audio_chunk_source_drives_session(self):
+        import sys
+        from openskydive.providers import RealtimeAudioProvider
+        from openskydive.voice import StreamingAudioChunkSource
+
+        sent = []
+
+        def transport(events):
+            sent.extend(events)
+            return [{"type": "response.output_item.added",
+                     "item": {"type": "function_call", "name": "click",
+                              "arguments": '{"kind":"click","x":7,"y":8}'}}]
+
+        script = ("import sys,time; "
+                  "sys.stdout.buffer.write(b'\\x01\\x02'); "
+                  "sys.stdout.buffer.flush(); time.sleep(0.05); "
+                  "sys.stdout.buffer.write(b'\\x03\\x04'); "
+                  "sys.stdout.buffer.flush()")
+        source = StreamingAudioChunkSource([sys.executable, "-c", script])
+        self.assertTrue(source.start())
+        s, backend = make_session(
+            provider=RealtimeAudioProvider(transport=transport))
+        try:
+            r = s.run_audio_instruction(source.chunks())
+        finally:
+            source.close()
+        self.assertEqual([a.kind for a in backend.executed], ["click"])
+        self.assertTrue(any(e["type"] == "input_audio_buffer.append"
+                            for e in sent))
+        self.assertIsNone(r.stopped_by)
+
     def test_voice_mode_recorded(self):
         s, _ = make_session()
         r = s.run_instruction("click at 42,77", input_mode="voice")
