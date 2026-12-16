@@ -5,6 +5,17 @@ This project follows a continuous-improvement loop; see
 `docs/ROADMAP.md` for per-loop records and `docs/BENCHMARKS.md`
 for measured results with live outputs.
 
+## [Unreleased]
+
+### Providers
+- Dexter-1 0.8B backend now speaks the real upstream binary
+  `vla_protocol` (v106): startup probe is a config handshake that
+  verifies the server and reports `model=dexter-1-0.8b`; each plan step
+  runs view/warmup/session/instruction/obs and maps ActionsMessage rows
+  to Actions. Live-verified 2026-12-16 on RTX 3050 (model loaded on
+  `cuda:0`, ~300 ms/model call). Client deps moved to the
+  `openskydive[dexter]` extra. See `docs/DEXTER.md`.
+
 ## [0.2.0]
 
 ### Capture
