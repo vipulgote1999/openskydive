@@ -18,6 +18,55 @@ def fake_transport(reply, capture=None):
     return transport
 
 
+class TestD1OmniZoom(unittest.TestCase):
+    """Two-stage zoom: coarse 3x3 cell, then a cropped sub-grid
+    pass inside that cell for finer grounding (~1/9 screen)."""
+
+    def _seq_transport(self, replies, capture):
+        calls = {"n": 0}
+
+        def transport(payload):
+            capture.append(payload)
+            i = min(calls["n"], len(replies) - 1)
+            calls["n"] += 1
+            return replies[i]
+
+        return transport
+
+    def test_zoom_refines_cell_to_subcell_centre(self):
+        capture = []
+        replies = [
+            {"answers": {"region": {"choice": "top-left"},
+                         "done": {"noul": 0.0}, "present": {"noul": 0.9}}},
+            {"answers": {"region": {"choice": "middle-center"},
+                         "done": {"noul": 0.0}, "present": {"noul": 0.9}}},
+        ]
+        p = D1OmniProvider(transport=self._seq_transport(replies, capture),
+                           zoom=True)
+        acts = p.plan("click the icon", FRAME, [])
+        self.assertEqual(len(capture), 2)
+        # Stage-2 image is a crop of the stage-1 image (smaller).
+        import io
+        from PIL import Image
+        img1 = Image.open(io.BytesIO(base64.b64decode(
+            capture[0]["images"][0].split(",", 1)[1])))
+        img2 = Image.open(io.BytesIO(base64.b64decode(
+            capture[1]["images"][0].split(",", 1)[1])))
+        self.assertLess(img2.width, img1.width)
+        self.assertLess(img2.height, img1.height)
+        # 320x200: top-left cell x0=0 w=106, y0=0 h=66; its
+        # middle-center subcell centre = (52, 33).
+        self.assertEqual(acts[0].args, {"x": 52, "y": 33})
+
+    def test_zoom_off_by_default_single_call(self):
+        capture = []
+        p = D1OmniProvider(transport=fake_transport(
+            {"answers": {"region": {"choice": "top-left"},
+                         "done": {"noul": 0.0}}}, capture))
+        p.plan("click the icon", FRAME, [])
+        self.assertEqual(len(capture), 1)
+
+
 class TestD1OmniProvider(unittest.TestCase):
     def test_plan_clicks_chosen_cell_centre(self):
         capture = []
