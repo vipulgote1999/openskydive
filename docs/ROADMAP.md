@@ -351,6 +351,16 @@ WM grab. `X11InputBackend.drag()` now streams <=20px steps with
 sleeps. Wayland virtual-pointer drag remains gated/evidence-blocked
 (six strategies); X11 drag is proven. Recorded in BENCHMARKS.
 
+## Loop 37 — sway IPC drag fallback (done, ongoing cycle)
+
+Wayland backend `drag()` now falls back to sway IPC relative
+moves (`[con_id=N] move right/down <px> px` on the container
+containing the grab point) when ydotool is absent and SWAYSOCK is
+set — a sixth strategy that actually engages: live-verified
+window move under headless sway via `WaylandInputBackend().drag()`.
+Pointer-grab drag remains gated/evidence-blocked; IPC move is the
+proven sway path.
+
 ## Permanently out of scope (unchanged)
 
 macOS/Windows, proprietary OpenAI code/models/benchmark claims,

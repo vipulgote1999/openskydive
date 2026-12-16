@@ -428,3 +428,21 @@ Ran 1 test in 7.947s
 
 OK
 ```
+
+## Loop 37 sway IPC drag fallback (recorded)
+
+Gated live drag test under headless sway (backend drag via sway IPC relative moves):
+
+```
+test_drag_floating_window_moves_it (tests.test_live_wayland.TestLiveWlPointerDragScroll.test_drag_floating_window_moves_it) ... warn: wayland.c:1854: compositor does not implement the xdg-toplevel-icon protocol
+/data/data/com.termux/files/usr/lib/python3.13/subprocess.py:1140: ResourceWarning: subprocess 22288 is still running
+  _warn("subprocess %s is still running" % self.pid,
+ResourceWarning: Enable tracemalloc to get the object allocation traceback
+ok
+
+----------------------------------------------------------------------
+Ran 1 test in 5.366s
+
+OK
+warn: terminal.c:2034: slave exited with signal 1 (Hangup)
+```
