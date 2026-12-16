@@ -40,7 +40,7 @@ class TestDexterBridgeScript(unittest.TestCase):
                 os.environ.pop("OPENSKYDIVE_DEXTER_CMD", None)
             else:
                 os.environ["OPENSKYDIVE_DEXTER_CMD"] = saved
-        self.assertEqual([a.kind for a in acts], ["move", "click"])
+        self.assertEqual([a.kind for a in acts], ["click"])
         self.assertEqual(acts[-1].args, {"x": 11, "y": 12})
 
 

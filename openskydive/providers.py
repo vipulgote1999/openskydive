@@ -202,7 +202,15 @@ def gestures_to_actions(gestures: list[dict], source: str = "dexter") -> list[Ac
             args["direction"] = "up" if "up" in str(g.get("gesture", "")).lower() else "down"
             args.setdefault("amount", 3)
         acts.append(Action(kind, args, source))
-    return acts
+    out: list[Action] = []
+    for i, act in enumerate(acts):
+        if (act.kind == "move" and i + 1 < len(acts)
+                and acts[i + 1].kind in ("click", "double_click", "right_click")
+                and acts[i + 1].args.get("x") == act.args.get("x")
+                and acts[i + 1].args.get("y") == act.args.get("y")):
+            continue  # executor positions the pointer for the click itself
+        out.append(act)
+    return out
 
 
 class DexterProvider:

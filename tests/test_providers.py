@@ -265,8 +265,11 @@ class TestDexterProvider(unittest.TestCase):
             {"gesture": "scroll_down"},
             {"gesture": "bogus", "x": 1, "y": 1},
         ])
-        self.assertEqual([a.kind for a in acts], ["move", "click", "scroll"])
-        self.assertEqual(acts[2].args["direction"], "down")
+        # move immediately before a click at identical coords is coalesced
+        # away (the executor positions the pointer for the click itself)
+        self.assertEqual([a.kind for a in acts], ["click", "scroll"])
+        self.assertEqual(acts[0].args, {"x": 100, "y": 50})
+        self.assertEqual(acts[1].args["direction"], "down")
 
     def test_fake_transport_and_impossible_status(self):
         p = DexterProvider(transport=lambda i, png: {
