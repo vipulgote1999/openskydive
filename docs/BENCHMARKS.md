@@ -766,3 +766,22 @@ Ran 1 test in 8.655s
 OK
 warn: terminal.c:2034: slave exited with signal 1 (Hangup)
 ```
+
+## Loop 71 live X11 fallback session (recorded)
+
+Gated: FallbackProvider dead HTTP primary -> mock types echo proof via xlib+xdotool into xterm:
+
+```
+test_dead_primary_falls_back_to_mock_typing (tests.test_live_x11.TestLiveX11FallbackSession.test_dead_primary_falls_back_to_mock_typing) ... /data/data/com.termux/files/home/openskydive/tests/test_live_x11.py:396: ResourceWarning: unclosed file <_io.TextIOWrapper name='/data/data/com.termux/files/usr/tmp/tmpxm4kgb25/proof.txt' mode='r' encoding='utf-8'>
+  self.assertEqual(open(proof).read().strip(), "fallback-x11")
+ResourceWarning: Enable tracemalloc to get the object allocation traceback
+/data/data/com.termux/files/usr/lib/python3.13/subprocess.py:1140: ResourceWarning: subprocess 23040 is still running
+  _warn("subprocess %s is still running" % self.pid,
+ResourceWarning: Enable tracemalloc to get the object allocation traceback
+ok
+
+----------------------------------------------------------------------
+Ran 1 test in 4.837s
+
+OK
+```

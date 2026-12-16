@@ -611,6 +611,12 @@ HTTP endpoint is dead (connection refused) and the mock
 last-resort types the echo proof into foot. `ml_risk` gains char
 8-gram features and eight more seed phrases per class (48/class).
 
+## Loop 71 — live X11 fallback session + NB scorer v9 (done, ongoing cycle)
+
+Fallback chain live-verified over X11 too (dead HTTP primary ->
+mock types into xterm), and `ml_risk` gains char 9-gram features
+with eight more seed phrases per class (56/class total).
+
 ## Permanently out of scope (unchanged)
 
 macOS/Windows, proprietary OpenAI code/models/benchmark claims,
