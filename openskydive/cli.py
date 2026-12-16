@@ -44,6 +44,10 @@ TIERS = {
 
 def build_session(args):
     notices: list[str] = []
+    idle_s = getattr(args, "idle_unload_s", None)
+    if idle_s is not None:
+        from .server_lifecycle import configure
+        configure(idle_s)
     frame_source, note = resolve_frame_source(args.display_backend)
     notices.append(f"frames: {note}")
     input_kind = ("wayland" if args.display_backend == "portal"
@@ -512,6 +516,10 @@ def main(argv=None) -> int:
                    help="seconds to wait after user takeover before aborting (default: wait for resume)")
     p.add_argument("--max-seconds", type=float, default=None,
                    help="per-instruction wall-clock budget; stops with reason 'deadline'")
+    p.add_argument("--idle-unload-s", type=float, default=None,
+                   help="seconds of app inactivity before the local Dexter model "
+                        "is unloaded from memory (default 60; 0 disables; "
+                        "env OPENSKYDIVE_IDLE_UNLOAD_S)")
     p.add_argument("--provider-timeout-s", type=float, default=None,
                    help="per-plan-call timeout; stops with reason 'provider-timeout' if a backend hangs")
     p.add_argument("--interruptible-plans", action=argparse.BooleanOptionalAction, default=True,
