@@ -7,6 +7,51 @@ for measured results with live outputs.
 
 ## [Unreleased]
 
+### Web UI
+- Migrated the default `--gui` control surface to the **web Flight Deck**:
+  a React 19 + TypeScript + Vite frontend (`web/`) served by a stdlib-only
+  HTTP/SSE server (`openskydive/webui.py`) on `127.0.0.1` and opened in a
+  Chromium/Chrome app window. The legacy Tk panel remains available with
+  `--gui-backend tk`.
+- Live conversation/action timeline with turn receipts and dry-run
+  previews, state-reactive Presence Orb, Drive/Dry-run/Guide mode switch,
+  cursor speed control, voice/listening strip, reconnect snapshot +
+  SSE fan-out, generated bloom/cursor cutout assets, reduced-motion and
+  narrow-layout support.
+- Risky-action approval card in the browser (`confirm_via_ui` default
+  for the web GUI, `/api/confirm`, SSE `confirm_request`/`confirm_resolved`,
+  30 s auto-deny timeout; Stop denies pending approvals). CLI/Tk
+  confirmation behavior is unchanged.
+
+### Control modes and instant commands
+- `--mode drive|dry-run|guide` plus web UI mode switching: Drive uses
+  real input; Dry-run records `would_execute` previews and emits
+  `dry-run` events without sending desktop input; Guide annotates/speaks
+  only and refuses acting commands with `guide-refused`. Prompt-based
+  providers receive per-mode hints.
+- Instant local command matching (`openskydive/instant.py`): scroll/pages,
+  click/double/right-click, quoted/guarded `type`, `press` chords,
+  safe `open`, and 15 s `again`/`a little more`, executed through the same
+  safety guard, mode handling and input executor; `--no-instant-commands`
+  disables it.
+
+### Decision layer and safety
+- Optional fast decider layer (`openskydive/decide.py`):
+  `--decider off|local|openai-compatible` (or `OPENSKYDIVE_DECIDER`) with
+  typed `addressed_to_agent`/`target`/`step_done`/`risk`/`needs_replan`
+  questions, offline local heuristics, and structured OpenAI-compatible
+  JSON responses. Wired into `--voice-stream` voice-addressing checks
+  and fails open on decider errors.
+- Provider error secret redaction (`openskydive/redact.py`): configured
+  API keys/tokens, `Authorization` headers, URL credentials, query
+  tokens, and token-shaped strings are scrubbed from error messages.
+
+### Docs and tests
+- Added `docs/FREEFALL-ANALYSIS.md` (Freefall architecture review and
+  OpenSkydive comparison) and `web/README.md` (web UI dev/build docs).
+- Added tests for instant commands, control modes, web UI approvals/API,
+  decision layer, voice decider wiring, CLI controls, and redaction.
+
 ### Providers
 - Dexter-1 0.8B backend now speaks the real upstream binary
   `vla_protocol` (v106): startup probe is a config handshake that
