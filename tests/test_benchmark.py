@@ -79,5 +79,10 @@ class TestBenchmark(unittest.TestCase):
                 os.environ["DISPLAY"] = saved
 
 
+    def test_measure_dexter_bridge_latency(self):
+        from openskydive.benchmark import measure_dexter_bridge_latency
+        self.assertGreater(measure_dexter_bridge_latency(reps=3), 0)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -88,6 +88,38 @@ def measure_fixture_http_latency(reps: int = 10) -> float:
         proc.wait(timeout=5)
 
 
+def measure_dexter_bridge_latency(reps: int = 10) -> float:
+    """Median plan() latency (ms) via the shipped dexter_bridge cmd
+    transport (simulated manipulator subprocess, real exec per call)."""
+    import os
+    import sys
+    from pathlib import Path
+
+    from .providers import DexterProvider
+
+    root = Path(__file__).resolve().parent.parent
+    cmd = f"{sys.executable} {root / 'scripts' / 'dexter_bridge.py'}"
+    saved = os.environ.get("OPENSKYDIVE_DEXTER_CMD")
+    os.environ["OPENSKYDIVE_DEXTER_CMD"] = cmd
+    try:
+        provider = DexterProvider()
+        frame = SyntheticFrameSource(320, 200).grab(0)
+        timings = []
+        for _ in range(reps):
+            t0 = time.perf_counter()
+            acts = provider.plan("click at 42,77", frame, [])
+            timings.append((time.perf_counter() - t0) * 1000)
+            if not any(a.kind == "click" for a in acts):
+                raise RuntimeError(
+                    f"dexter bridge returned no click action: {acts!r}")
+        return round(statistics.median(timings), 3)
+    finally:
+        if saved is None:
+            os.environ.pop("OPENSKYDIVE_DEXTER_CMD", None)
+        else:
+            os.environ["OPENSKYDIVE_DEXTER_CMD"] = saved
+
+
 def run_benchmark(grab_reps: int = 20, include_http: bool = True) -> dict:
     src = SyntheticFrameSource(320, 200)
     timings = []
@@ -133,6 +165,8 @@ def run_benchmark(grab_reps: int = 20, include_http: bool = True) -> dict:
         "all_passed": all(t["passed"] for t in tasks),
         "http_plan_median_ms": (measure_fixture_http_latency()
                                   if include_http else None),
+        "dexter_bridge_median_ms": (measure_dexter_bridge_latency()
+                                      if include_http else None),
     }
 
 
@@ -399,6 +433,9 @@ def format_report(report: dict) -> str:
     if report.get("http_plan_median_ms") is not None:
         lines.append(f"fixture HTTP plan median: {report['http_plan_median_ms']} ms "
                      "(localhost mock_openai_server, real socket)")
+    if report.get("dexter_bridge_median_ms") is not None:
+        lines.append(f"dexter bridge plan median: {report['dexter_bridge_median_ms']} ms "
+                     "(simulated bridge subprocess)")
     for t in report["tasks"]:
         verdict = "PASS" if t["passed"] else "FAIL"
         lines.append(
