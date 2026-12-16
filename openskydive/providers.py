@@ -1338,18 +1338,21 @@ class D1OmniProvider:
     becomes a click in original frame coordinates. A ``done`` noul
     question returns [] (planner-done) when the model believes the
     action is complete/absent. Frames are sent downscaled
-    (``max_width``, default 640) to bound vision tokens/latency —
+    (``max_width``, default 960) to bound vision tokens/latency —
     the single most important latency knob, capped further server-side
     by llama.cpp's ``-ub``. Serve quantized per ``docs/D1-OMNI.md``;
     set ``OPENSKYDIVE_D1_URL`` for a non-default endpoint. Mistakes
     are expected (grid clicks, ~1/3-screen precision): this backend
     trades accuracy for a native-audio, millisecond decision loop.
+    Criteria/question text is kept short on purpose: long prompts
+    push the one-batch input over llama.cpp's physical batch
+    (``-ub``) and fail server-side.
     """
 
     name = "d1-omni"
 
     def __init__(self, url: str | None = None, transport=None,
-                 timeout: float | None = None, max_width: int = 640):
+                 timeout: float | None = None, max_width: int = 960):
         self.url = url or os.environ.get(
             "OPENSKYDIVE_D1_URL", "http://127.0.0.1:18080/v1/systemone")
         if timeout is None:
@@ -1391,10 +1394,7 @@ class D1OmniProvider:
             sent_h = max(3, int(round(frame.height / scale))) if frame.height else 540
             for r, row in enumerate(_D1_GRID_ROWS):
                 for c, col in enumerate(_D1_GRID_COLS):
-                    criteria[f"{row}-{col}"] = (
-                        f"{row} row (y {r * sent_h // 3}-{(r + 1) * sent_h // 3}), "
-                        f"{col} column (x {c * sent_w // 3}-{(c + 1) * sent_w // 3}) "
-                        "of the screenshot")
+                    criteria[f"{row}-{col}"] = f"{row} row, {col} column"
             images = [f"data:image/png;base64,{base64.b64encode(png).decode()}"]
         state = instruction
         if history:
@@ -1408,16 +1408,21 @@ class D1OmniProvider:
                 "region": {
                     "type": "choice",
                     "instructions": (
-                        "In which cell of a 3x3 grid (rows top/middle/bottom, "
-                        "columns left/center/right) is the on-screen element "
-                        f"needed for this instruction: \"{instruction}\"?"),
+                        "In which cell of a 3x3 grid is the element needed "
+                        f"for this instruction: \"{instruction}\"?"),
                     "criteria": criteria,
                 },
                 "done": {
                     "type": "noul",
                     "instructions": (
-                        "Is the requested action already complete, or is the "
-                        "needed element absent, so no click should be made?"),
+                        "Is the requested action already complete or the "
+                        "needed element absent?"),
+                },
+                "present": {
+                    "type": "noul",
+                    "instructions": (
+                        "Is the element needed for this instruction "
+                        "visible in the screenshot?"),
                 },
             },
         }
@@ -1437,6 +1442,13 @@ class D1OmniProvider:
             root = {}
         done_p = _d1_noul_prob(root.get("done"))
         if done_p is not None and done_p > 0.5:
+            return []
+        # Measured on the live quantized server: the composite `done`
+        # question alone is unreliable for a consumed/absent target,
+        # while `present` detects absence cleanly (0.10 vs ~0.9 when
+        # visible) — gate on it too so the loop actually stops.
+        present_p = _d1_noul_prob(root.get("present"))
+        if present_p is not None and present_p < 0.5:
             return []
         label = _d1_choice_label(root.get("region"))
         row = col = None
