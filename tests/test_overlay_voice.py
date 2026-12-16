@@ -333,6 +333,29 @@ class TestCharCells(unittest.TestCase):
                                  ("b", (116, 24, 128, 54))])
 
 
+class TestGlyphOutlineRects(unittest.TestCase):
+    def test_row_intervals_map_to_scaled_rects_and_merge(self):
+        from openskydive.overlay import _row_intervals_to_rects
+        # intervals: (top_frac_of_ascent, x0_frac, x1_frac, height_frac)
+        intervals = [(0.50, 0.10, 0.50, 0.10),
+                     (0.40, 0.10, 0.50, 0.10),   # contiguous, same x -> merged
+                     (0.40, 0.70, 0.90, 0.10)]
+        rects = _row_intervals_to_rects(intervals, pen_x=100, baseline=47,
+                                        cell_w=20, ascent=23)
+        # merged bar: x 102..110, y baseline-0.5*23=35.5 .. +0.2*23 -> 40.1
+        self.assertTrue(any(r[0] <= 102 and r[0] + r[2] >= 110 and r[1] <= 36
+                            and r[1] + r[3] >= 40 for r in rects), rects)
+        self.assertTrue(any(r[0] >= 113 for r in rects), rects)
+
+    def test_freetype_outline_intervals_for_o_and_space(self):
+        from openskydive.overlay import _ft_glyph_row_intervals
+        io_ = _ft_glyph_row_intervals("o")
+        if io_ is None:
+            self.skipTest("libfreetype/font unavailable on this host")
+        self.assertTrue(io_)
+        self.assertEqual(_ft_glyph_row_intervals(" "), [])
+
+
 class TestVoice(unittest.TestCase):
     def test_null_backends_degrade_safely(self):
         self.assertIsNone(NullSpeechInput().transcribe())
