@@ -26,7 +26,8 @@ from .safety import (
 )
 from .session import AgentSession, EscEscDetector, SessionConfig
 from .voice import (
-    is_actionable_partial, resolve_audio_chunk_source, resolve_speech_input,
+    audio_segments, is_actionable_partial, resolve_audio_chunk_source,
+    resolve_speech_input,
     resolve_speech_output, resolve_speech_stream,
 )
 
@@ -362,7 +363,12 @@ def main(argv=None) -> int:
                         "act on the first actionable partial, then continue on the final")
     p.add_argument("--voice-audio-stream", action="store_true",
                    help="streaming audio chunks (OPENSKYDIVE_RECORD_STREAM_CMD) "
-                        "via realtime-audio provider: one guarded audio step")
+                        "via realtime-audio provider: one guarded audio step "
+                        "per audio segment (realtime loop; fresh frame each)")
+    p.add_argument("--voice-audio-segment-s", type=float, default=3.0,
+                   help="audio segment length in seconds for "
+                        "--voice-audio-stream (16 kHz s16 mono assumed); "
+                        "each segment is one realtime audio step")
     p.add_argument("--voice", action="store_true",
                    help="take the instruction from speech input (OPENSKYDIVE_STT_CMD)")
     p.add_argument("--auto-confirm-risky", action="store_true",
@@ -418,14 +424,34 @@ def main(argv=None) -> int:
             print(f"openskydive: audio chunk source failed to start: "
                   f"{source.error}", file=sys.stderr)
             return 2
+        # Realtime loop: one guarded audio step per segment against a
+        # fresh frame (speak -> act -> re-perceive), until the recorder
+        # ends, goes idle 30 s, or --max-seconds elapses. A finite
+        # recorder clip yields its segments back-to-back (single-use).
+        import time as _time
+        seg_bytes = max(1, int(16000 * 2 * args.voice_audio_segment_s))
+        results = []
+        started = _time.monotonic()
         try:
-            result = session.run_audio_instruction(source.chunks())
+            for i, seg in enumerate(
+                    audio_segments(source.chunks(), seg_bytes), 1):
+                r = session.run_audio_instruction(seg)
+                results.append(r)
+                acts = "; ".join(r.executed)
+                print(f"audio segment {i}: {r.stopped_by or 'ok'}"
+                      + (f" [{acts}]" if acts else ""))
+                if (args.max_seconds
+                        and _time.monotonic() - started >= args.max_seconds):
+                    break
+        except queue.Empty:
+            print("(audio stream idle; stopping)")
+        except KeyboardInterrupt:
+            print("(audio stream interrupted; stopping)")
         finally:
             source.close()
-        _print_result(result)
         if args.events_json:
-            _write_events_json(args.events_json, [result])
-        return 0 if result.executed else 1
+            _write_events_json(args.events_json, results)
+        return 0 if any(r.executed for r in results) else 1
     if args.voice_stream:
         stream, note = resolve_speech_stream()
         print(f"(voice stream: {note})")
