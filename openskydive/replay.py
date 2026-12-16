@@ -14,8 +14,10 @@ from __future__ import annotations
 
 import json
 import math
+import time
 import warnings
 
+from . import logging_utils as _logging
 from .frames import SyntheticFrameSource
 from .input_backends import SyntheticInputBackend
 from .overlay import HeadlessOverlay
@@ -24,6 +26,37 @@ from .safety import SafetyGuard
 from .session import AgentSession, SessionConfig
 
 _STRING_FIELDS = ("kind", "action", "text", "instruction", "input_mode")
+
+
+def _log(event: str, data: dict | None = None, *, level: str = "DEBUG") -> None:
+    try:
+        if (
+            level in ("WARNING", "ERROR")
+            and _logging.get_logging_state() is None
+        ):
+            return
+        _logging.log_event("replay", event, data or {}, level=level)
+    except Exception:
+        pass
+
+
+def _instruction_data(instruction: object) -> dict:
+    if not isinstance(instruction, str):
+        return {"instruction_type": type(instruction).__name__}
+    data: dict = {"instruction_chars": len(instruction)}
+    if _logging.bodies_enabled() and len(instruction) <= 2000:
+        data["instruction"] = instruction
+    return data
+
+
+def _action_kinds(values: list) -> list[str]:
+    kinds: list[str] = []
+    for value in values:
+        try:
+            kinds.append(str(value).split(" ", 1)[0])
+        except Exception:
+            kinds.append("?")
+    return kinds
 
 
 class ReplayError(ValueError):
@@ -111,28 +144,58 @@ def _validate_record(rec, *, path, line, prior_records, trailing) -> None:
 
 def _read_records(path, *, partial: bool = False):
     path_str = str(path)
+    _log("load_start", {"path": path_str, "partial": bool(partial)}, level="DEBUG")
     try:
         with open(path, encoding="utf-8") as fh:
             lines = fh.readlines()
     except FileNotFoundError as exc:
+        _log("load_failed", {"path": path_str, "partial": bool(partial),
+                             "reason": "file_not_found",
+                             "error": f"{type(exc).__name__}: {exc}"},
+             level="WARNING")
         raise ReplayError("file not found", path=path_str) from exc
     except PermissionError as exc:
+        _log("load_failed", {"path": path_str, "partial": bool(partial),
+                             "reason": "permission_denied",
+                             "error": f"{type(exc).__name__}: {exc}"},
+             level="WARNING")
         raise ReplayError("permission denied", path=path_str) from exc
     except IsADirectoryError as exc:
+        _log("load_failed", {"path": path_str, "partial": bool(partial),
+                             "reason": "is_directory",
+                             "error": f"{type(exc).__name__}: {exc}"},
+             level="WARNING")
         raise ReplayError(
             "is a directory, expected an events JSONL file",
             path=path_str) from exc
     except UnicodeDecodeError as exc:
+        _log("load_failed", {"path": path_str, "partial": bool(partial),
+                             "reason": "decode_error",
+                             "error_type": type(exc).__name__,
+                             "error_chars": len(str(exc))},
+             level="WARNING")
         raise ReplayError(
             f"cannot decode file as UTF-8: {exc}", path=path_str) from exc
     except OSError as exc:
         detail = exc.strerror or str(exc)
+        _log("load_failed", {"path": path_str, "partial": bool(partial),
+                             "reason": "os_error",
+                             "error_type": type(exc).__name__,
+                             "error": f"{type(exc).__name__}: {detail}"},
+             level="WARNING")
         raise ReplayError(f"cannot read file: {detail}", path=path_str) from exc
     except ValueError as exc:
+        _log("load_failed", {"path": path_str, "partial": bool(partial),
+                             "reason": "invalid_path",
+                             "error_type": type(exc).__name__},
+             level="WARNING")
         raise ReplayError(f"invalid path: {exc}", path=path_str) from exc
 
     nonblank = [(lineno, line)
                 for lineno, line in enumerate(lines, 1) if line.strip()]
+    _log("file_read", {"path": path_str, "partial": bool(partial),
+                       "line_count": len(lines),
+                       "nonblank_count": len(nonblank)}, level="DEBUG")
     records: list[dict] = []
     skipped = None
     for pos, (lineno, line) in enumerate(nonblank):
@@ -146,7 +209,20 @@ def _read_records(path, *, partial: bool = False):
                 trailing=trailing)
             if partial and trailing and records:
                 skipped = str(err)
+                _log("trailing_skipped", {
+                    "path": path_str, "line": lineno, "reason": "invalid_json",
+                    "json_error": exc.msg, "column": exc.colno,
+                    "prior_record_count": len(records),
+                }, level="WARNING")
                 break
+            _log("invalid_json", {
+                "path": path_str, "line": lineno,
+                "reason": "invalid_json",
+                "json_error": exc.msg,
+                "column": exc.colno, "trailing": trailing,
+                "prior_record_count": len(records),
+                "partial": bool(partial),
+            }, level="WARNING")
             raise err from exc
         try:
             _validate_record(rec, path=path_str, line=lineno,
@@ -154,9 +230,26 @@ def _read_records(path, *, partial: bool = False):
         except ReplayError as exc:
             if partial and trailing and records:
                 skipped = str(exc)
+                _log("trailing_skipped", {
+                    "path": path_str, "line": lineno,
+                    "reason": "validation_error",
+                    "validation_error": exc.message,
+                    "prior_record_count": len(records),
+                }, level="WARNING")
                 break
+            _log("validation_error", {
+                "path": path_str, "line": lineno,
+                "reason": exc.message, "trailing": trailing,
+                "prior_record_count": len(records),
+                "partial": bool(partial),
+            }, level="WARNING")
             raise
         records.append(rec)
+    _log("load_complete", {
+        "path": path_str, "partial": bool(partial),
+        "record_count": len(records),
+        "skipped_trailing": skipped is not None,
+    }, level="INFO")
     return records, skipped
 
 
@@ -216,19 +309,42 @@ def group_instructions(records: list[dict]) -> list[dict]:
 
 def replay_events(path, *, partial: bool = True) -> list[dict]:
     path_str = str(path)
-    records, skipped = _read_records(path, partial=partial)
+    started = time.monotonic()
+    _log("replay_start", {"path": path_str, "partial": bool(partial)},
+         level="INFO")
+    try:
+        records, skipped = _read_records(path, partial=partial)
+    except ReplayError as exc:
+        _log("replay_failed", {
+            "path": path_str, "partial": bool(partial),
+            "reason": "load_error", "line": exc.line,
+            "error": exc.message,
+            "duration_ms": round((time.monotonic() - started) * 1000, 3),
+        }, level="WARNING")
+        raise
     if skipped is not None:
         warnings.warn(
             f"{skipped} — skipping truncated trailing record",
             UserWarning, stacklevel=2)
     if not records:
+        _log("replay_failed", {
+            "path": path_str, "partial": bool(partial),
+            "reason": "no_records",
+            "duration_ms": round((time.monotonic() - started) * 1000, 3),
+        }, level="WARNING")
         raise ReplayError("recording contains no records", path=path_str)
     results = []
+    groups = group_instructions(records)
+    _log("replay_prepared", {
+        "path": path_str, "record_count": len(records),
+        "instruction_count": len(groups),
+        "truncated_trailing": skipped is not None,
+    }, level="DEBUG")
     session = AgentSession(
         SyntheticFrameSource(320, 200), SyntheticInputBackend(),
         MockProvider(), guard=SafetyGuard(), overlay=HeadlessOverlay(),
         config=SessionConfig(fps=50, frame_wait_timeout=0.05))
-    for group in group_instructions(records):
+    for index, group in enumerate(groups):
         # Reuse one session so sequential instant-command state (e.g.
         # scroll -> again) is preserved across instructions, while
         # resetting per-instruction planner/steering state that should
@@ -251,20 +367,31 @@ def replay_events(path, *, partial: bool = True) -> list[dict]:
                                 if ev.kind == "denied-risky" and ev.action]
         replayed_blocked_args = [ev.args for ev in result.events
                                  if ev.kind == "blocked" and ev.action]
-        results.append({
+        actions_match = replayed == group["actions"]
+        denied_match = result.denied == group["denied"]
+        blocked_match = result.blocked == group["blocked"]
+        actions_args_match = (
+            not group["actions_args"]
+            or replayed_args == group["actions_args"])
+        denied_args_match = (
+            not group["denied_args"]
+            or replayed_denied_args == group["denied_args"])
+        blocked_args_match = (
+            not group["blocked_args"]
+            or replayed_blocked_args == group["blocked_args"])
+        matched = (
+            actions_match
+            and denied_match
+            and blocked_match
+            and actions_args_match
+            and denied_args_match
+            and blocked_args_match)
+        entry = {
             "instruction": group["instruction"],
             "input_mode": group["input_mode"],
             "recorded": group["actions"],
             "replayed": replayed,
-            "matched": (replayed == group["actions"]
-                          and result.denied == group["denied"]
-                          and result.blocked == group["blocked"]
-                          and (not group["actions_args"]
-                               or replayed_args == group["actions_args"])
-                          and (not group["denied_args"]
-                               or replayed_denied_args == group["denied_args"])
-                          and (not group["blocked_args"]
-                               or replayed_blocked_args == group["blocked_args"])),
+            "matched": matched,
             "recorded_args": group["actions_args"],
             "replayed_args": replayed_args,
             "recorded_denied_args": group["denied_args"],
@@ -275,7 +402,71 @@ def replay_events(path, *, partial: bool = True) -> list[dict]:
             "recorded_blocked": group["blocked"],
             "denied": result.denied,
             "blocked": result.blocked,
-        })
+        }
+        results.append(entry)
+        mismatches = [
+            name for name, ok in (
+                ("actions", actions_match),
+                ("denied", denied_match),
+                ("blocked", blocked_match),
+                ("actions_args", actions_args_match),
+                ("denied_args", denied_args_match),
+                ("blocked_args", blocked_args_match),
+            ) if not ok
+        ]
+        log_data: dict = {
+            "index": index,
+            "path": path_str,
+            "input_mode": group["input_mode"],
+            "matched": matched,
+            "mismatches": mismatches,
+        }
+        log_data.update(_instruction_data(group["instruction"]))
+        if _logging.bodies_enabled():
+            log_data.update({
+                "recorded": group["actions"],
+                "replayed": replayed,
+                "recorded_denied": group["denied"],
+                "replayed_denied": result.denied,
+                "recorded_blocked": group["blocked"],
+                "replayed_blocked": result.blocked,
+                "recorded_args": group["actions_args"],
+                "replayed_args": replayed_args,
+                "recorded_denied_args": group["denied_args"],
+                "replayed_denied_args": replayed_denied_args,
+                "recorded_blocked_args": group["blocked_args"],
+                "replayed_blocked_args": replayed_blocked_args,
+            })
+        else:
+            log_data.update({
+                "recorded_count": len(group["actions"]),
+                "replayed_count": len(replayed),
+                "recorded_kinds": _action_kinds(group["actions"]),
+                "replayed_kinds": _action_kinds(replayed),
+                "recorded_denied_count": len(group["denied"]),
+                "replayed_denied_count": len(result.denied),
+                "recorded_blocked_count": len(group["blocked"]),
+                "replayed_blocked_count": len(result.blocked),
+                "recorded_args_count": len(group["actions_args"]),
+                "replayed_args_count": len(replayed_args),
+                "recorded_denied_args_count": len(group["denied_args"]),
+                "replayed_denied_args_count": len(replayed_denied_args),
+                "recorded_blocked_args_count": len(group["blocked_args"]),
+                "replayed_blocked_args_count": len(replayed_blocked_args),
+            })
+        _log("instruction_replayed", log_data,
+             level="INFO" if matched else "WARNING")
+    matched_count = sum(1 for item in results if item["matched"])
+    _log("replay_complete", {
+        "path": path_str,
+        "partial": bool(partial),
+        "instruction_count": len(results),
+        "matched_count": matched_count,
+        "mismatched_count": len(results) - matched_count,
+        "all_matched": matched_count == len(results),
+        "truncated_trailing": skipped is not None,
+        "duration_ms": round((time.monotonic() - started) * 1000, 3),
+    }, level="INFO" if matched_count == len(results) else "WARNING")
     return results
 
 
