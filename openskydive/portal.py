@@ -83,7 +83,7 @@ class PortalFrameSource:
 
     name = "portal-gst"
 
-    def __init__(self, capture_timeout: int = 15):
+    def __init__(self, capture_timeout: int = 30):
         if not os.environ.get("WAYLAND_DISPLAY"):
             raise BackendUnavailable(
                 "portal capture requires WAYLAND_DISPLAY (not set).")
