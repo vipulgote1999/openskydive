@@ -170,11 +170,49 @@ class X11InputBackend:
                 "xdotool not found — install it for X11 input, or use "
                 "--display-backend synthetic.")
 
+    # Window we believe should receive keyboard input (set by launch
+    # focus / tracked after pointer clicks); type/key re-activate it
+    # when another window came front mid-task (live focus drift).
+    _expected_window = None
+
+    def _active_window_id(self):
+        try:
+            r = subprocess.run(["xdotool", "getactivewindow"],
+                               capture_output=True, text=True, timeout=10,
+                               stdin=subprocess.DEVNULL, check=True)
+            return r.stdout.strip() or None
+        except Exception:
+            return None
+
+    def _ensure_focus(self) -> None:
+        exp = getattr(self, "_expected_window", None)
+        if not exp:
+            return
+        try:
+            active = self._active_window_id()
+        except Exception:
+            active = None
+        if active is not None and str(active) != str(exp):
+            self._activate_window(exp)
+
+    def _track_focus(self) -> None:
+        try:
+            active = self._active_window_id()
+        except Exception:
+            active = None
+        if active:
+            self._expected_window = active
+
     def move(self, x, y): _run(["xdotool", "mousemove", str(x), str(y)])
-    def click(self, x, y): _run(["xdotool", "mousemove", str(x), str(y), "click", "1"])
+    def click(self, x, y):
+        _run(["xdotool", "mousemove", str(x), str(y), "click", "1"])
+        self._track_focus()
     def double_click(self, x, y):
         _run(["xdotool", "mousemove", str(x), str(y), "click", "--repeat", "2", "1"])
-    def right_click(self, x, y): _run(["xdotool", "mousemove", str(x), str(y), "click", "3"])
+        self._track_focus()
+    def right_click(self, x, y):
+        _run(["xdotool", "mousemove", str(x), str(y), "click", "3"])
+        self._track_focus()
     def drag(self, x1, y1, x2, y2):
         # Stream intermediate motions with settle delays (live-proven
         # under Xvfb+openbox): a single jump in one xdotool invocation
@@ -191,12 +229,16 @@ class X11InputBackend:
             time.sleep(0.05)
         time.sleep(0.3)
         _run(["xdotool", "mouseup", "1"])
+        self._track_focus()
     def scroll(self, direction, amount=3, x=None, y=None):
         btn = "4" if direction == "up" else "5"
         _run(["xdotool", "click", "--repeat", str(int(amount)), btn])
+        self._track_focus()
     def type_text(self, text):
+        self._ensure_focus()
         _run(["xdotool", "type", "--clearmodifiers", "--", text])
     def press_key(self, keys):
+        self._ensure_focus()
         _run(["xdotool", "key", "+".join(_normalize_key(k) for k in keys)])
     def _visible_window_ids(self) -> list[str]:
         try:
@@ -227,6 +269,7 @@ class X11InputBackend:
             new = [w for w in self._visible_window_ids() if w not in before]
             if new:
                 self._activate_window(new[-1])
+                self._expected_window = new[-1]
                 return True
             time.sleep(0.5)
         return False
@@ -238,6 +281,7 @@ class X11InputBackend:
         _gtk_launch(app)
         try:
             self._focus_new_window(before, attempts=60)
+            self._track_focus()
         except Exception:
             pass  # focus is best-effort; launch already succeeded
     def send_message(self, text):
