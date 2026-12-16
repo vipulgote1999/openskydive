@@ -13,6 +13,8 @@ only (see [`SPEC.md`](SPEC.md) for the full parity matrix and evidence
 ledger). Python ≥3.10, **standard library only** — builds from a clean
 clone anywhere, nothing to pre-download.
 
+![OpenSkydive](assets/hero.png)
+
 ## Try it (no API key, no display needed)
 
 ```bash
@@ -44,6 +46,7 @@ python3 -m openskydive --gui
 # Or install as a command:
 python3 -m pip install -e .    # provides `openskydive`
 cp openskydive.desktop ~/.local/share/applications/   # optional: desktop-menu launch icon
+cp assets/openskydive-icon.png ~/.local/share/icons/hicolor/512x512/apps/openskydive.png  # app icon
 ```
 
 Headless automation / CI: always use `--display-backend synthetic` and
