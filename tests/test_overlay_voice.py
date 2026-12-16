@@ -120,6 +120,44 @@ class TestTkOverlayGeometry(unittest.TestCase):
         self.assertEqual(screen_geometry(800, 600), "800x600+0+0")
 
 
+class TestLayerShellAnnotationGeometry(unittest.TestCase):
+    def test_annotation_geometry_centers_circle_on_target(self):
+        from openskydive.overlay import annotation_geometry
+        ml, mt, w, h = annotation_geometry(300, 250, 40)
+        self.assertEqual((ml, mt), (300 - 40 - 8, 250 - 40 - 8))
+        self.assertEqual(w, 2 * 40 + 16)
+        self.assertGreater(h, w)  # extra room for the label strip
+
+    def test_annotation_geometry_clamps_at_screen_edge(self):
+        from openskydive.overlay import annotation_geometry
+        ml, mt, w, h = annotation_geometry(5, 5, 40)
+        self.assertEqual((ml, mt), (0, 0))
+        self.assertGreater(w, 0)
+        self.assertGreater(h, 0)
+
+    def test_paint_annotation_draws_circle_and_label(self):
+        from openskydive.overlay import _paint_annotation
+
+        class FakeDraw:
+            def __init__(self):
+                self.calls = []
+
+            def circle(self, cx, cy, r):
+                self.calls.append(("circle", cx, cy, r))
+
+            def text(self, s, x, y):
+                self.calls.append(("text", s, x, y))
+
+        fake = FakeDraw()
+        _paint_annotation(fake, 48, 48, 40, "here")
+        self.assertIn(("circle", 48, 48, 40), fake.calls)
+        text_calls = [c for c in fake.calls if c[0] == "text"]
+        self.assertEqual(len(text_calls), 1)
+        self.assertEqual(text_calls[0][1], "here")
+        # Label sits above the circle, horizontally centered on cx.
+        self.assertLess(text_calls[0][3], 48 - 40)
+
+
 class TestVoice(unittest.TestCase):
     def test_null_backends_degrade_safely(self):
         self.assertIsNone(NullSpeechInput().transcribe())
