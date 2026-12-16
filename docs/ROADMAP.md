@@ -590,6 +590,13 @@ per class (32/class total). Unseen variants still inherit signal
 via shared n-grams. Still a tiny toy model — production ML
 remains not-done (F11).
 
+## Loop 68 — NB scorer v7 + fallback-session benchmark (done, ongoing cycle)
+
+`ml_risk` gains char 7-gram features and eight more seed phrases
+per class (40/class total), and `--fallback-session` measures a
+full AgentSession loop through FallbackProvider with a failing
+primary and mock last-resort.
+
 ## Permanently out of scope (unchanged)
 
 macOS/Windows, proprietary OpenAI code/models/benchmark claims,

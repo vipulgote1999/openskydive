@@ -728,3 +728,13 @@ Ran 1 test in 6.802s
 
 OK
 ```
+
+## Loop 68 fallback-session benchmark (recorded)
+
+scripts/benchmark.py --fallback-session (primary fixture raises; mock last-resort):
+
+```
+OpenSkydive fallback-session benchmark (fallback-session)
+PASS fallback-session-loop: elapsed=0.223s step_median=97.29ms frames=3 executed=['move x=160 y=100', 'click x=160 y=100']
+ALL PASS: True
+```
