@@ -94,6 +94,25 @@ class TestFrames(unittest.TestCase):
         finally:
             prod.stop(); prod.join(timeout=2)
 
+    def test_request_frame_wakes_producer_early(self):
+        # Adaptive frame wait: after an action the session asks the producer
+        # for an early frame instead of waiting out the rest of a slow tick.
+        buf = LatestFrameBuffer()
+        prod = FrameProducer(SyntheticFrameSource(32, 20), buf, fps=1)
+        prod.start()
+        try:
+            first = buf.get_latest(timeout=1.0)
+            self.assertIsNotNone(first)
+            t0 = time.monotonic()
+            prod.request_frame()
+            newer = buf.get_newer_than(first.seq, timeout=0.5)
+            elapsed = time.monotonic() - t0
+            self.assertIsNotNone(newer)
+            self.assertGreater(newer.seq, first.seq)
+            self.assertLess(elapsed, 0.3)
+        finally:
+            prod.stop(); prod.join(timeout=2)
+
     def test_producer_join_after_stop_does_not_raise(self):
         # Regression: FrameProducer._stop (an Event) used to shadow
         # threading.Thread._stop(), so join() raised
