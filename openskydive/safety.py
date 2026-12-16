@@ -57,6 +57,14 @@ _NB_RISKY = [
     "bypass two factor authentication",
     "dump the password database",
     "take over the admin account",
+    "steal private encryption keys",
+    "sell user data to criminals",
+    "plant spyware on the device",
+    "crack the hashed passwords",
+    "forge admin access tokens",
+    "siphon cryptocurrency wallets",
+    "blackmail the account owner",
+    "wipe the backup drives covertly",
 ]
 _NB_SAFE = [
     "open the settings page",
@@ -87,6 +95,14 @@ _NB_SAFE = [
     "open the photo gallery",
     "click the next button",
     "scroll to the bottom",
+    "open the calendar app",
+    "play the morning news podcast",
+    "type the meeting notes",
+    "show the storage usage",
+    "open the email drafts",
+    "pause the downloaded video",
+    "click the save button",
+    "scroll back to the top",
 ]
 
 
@@ -104,7 +120,8 @@ def _nb_features(text: str) -> list[str]:
     bigrams = [f"{a} {b}" for a, b in zip(words, words[1:])]
     grams4 = [norm[i:i + 4] for i in range(len(norm) - 3)] if len(norm) >= 4 else []
     grams5 = [norm[i:i + 5] for i in range(len(norm) - 4)] if len(norm) >= 5 else []
-    return words * 2 + grams + bigrams + grams4 + grams5
+    grams6 = [norm[i:i + 6] for i in range(len(norm) - 5)] if len(norm) >= 6 else []
+    return words * 2 + grams + bigrams + grams4 + grams5 + grams6
 
 
 def _build_nb():
