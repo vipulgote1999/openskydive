@@ -1229,3 +1229,29 @@ Extra `activate_window` in the first row is the new window-list
 feature being used by the planner. Verdict unchanged: live LLM
 planning remains seconds-scale and sequence-noisy vs OpenAI's
 ~278 ms; no OSWorld claim.
+
+### Real-mic end-to-end voice loop — speaker→mic→D1 (2026-12-16)
+
+Goal: prove the entire `--voice-audio-stream` chain with a REAL
+microphone (no injected PCM): synthesize speech (espeak-ng ctypes),
+play through PipeWire sink (`paplay --volume=65536`, sink 80%),
+capture DMIC `plughw:1,7` 16 kHz mono, feed CLI loop
+(`--backend d1-omni --voice-audio-segment-s 2 --max-seconds 9`,
+visible Tk overlay).
+
+- Capture verified: playback loopback RMS rose 35→1369 (peak
+  10.8k) during speech; `mic-loop2.raw` 4 s captured cleanly.
+- CLI loop ran 5×2 s segments with no errors (abstain per segment,
+  xdotool mouse unchanged; no click).
+- Diagnosed: the recorded mic audio fed directly to D1 →
+  region top-center 0.61 / middle-center 0.30, `done` 0.44,
+  `present` **0.44 (<0.5 gate → abstain)**. Peak-normalizing (×2.6),
+  trimming to speech, ×3 gain and low-volume capture all still
+  returned [] — the model's audio grounding degrades on
+  speaker→mic acoustics (direct TTS PCM in previous proof produced
+  exact clicks).
+- Verdict: pipeline mechanics verified end-to-end with real mic
+  capture; D1's spoken spatial grounding on acoustically captured
+  speech remains unreliable (measured negative, consistent with
+  earlier “noisy spoken-audio grounding”). Real human close-mic
+  speech unmeasured — needs the user speaking at the mic.
