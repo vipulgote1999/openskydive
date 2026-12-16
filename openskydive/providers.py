@@ -317,13 +317,31 @@ class FallbackProvider:
             "all fallback providers failed: " + "; ".join(errors))
 
 
+def _probe_dexter_ws(url: str, timeout: float = 1.0) -> None:
+    import socket
+    from urllib.parse import urlparse
+    parsed = urlparse(url)
+    host = parsed.hostname or "127.0.0.1"
+    port = parsed.port or 8765
+    try:
+        with socket.create_connection((host, port), timeout=timeout):
+            return
+    except OSError as exc:
+        raise ProviderError(
+            f"dexter server unreachable at {url} ({exc}); start it per "
+            "docs/DEXTER.md or use --backend fallback/mock") from exc
+
+
 def resolve_provider(kind: str):
     """Return (provider, notice). 'auto' prefers a configured API provider."""
     kind = (kind or "auto").lower()
     if kind == "mock":
         return MockProvider(), "mock provider (offline, deterministic)"
     if kind == "dexter":
-        return DexterProvider(), f"dexter provider ({os.environ.get('OPENSKYDIVE_DEXTER_WS_URL', 'ws://127.0.0.1:8765/ws')})"
+        provider = DexterProvider()
+        if provider.transport is None:  # ws transport: fail fast if unreachable
+            _probe_dexter_ws(provider.url)
+        return provider, f"dexter provider ({provider.url})"
     if kind == "openai-compatible":
         return OpenAICompatibleProvider.from_env(), "OpenAI-compatible provider (user-supplied key)"
     if kind == "fallback":

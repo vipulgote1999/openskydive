@@ -1,4 +1,5 @@
 import unittest
+from unittest.mock import patch
 
 from openskydive.actions import Action
 from openskydive.frames import SyntheticFrameSource
@@ -231,6 +232,35 @@ class TestFallbackProvider(unittest.TestCase):
 
 
 class TestResolve(unittest.TestCase):
+    def test_resolve_dexter_unreachable_raises(self):
+        import os
+        import socket
+        sock = socket.socket()
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+        sock.close()
+        with patch.dict(os.environ,
+                        {"OPENSKYDIVE_DEXTER_WS_URL": f"ws://127.0.0.1:{port}/ws"}):
+            os.environ.pop("OPENSKYDIVE_DEXTER_CMD", None)
+            with self.assertRaises(ProviderError):
+                resolve_provider("dexter")
+
+    def test_resolve_dexter_reachable_ok(self):
+        import os
+        import socket
+        listener = socket.socket()
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(1)
+        port = listener.getsockname()[1]
+        try:
+            with patch.dict(os.environ,
+                            {"OPENSKYDIVE_DEXTER_WS_URL": f"ws://127.0.0.1:{port}/ws"}):
+                os.environ.pop("OPENSKYDIVE_DEXTER_CMD", None)
+                prov, _note = resolve_provider("dexter")
+                self.assertEqual(prov.name, "dexter")
+        finally:
+            listener.close()
+
     def test_auto_is_mock_without_keys(self):
         import os
         saved = {k: os.environ.pop(k, None) for k in ("OPENAI_API_KEY", "OPENSKYDIVE_DEXTER_WS_URL")}
