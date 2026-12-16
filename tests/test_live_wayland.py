@@ -656,5 +656,51 @@ class TestLivePortalVoiceStreamEarlyAction(unittest.TestCase):
             foot.terminate()
 
 
+@unittest.skipUnless(
+    os.environ.get("OPENSKYDIVE_LIVE_PORTAL") == "1"
+    and os.environ.get("WAYLAND_DISPLAY")
+    and shutil.which("foot"),
+    "needs portal live wrapper (dbus+sway+pipewire+wireplumber+portal-wlr backend)")
+class TestLivePortalFallbackSession(unittest.TestCase):
+    def test_dead_primary_falls_back_to_mock_typing(self):
+        import tempfile
+        from openskydive.input_backends import WaylandInputBackend
+        from openskydive.portal import PortalFrameSource
+        from openskydive.providers import (FallbackProvider, MockProvider,
+                                           OpenAICompatibleProvider)
+        from openskydive.safety import SafetyGuard
+        from openskydive.session import AgentSession, SessionConfig
+
+        foot = subprocess.Popen(["foot"])
+        src = None
+        try:
+            with tempfile.TemporaryDirectory() as d:
+                proof = os.path.join(d, "proof.txt")
+                src = PortalFrameSource(capture_timeout=45)
+                provider = FallbackProvider([
+                    OpenAICompatibleProvider(
+                        "k", base_url="http://127.0.0.1:9/v1", timeout=2.0),
+                    MockProvider()])
+                session = AgentSession(
+                    src, WaylandInputBackend(), provider,
+                    guard=SafetyGuard(), overlay=None,
+                    config=SessionConfig(fps=1, frame_wait_timeout=25.0,
+                                         first_frame_timeout=60.0))
+                time.sleep(3.0)
+                result = session.run_instruction(
+                    f"type echo fallback-live > {proof}")
+                self.assertTrue(result.executed, result.events)
+                deadline = time.time() + 8
+                while time.time() < deadline and not os.path.exists(proof):
+                    time.sleep(0.25)
+                self.assertTrue(os.path.exists(proof),
+                                "fallback mock typed no command")
+                self.assertEqual(open(proof).read().strip(), "fallback-live")
+        finally:
+            if src is not None:
+                src.close()
+            foot.terminate()
+
+
 if __name__ == "__main__":
     unittest.main()
