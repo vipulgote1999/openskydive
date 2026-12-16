@@ -27,30 +27,19 @@ export function BrandGlyph({ size = 28, ...props }: IconProps) {
       aria-hidden="true"
       {...props}
     >
-      <g transform="translate(24 24)">
-        {[0, 60, 120, 180, 240, 300].map((deg) => (
-          <ellipse
-            key={deg}
-            cx="0"
-            cy="-11.5"
-            rx="6.7"
-            ry="11"
-            transform={`rotate(${deg})`}
-            stroke="currentColor"
-            strokeWidth="2.4"
-            opacity="0.9"
-          />
-        ))}
-        <circle r="5" fill="url(#brandCore)" />
-        <circle r="15.5" stroke="currentColor" strokeWidth="1" opacity="0.22" />
-      </g>
-      <defs>
-        <radialGradient id="brandCore" cx="50%" cy="40%" r="65%">
-          <stop offset="0%" stopColor="#ffe6a6" />
-          <stop offset="55%" stopColor="#ff8b63" />
-          <stop offset="100%" stopColor="#ff6f51" />
-        </radialGradient>
-      </defs>
+      <path
+        d="M24 4.5c0 0 14.8 15.2 14.8 25.5C38.8 38.4 32.1 44 24 44S9.2 38.4 9.2 30C9.2 19.7 24 4.5 24 4.5Z"
+        fill="#ff6233"
+      />
+      <path
+        d="M17.8 28.5c.8-5.2 3.9-9.7 7.4-13.6-1.9 4.8-2 8.9-.2 12.8-3 .6-5.3 2.4-6.5 5.1-1-1.3-.9-2.9-.7-4.3Z"
+        fill="#fff"
+        opacity=".32"
+      />
+      <path
+        d="M23.4 25.2 36.5 30.7 30.8 32.9 33.4 38.8 30 40.5 27.5 34.5 23.4 38.1V25.2Z"
+        fill="#fff"
+      />
     </svg>
   );
 }
@@ -193,6 +182,24 @@ export function FlagIcon(props: IconProps) {
     </svg>
   );
 }
+export function SettingsIcon(props: IconProps) {
+  return (
+    <svg {...base(props)}>
+      <circle cx="12" cy="12" r="3.2" />
+      <path d="M19.4 15a1.7 1.7 0 0 0 .34 1.87l.06.06-2.83 2.83-.06-.06a1.7 1.7 0 0 0-1.87-.34 1.7 1.7 0 0 0-1.03 1.56V21h-4v-.09A1.7 1.7 0 0 0 8.95 19.4a1.7 1.7 0 0 0-1.87.34l-.06.06-2.83-2.83.06-.06A1.7 1.7 0 0 0 4.6 15a1.7 1.7 0 0 0-1.56-1.03H3v-4h.09A1.7 1.7 0 0 0 4.6 8.95a1.7 1.7 0 0 0-.34-1.87l-.06-.06 2.83-2.83.06.06A1.7 1.7 0 0 0 8.95 4.6 1.7 1.7 0 0 0 10 3.04V3h4v.09a1.7 1.7 0 0 0 1.03 1.56 1.7 1.7 0 0 0 1.87-.34l.06-.06 2.83 2.83-.06.06a1.7 1.7 0 0 0-.34 1.87A1.7 1.7 0 0 0 20.96 10H21v4h-4.09a1.7 1.7 0 0 0-1.51 1Z" />
+    </svg>
+  );
+}
+
+export function MicIcon(props: IconProps) {
+  return (
+    <svg {...base(props)}>
+      <rect x="9" y="3" width="6" height="11" rx="3" />
+      <path d="M5.5 11a6.5 6.5 0 0 0 13 0M12 17.5V21M8.5 21h7" />
+    </svg>
+  );
+}
+
 export function WifiIcon(props: IconProps) {
   return (
     <svg {...base(props)}>
