@@ -742,3 +742,27 @@ ALL PASS: True
 ## Loop 69 release 0.2.0 verification (recorded)
 
 Clean clone: full suite OK (skipped=25 live-gated), --demo DEMO OK, pip --target entrypoint DEMO OK (__version__ 0.2.0), secrets grep clean. Tag v0.2.0 pushed; GitHub release published.
+
+## Loop 70 live portal fallback session (recorded)
+
+Gated: FallbackProvider dead HTTP primary (127.0.0.1:9) -> mock last-resort types echo proof via portal+wlvirtual:
+
+```
+test_dead_primary_falls_back_to_mock_typing (tests.test_live_wayland.TestLivePortalFallbackSession.test_dead_primary_falls_back_to_mock_typing) ... warn: wayland.c:1854: compositor does not implement the xdg-toplevel-icon protocol
+/data/data/com.termux/files/home/openskydive/tests/test_live_wayland.py:698: ResourceWarning: unclosed file <_io.TextIOWrapper name='/data/data/com.termux/files/usr/tmp/tmp6et0hm6l/proof.txt' mode='r' encoding='utf-8'>
+  self.assertEqual(open(proof).read().strip(), "fallback-live")
+ResourceWarning: Enable tracemalloc to get the object allocation traceback
+/data/data/com.termux/files/usr/lib/python3.13/subprocess.py:1140: ResourceWarning: subprocess 17405 is still running
+  _warn("subprocess %s is still running" % self.pid,
+ResourceWarning: Enable tracemalloc to get the object allocation traceback
+/data/data/com.termux/files/usr/lib/python3.13/unittest/case.py:606: ResourceWarning: unclosed <socket.socket fd=3, family=1, type=1, proto=0, raddr=/data/data/com.termux/files/home/.runtime/wayland-1>
+  if method() is not None:
+ResourceWarning: Enable tracemalloc to get the object allocation traceback
+ok
+
+----------------------------------------------------------------------
+Ran 1 test in 8.655s
+
+OK
+warn: terminal.c:2034: slave exited with signal 1 (Hangup)
+```

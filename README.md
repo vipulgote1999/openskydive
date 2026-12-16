@@ -78,7 +78,7 @@ or retained by OpenSkydive.
   `sudo shutdown`, credential strings…) can never execute.
 - Every executed action records a deterministic risk score (0–100; IP-literal transfers and credential+transfer score 70, command substitution 60) in
   its event record / `--events-json` export (type/key actions also
-  carry a seed-trained naive-Bayes (word+bigram+trigram+4gram+5gram+6gram+7gram) `ml=` probability).
+  carry a seed-trained naive-Bayes (word+bigram+trigram+4gram+5gram+6gram+7gram+8gram) `ml=` probability).
 - **No retention**: screen frames and mic audio are never written by
   default (latest frame only, in memory). `--retain-frames` is opt-in.
   Real backends refuse automatic permanent deletion entirely.

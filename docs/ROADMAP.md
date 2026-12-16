@@ -604,6 +604,13 @@ verification (full suite, demo, pip entrypoint, secrets grep)
 before tagging v0.2.0. The improvement loop itself continues
 unchanged after the release.
 
+## Loop 70 — live fallback portal session + NB scorer v8 (done, ongoing cycle)
+
+A gated portal test proves the fallback chain live: the primary
+HTTP endpoint is dead (connection refused) and the mock
+last-resort types the echo proof into foot. `ml_risk` gains char
+8-gram features and eight more seed phrases per class (48/class).
+
 ## Permanently out of scope (unchanged)
 
 macOS/Windows, proprietary OpenAI code/models/benchmark claims,
