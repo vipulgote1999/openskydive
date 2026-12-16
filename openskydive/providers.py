@@ -20,7 +20,49 @@ import urllib.request
 import uuid
 
 from .actions import Action
-from .frames import Frame, frame_png
+from .frames import Frame, encode_png, frame_png
+
+
+def _downscaled_png(frame: Frame, max_width: int):
+    """PNG bytes for `frame`, downscaled (nearest, integer step) to
+    at most `max_width` px when raw pixels are available. Returns
+    (png_bytes, scale) where scale = original_width / sent_width —
+    returned coordinates must be multiplied by it. Encoded-only
+    frames pass through at scale 1.0. Downscaling cuts live-model
+    latency (measured: full-HD x8 frames were seconds-scale)."""
+    if (not frame.pixels or not frame.width or not max_width
+            or frame.width <= max_width):
+        return frame_png(frame), 1.0
+    step = -(-frame.width // max_width)  # ceil
+    if step <= 1:
+        return frame_png(frame), 1.0
+    w, h, px = frame.width, frame.height, frame.pixels
+    new_w = -(-w // step)
+    out = bytearray(new_w * 3 * (-(-h // step)))
+    oy = 0
+    for sy in range(0, h, step):
+        row = px[sy * w * 3:(sy + 1) * w * 3]
+        orow = oy * new_w * 3
+        out[orow:orow + new_w * 3:3] = row[0::3][::step]
+        out[orow + 1:orow + new_w * 3:3] = row[1::3][::step]
+        out[orow + 2:orow + new_w * 3:3] = row[2::3][::step]
+        oy += 1
+    return encode_png(new_w, oy, bytes(out)), w / new_w
+
+
+def _scale_actions(actions, factor: float):
+    """Scale action coordinates from sent-image space back to the
+    original frame space (no-op at factor 1)."""
+    if factor == 1.0:
+        return actions
+    for a in actions:
+        for key in ("x", "y", "x1", "y1", "radius"):
+            if key in a.args:
+                try:
+                    a.args[key] = int(round(a.args[key] * factor))
+                except Exception:
+                    pass
+    return actions
 
 
 class ProviderError(RuntimeError):
@@ -124,7 +166,14 @@ _SYSTEM = (
     "You are the planner of a desktop computer-use agent. Reply with ONLY "
     "JSON: {\"actions\":[{\"kind\":..., ...args}]}. Allowed kinds: move, "
     "click, double_click, right_click, drag, scroll, type, key, wait, "
-    "open_app, annotate, overlay_text. Coordinates are integer pixels. "
+    "open_app, annotate, overlay_text. Coordinates are integer pixels "
+    "in the ORIGINAL desktop frame space (images may be downscaled "
+    "for transport; always answer in original coordinates). "
+    "Ground every coordinate in the newest frame provided. If the "
+    "target element is not visible in the newest frame, do not guess "
+    "clicks at it: use wait or move to explore, or annotate where it "
+    "should be. Prefer one deliberate action per reply and verify "
+    "its effect from the next frame before continuing. "
     "Arg schemas: move/click/double_click/right_click {x,y}; "
     "drag {x1,y1,x,y}; scroll {direction:up|down, amount}; "
     "type {text}; key {keys:[...]}; wait {seconds}; "
@@ -160,9 +209,11 @@ class OpenAICompatibleProvider:
     name = "openai-compatible"
 
     def __init__(self, api_key: str, base_url: str = "https://api.openai.com/v1",
-                 model: str = "gpt-4o-mini", timeout: float = 30.0, transport=None):
+                 model: str = "gpt-4o-mini", timeout: float = 30.0, transport=None,
+                 image_max_width: int = 960):
         self.api_key, self.base_url = api_key, base_url.rstrip("/")
         self.model, self.timeout, self.transport = model, timeout, transport
+        self.image_max_width = int(image_max_width) if image_max_width else 0
         # Stable per-provider routing id (required by OpenCode Go/Zen
         # endpoints: HTTP 400 MissingSessionID without it).
         self._session_id = uuid.uuid4().hex
@@ -180,10 +231,14 @@ class OpenAICompatibleProvider:
         except ValueError as exc:
             raise ProviderError(
                 f"invalid OPENSKYDIVE_PROVIDER_TIMEOUT: {raw_timeout!r}") from exc
+        try:
+            max_w = int(os.environ.get("OPENSKYDIVE_IMAGE_MAX_WIDTH", "960"))
+        except ValueError:
+            max_w = 960
         return cls(key,
                    os.environ.get("OPENAI_BASE_URL", "https://api.openai.com/v1"),
                    os.environ.get("OPENAI_MODEL", "gpt-4o-mini"),
-                   timeout=timeout)
+                   timeout=timeout, image_max_width=max_w)
 
     def _http(self, payload: dict) -> dict:
         if self.transport is not None:
@@ -230,7 +285,8 @@ class OpenAICompatibleProvider:
                 for past in list(history)[-10:]]
 
     def plan(self, instruction: str, frame: Frame, history: list[str]) -> list[Action]:
-        image = base64.b64encode(frame_png(frame)).decode()
+        png, factor = _downscaled_png(frame, self.image_max_width)
+        image = base64.b64encode(png).decode()
         content: list[dict] = [{"type": "text", "text": instruction}]
         done = _done_context(history)
         if done:
@@ -240,7 +296,7 @@ class OpenAICompatibleProvider:
         messages = ([{"role": "system", "content": _SYSTEM}]
                     + self._history_messages(history)
                     + [{"role": "user", "content": content}])
-        return self._call_messages(messages)
+        return _scale_actions(self._call_messages(messages), factor)
 
     def plan_stream(self, instruction: str, frames: list[Frame],
                     history: list[str]) -> list[Action]:
@@ -266,14 +322,17 @@ class OpenAICompatibleProvider:
         done = _done_context(history)
         if done:
             content.append({"type": "text", "text": done})
+        factor = 1.0
         for f in frames:
-            image = base64.b64encode(frame_png(f)).decode()
+            png, factor = _downscaled_png(f, self.image_max_width)
+            image = base64.b64encode(png).decode()
             content.append({"type": "image_url",
                             "image_url": {"url": f"data:image/png;base64,{image}"}})
         messages = ([{"role": "system", "content": _SYSTEM}]
                     + self._history_messages(history)
                     + [{"role": "user", "content": content}])
-        return self._call_messages(messages)
+        # Coordinates refer to the newest frame's space.
+        return _scale_actions(self._call_messages(messages), factor)
 
 
 _GESTURE_KIND = {
