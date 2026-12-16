@@ -86,7 +86,73 @@ class WebUiController:
         self._last_state_sig = None
         self._poller: threading.Thread | None = None
         self._stop_poller = threading.Event()
+        self._confirm_lock = threading.Lock()
+        self._confirm_event = threading.Event()
+        self._pending_confirm: dict | None = None
+        self._confirm_decision: bool | None = None
+        self._confirm_seq = 0
         self._install_listener()
+        self._install_confirmer()
+
+    def _install_confirmer(self) -> None:
+        """Route risky-action approvals to the browser card when the
+        session was built for the web UI (confirm_via_ui)."""
+        cfg = getattr(self.session, "config", None)
+        if not getattr(cfg, "confirm_via_ui", False):
+            return
+        guard = getattr(self.session, "guard", None)
+        if guard is None or not hasattr(guard, "confirmer"):
+            return
+        self._prev_confirmer = getattr(guard, "confirmer", None)
+        guard.confirmer = self._ask_confirmation
+
+    def _ask_confirmation(self, action) -> bool:
+        """Blocking confirmer called from the session worker thread; asks
+        the browser over SSE and waits for /api/confirm (auto-deny on
+        timeout). Never performs the action itself."""
+        timeout = float(getattr(getattr(self.session, "config", None),
+                                "confirm_timeout_s", 30.0) or 30.0)
+        with self._confirm_lock:
+            self._confirm_seq += 1
+            req_id = f"confirm-{self._confirm_seq}"
+            req = {
+                "id": req_id,
+                "action": action.describe(),
+                "kind": str(getattr(action, "kind", "")),
+                "reason": ("This action is risky and needs your approval "
+                           "before it runs."),
+                "timeoutSeconds": timeout,
+                "requestedAt": time.time(),
+            }
+            self._pending_confirm = req
+            self._confirm_decision = None
+            self._confirm_event.clear()
+        self._broadcast({"type": "confirm_request", "request": dict(req)})
+        got = self._confirm_event.wait(timeout)
+        with self._confirm_lock:
+            approved = bool(self._confirm_decision) if got else False
+            pending = self._pending_confirm
+            self._pending_confirm = None
+            self._confirm_decision = None
+        self._broadcast({
+            "type": "confirm_resolved",
+            "requestId": req_id,
+            "approved": approved,
+            "timedOut": not got,
+        })
+        return approved
+
+    def confirm(self, request_id: str, approve: bool):
+        """Resolve a pending approval card request. Returns (ok, error)."""
+        with self._confirm_lock:
+            pending = self._pending_confirm
+            if pending is None:
+                return False, "No approval is pending"
+            if request_id and str(request_id) != pending["id"]:
+                return False, "Approval request id does not match"
+            self._confirm_decision = bool(approve)
+            self._confirm_event.set()
+        return True, ""
 
     # -- session event bridge ------------------------------------------
     def _install_listener(self) -> None:
@@ -173,6 +239,8 @@ class WebUiController:
         return {
             "running": bool(self.running),
             "sessionState": getattr(session, "state", None),
+            "mode": str(getattr(getattr(session, "config", None), "mode", None)
+                        or "drive"),
             "listening": bool(listening),
             "listeningActive": persistent,
             "listeningLevel": None if level is None else float(level),
@@ -193,6 +261,7 @@ class WebUiController:
         return {
             "turns": copy.deepcopy(self.turns),
             "state": self._state_locked(),
+            "pendingConfirm": copy.deepcopy(getattr(self, "_pending_confirm", None)),
             "now": time.time(),
         }
 
@@ -221,6 +290,7 @@ class WebUiController:
                 "events": [],
                 "summary": None,
                 "executed": [],
+                "wouldExecute": [],
                 "blocked": [],
                 "denied": [],
                 "stoppedBy": None,
@@ -258,6 +328,8 @@ class WebUiController:
                     turn["stoppedBy"] = stopped
                     turn["summary"] = _result_summary(result)
                     turn["executed"] = list(getattr(result, "executed", []) or [])
+                    turn["wouldExecute"] = list(
+                        getattr(result, "would_execute", []) or [])
                     turn["blocked"] = list(getattr(result, "blocked", []) or [])
                     turn["denied"] = list(getattr(result, "denied", []) or [])
                 turn["finishedAt"] = time.time()
@@ -271,6 +343,13 @@ class WebUiController:
                          "turn": finished, "snapshot": snap})
 
     def stop(self) -> None:
+        # Unblock a worker waiting on an approval card: stopping always
+        # counts as denying the pending risky action.
+        with getattr(self, "_confirm_lock", threading.Lock()):
+            pending = getattr(self, "_pending_confirm", None)
+            if pending is not None:
+                self._confirm_decision = False
+                self._confirm_event.set()
         try:
             self.session.stop()
         except Exception:
@@ -300,6 +379,24 @@ class WebUiController:
             self.speed = speed
         self._broadcast({"type": "state", "state": self.state()})
         return speed
+
+    def set_mode(self, mode: str) -> str:
+        """Switch control mode while idle: drive | dry-run | guide."""
+        if self.running:
+            raise ValueError("Cannot change mode while a task is running")
+        setter = getattr(self.session, "set_mode", None)
+        if callable(setter):
+            mode = setter(mode)
+        else:
+            if mode not in ("drive", "dry-run", "guide"):
+                raise ValueError(
+                    f"unknown mode: {mode!r} (expected drive, dry-run or guide)")
+            cfg = getattr(self.session, "config", None)
+            if cfg is None:
+                raise ValueError("session has no configuration")
+            cfg.mode = mode
+        self._broadcast({"type": "state", "state": self.state()})
+        return mode
 
     # -- state polling ---------------------------------------------------
     def start_poller(self) -> None:
@@ -334,6 +431,13 @@ class WebUiController:
             return
         self._closed = True
         self._stop_poller.set()
+        with getattr(self, "_confirm_lock", threading.Lock()):
+            if getattr(self, "_pending_confirm", None) is not None:
+                self._confirm_decision = False
+                try:
+                    self._confirm_event.set()
+                except Exception:
+                    pass
         poller = self._poller
         if poller is not None and poller.is_alive():
             poller.join(timeout=1.0)
@@ -519,6 +623,22 @@ def _make_handler(owner: "WebUiServer"):
                     self._send_error_json(400, str(exc))
                     return
                 self._send_json(200, {"ok": True, "speed": speed})
+            elif path == "/api/mode":
+                try:
+                    mode = controller.set_mode(str(data.get("mode", "")))
+                except ValueError as exc:
+                    status = 409 if "running" in str(exc).lower() else 400
+                    self._send_error_json(status, str(exc))
+                    return
+                self._send_json(200, {"ok": True, "mode": mode,
+                                      "state": controller.state()})
+            elif path == "/api/confirm":
+                ok, err = controller.confirm(str(data.get("requestId", "")),
+                                             bool(data.get("approve", False)))
+                if not ok:
+                    self._send_error_json(409, err)
+                    return
+                self._send_json(200, {"ok": True})
             elif path == "/api/quit":
                 self._send_json(200, {"ok": True})
                 threading.Timer(0.05, owner.request_quit).start()
