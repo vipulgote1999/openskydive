@@ -1564,6 +1564,8 @@ def resolve_provider(kind: str):
         if (os.environ.get("OPENSKYDIVE_DEXTER_WS_URL")
                 or os.environ.get("OPENSKYDIVE_DEXTER_CMD")):
             chain.append(DexterProvider())
+        if os.environ.get("OPENSKYDIVE_D1_URL"):
+            chain.append(D1OmniProvider())
         chain.append(MockProvider())
         return (FallbackProvider(chain),
                 "fallback chain: " + " -> ".join(p.name for p in chain))
