@@ -196,45 +196,13 @@ class OpenSkydivePanelPlugin(GObject.Object, Xed.WindowActivatable):
         except Exception:
             return None
 
-    def _find_paned(self):
-        # xed's side panel lives in a Gtk.Paned; its position is the
-        # live sidebar width. The dconf key alone only applies to
-        # NEW windows (live-verified: writing it mid-run did not
-        # move the existing paned), so set the paned position too.
-        # Walk the full ancestor chain (the paned can sit deeper
-        # than a dozen levels), preferring a HORIZONTAL paned.
-        w = self.window.get_side_panel()
-        chain = []
-        found = None
-        for _ in range(40):
-            if w is None:
-                break
-            chain.append(type(w).__name__)
-            if isinstance(w, Gtk.Paned) and found is None:
-                try:
-                    if w.get_orientation() == Gtk.Orientation.HORIZONTAL:
-                        found = w
-                except Exception:
-                    found = w
-            w = w.get_parent()
-        if found is None and not getattr(self, "_paned_logged", False):
-            self._paned_logged = True
-            self._log(f"no horizontal paned found; chain={chain}")
-        return found
-
     def _widen_sidebar(self):
+        # Live paned resizing proved ineffective through the plugin
+        # API (position reads 0 pre-allocation and xed re-applies
+        # its startup width; live-verified). The dconf write applies
+        # to windows opened afterwards, which is the best-effort
+        # automatic path; users can also drag the splitter.
         self._prev_sidebar = self._dconf("read", self._SIDEBAR_KEY)
-        self._prev_paned_pos = None
-        paned = self._find_paned()
-        if paned is not None:
-            try:
-                _pos = paned.get_position()
-                if _pos > 0:
-                    self._prev_paned_pos = _pos
-                if _pos < self._SIDEBAR_TARGET:
-                    paned.set_position(self._SIDEBAR_TARGET)
-            except Exception:
-                pass
         try:
             cur = int(self._prev_sidebar) if self._prev_sidebar else 0
         except ValueError:
@@ -242,41 +210,15 @@ class OpenSkydivePanelPlugin(GObject.Object, Xed.WindowActivatable):
         if cur < self._SIDEBAR_TARGET:
             self._dconf("write", self._SIDEBAR_KEY,
                         str(self._SIDEBAR_TARGET))
-        self._log(f"sidebar widened -> {self._SIDEBAR_TARGET} "
-                  f"(paned was {self._prev_paned_pos}, "
-                  f"dconf was {cur or '?'})")
-
-    def _ensure_wide(self):
-        """Apply the widened paned position once allocated (the
-        activate-time position is 0 pre-allocation and gets
-        overridden by xed's allocation from its startup width).
-        Called from the embed poll until embedded."""
-        paned = self._find_paned()
-        if paned is None:
-            return
-        try:
-            pos = paned.get_position()
-            if pos <= 0:
-                return
-            if getattr(self, "_prev_paned_pos", None) is None:
-                self._prev_paned_pos = pos
-            if pos < self._SIDEBAR_TARGET:
-                paned.set_position(self._SIDEBAR_TARGET)
-        except Exception:
-            pass
+            self._log(f"sidebar width preference -> "
+                      f"{self._SIDEBAR_TARGET} (was {cur or '?'}, "
+                      f"restored on deactivate)")
 
     def _restore_sidebar(self):
-        paned = self._find_paned()
-        if paned is not None and self._prev_paned_pos is not None:
-            try:
-                paned.set_position(self._prev_paned_pos)
-            except Exception:
-                pass
         prev = getattr(self, "_prev_sidebar", None)
         if prev:
             self._dconf("write", self._SIDEBAR_KEY, prev)
-        self._log(f"sidebar restored (paned={self._prev_paned_pos}, "
-                  f"dconf={prev})")
+            self._log(f"sidebar width preference restored -> {prev}")
 
     # -- icon ------------------------------------------------------------
     def _icon_name(self) -> str:
@@ -371,7 +313,6 @@ class OpenSkydivePanelPlugin(GObject.Object, Xed.WindowActivatable):
             # user can switch tabs freely afterwards).
             panel.activate_item(self._box)
             panel.show()
-            self._ensure_wide()
             state = (self._xid, self._socket.get_realized(),
                      self._socket.get_mapped(), self._box.get_visible(),
                      panel.get_n_items())
