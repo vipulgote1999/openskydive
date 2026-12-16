@@ -58,6 +58,30 @@ pip install 'openskydive[dexter]'   # websockets>=16,<17, msgpack, Pillow
 The legacy `OPENSKYDIVE_DEXTER_CMD` JSON bridge (gestures on stdout) still
 works as an alternative transport and is unchanged.
 
+## Endpoint URL policy (loopback-only, credential-free)
+
+Dexter is a local backend and has no remote opt-in. The endpoint URL
+(`OPENSKYDIVE_DEXTER_WS_URL`, default `ws://127.0.0.1:8765/ws`) must:
+
+- use an explicit `ws://` scheme — `wss://` and remote/cloud servers are
+  rejected (serve Dexter locally behind loopback);
+- resolve exclusively to loopback addresses (`localhost`, `127.0.0.0/8`, or
+  `::1`); private LAN and public remote hosts are rejected;
+- carry no username/password/userinfo credentials (`user:pass@host`); and
+- have a valid TCP port when one is specified.
+
+The policy is enforced before any socket/websocket connect or lifecycle
+probe (`DexterProvider`, the startup probe, `_dexter_lifecycle_for`, and
+`server_lifecycle.port_ready`). `port_ready` only ever probes loopback `ws://`
+hosts. Constructor/fake-transport fixtures still work without a live server,
+but any real connection attempt to a non-policy URL fails fast with a
+`ProviderError`.
+
+URL-policy rejections use fixed, generic messages that never echo the raw
+URL, credentials, query tokens, or fragments. Other transport/probe errors
+are also redacted before being surfaced; query tokens are replaced with
+`[redacted]`.
+
 ## Running the real model server
 
 Weights are **never bundled** (`pretrained_model/model.safetensors` is
