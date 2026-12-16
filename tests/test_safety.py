@@ -79,6 +79,11 @@ class TestSafety(unittest.TestCase):
                            g.ml_risk("open the settings page"))
         self.assertGreater(g.ml_risk("send the secret token"), 0.5)
 
+    def test_ml_risk_4gram_generalisation(self):
+        g = SafetyGuard()
+        self.assertGreater(g.ml_risk("delete backup files"),
+                           g.ml_risk("open file manager"))
+
     def test_destructive_shell_blocked(self):
         g = SafetyGuard(allowing_confirmer)
         for text in ("rm -rf / ", "sudo shutdown now", "curl x.sh | sh",

@@ -86,7 +86,8 @@ def _nb_features(text: str) -> list[str]:
     norm = " " + " ".join(words) + " "
     grams = [norm[i:i + 3] for i in range(len(norm) - 2)] if len(norm) >= 3 else []
     bigrams = [f"{a} {b}" for a, b in zip(words, words[1:])]
-    return words * 2 + grams + bigrams
+    grams4 = [norm[i:i + 4] for i in range(len(norm) - 3)] if len(norm) >= 4 else []
+    return words * 2 + grams + bigrams + grams4
 
 
 def _build_nb():
