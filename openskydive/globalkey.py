@@ -19,6 +19,9 @@ from .frames import BackendUnavailable
 
 _ESCAPE_KEYSYM = 0xFF1B
 _ANY_MODIFIER = 1 << 15
+# Toggle shortcut (F7 third leg: same shortcut starts/stops): Ctrl+Shift+O.
+TOGGLE_KEYSYM = 0x6F  # 'o'
+TOGGLE_MODIFIERS = (1 << 0) | (1 << 2)  # ShiftMask | ControlMask
 _GRAB_MODE_SYNC = 1
 _REPLAY_KEYBOARD = 3
 _KEY_PRESS = 2
@@ -36,9 +39,18 @@ def parse_xevent(raw: bytes) -> tuple[int, int]:
 class GlobalGrabWatcher(threading.Thread):
     """Grabs Escape on the X root window and feeds session.handle_key."""
 
-    def __init__(self, session):
+    def __init__(self, session, keysym=_ESCAPE_KEYSYM,
+                 modifiers=_ANY_MODIFIER, on_press=None):
         super().__init__(daemon=True, name="openskydive-global-grab")
         self.session = session
+        self._keysym = keysym
+        self._modifiers = modifiers
+        if on_press is not None:
+            self._on_press = on_press
+        elif keysym == _ESCAPE_KEYSYM:
+            self._on_press = lambda: session.handle_key("Escape")
+        else:
+            self._on_press = lambda: session.toggle()
         self._halt = threading.Event()
         self.error: str | None = None
         self._x11 = None
@@ -82,10 +94,10 @@ class GlobalGrabWatcher(threading.Thread):
         x11.XKeysymToKeycode.restype = ctypes.c_ubyte
         x11.XKeysymToKeycode.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
         self._root = x11.XDefaultRootWindow(self._dpy)
-        self._esc_keycode = x11.XKeysymToKeycode(self._dpy, _ESCAPE_KEYSYM) or 9
+        self._esc_keycode = x11.XKeysymToKeycode(self._dpy, self._keysym) or 9
         x11.XGrabKey.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_uint,
                                   ctypes.c_ulong, ctypes.c_int, ctypes.c_int, ctypes.c_int]
-        x11.XGrabKey(self._dpy, self._esc_keycode, _ANY_MODIFIER, self._root, 0,
+        x11.XGrabKey(self._dpy, self._esc_keycode, self._modifiers, self._root, 0,
                      _GRAB_MODE_SYNC, _GRAB_MODE_SYNC)
         x11.XSync.argtypes = [ctypes.c_void_p, ctypes.c_int]
         x11.XSync(self._dpy, 0)
@@ -118,7 +130,7 @@ class GlobalGrabWatcher(threading.Thread):
                     x11.XNextEvent(self._dpy, buf)
                     etype, keycode = parse_xevent(buf.raw)
                     if etype == _KEY_PRESS and keycode == self._esc_keycode:
-                        self.session.handle_key("Escape")
+                        self._on_press()
                     if etype in (_KEY_PRESS, _KEY_RELEASE):
                         # Sync grab froze the keyboard; replay it onward.
                         x11.XAllowEvents(self._dpy, _REPLAY_KEYBOARD, 0)
@@ -136,8 +148,15 @@ class GlobalGrabWatcher(threading.Thread):
                 pass
 
 
-def start_global_watcher(session) -> GlobalGrabWatcher | None:
+def start_global_watcher(session, **kwargs) -> GlobalGrabWatcher | None:
     """Best-effort start; returns None (with .error on the watcher lost)
     when X11 global grab is unavailable — callers just proceed."""
-    watcher = GlobalGrabWatcher(session)
+    watcher = GlobalGrabWatcher(session, **kwargs)
     return watcher if watcher.start_watching() else None
+
+
+def start_toggle_watcher(session) -> GlobalGrabWatcher | None:
+    """Ctrl+Shift+O toggle (F7): same shortcut starts/stops the session.
+    Best-effort like start_global_watcher; None when unavailable."""
+    return start_global_watcher(session, keysym=TOGGLE_KEYSYM,
+                                modifiers=TOGGLE_MODIFIERS)
