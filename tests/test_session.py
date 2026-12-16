@@ -892,5 +892,96 @@ class TestSession(unittest.TestCase):
         s.handle_key("Escape"); self.assertTrue(s.handle_key("Escape"))
 
 
+class TestPersistentListening(unittest.TestCase):
+    def _audio_session(self):
+        class AudioProvider:
+            name = "persistent-audio"
+
+            def plan_from_audio(self, chunks, frame, history):
+                return [Action("click", {"x": 7, "y": 8}, "persistent-audio")]
+
+        s, backend = make_session(provider=AudioProvider())
+        return s, backend
+
+    def test_start_stop_listening_sets_level_and_notifies_overlay(self):
+        s, _ = make_session()
+        self.assertFalse(s.listening_active)
+        self.assertIsNone(s.listening_level)
+        s.start_listening()
+        self.assertTrue(s.listening_active)
+        self.assertEqual(s.listening_level, 0.0)
+        self.assertEqual(s.overlay.events[-1],
+                         {"kind": "listening", "level": 0.0})
+        s.stop_listening()
+        self.assertFalse(s.listening_active)
+        self.assertIsNone(s.listening_level)
+        self.assertEqual(s.overlay.events[-1],
+                         {"kind": "listening", "level": None})
+
+    def test_toggle_listening_flips_persistent_state(self):
+        s, _ = make_session()
+        s.toggle_listening()
+        self.assertTrue(s.listening_active)
+        self.assertEqual(s.listening_level, 0.0)
+        s.toggle_listening()
+        self.assertFalse(s.listening_active)
+        self.assertIsNone(s.listening_level)
+
+    def test_audio_step_restores_level_when_persistent(self):
+        s, backend = self._audio_session()
+        s.start_listening()
+        r = s.run_audio_instruction([b"\x01\x02"])
+        self.assertEqual([a.kind for a in backend.executed], ["click"])
+        self.assertIsNone(r.stopped_by)
+        # Persistent: the finally restores the idle listening level
+        # instead of clearing it — the pill must survive the step.
+        self.assertTrue(s.listening_active)
+        self.assertEqual(s.listening_level, 0.0)
+        levels = [e.get("level") for e in s.overlay.events
+                  if e["kind"] == "listening"]
+        self.assertEqual(levels[-1], 0.0)
+        s.stop_listening()
+        self.assertIsNone(s.listening_level)
+
+    def test_audio_step_clears_level_when_not_persistent(self):
+        s, backend = self._audio_session()
+        r = s.run_audio_instruction([b"\x01\x02"])
+        self.assertEqual([a.kind for a in backend.executed], ["click"])
+        self.assertFalse(s.listening_active)
+        self.assertIsNone(s.listening_level)
+        self.assertIsNone([e.get("level") for e in s.overlay.events
+                           if e["kind"] == "listening"][-1])
+
+    def test_stop_clears_persistent_listening(self):
+        s, _ = self._audio_session()
+        s.start_listening()
+        s.stop()
+        self.assertFalse(s.listening_active)
+        self.assertIsNone(s.listening_level)
+        self.assertEqual([e.get("level") for e in s.overlay.events
+                          if e["kind"] == "listening"][-1], None)
+
+    def test_steered_audio_step_keeps_persistent_listening(self):
+        import threading as _threading
+        import time as _time
+
+        class SlowAudioProvider:
+            name = "slow-persistent-audio"
+
+            def plan_from_audio(self, chunks, frame, history):
+                _time.sleep(3.0)
+                return [Action("click", {"x": 7, "y": 8}, "slow")]
+
+        s, backend = make_session(provider=SlowAudioProvider())
+        s.start_listening()
+        _threading.Timer(0.3, s.queue_steer, args=("stop that",)).start()
+        r = s.run_audio_instruction([b"\x01\x02"])
+        self.assertEqual(r.stopped_by, "steered")
+        self.assertEqual(backend.executed, [])
+        # A steer abandons the plan, not the persistent listening state.
+        self.assertTrue(s.listening_active)
+        self.assertEqual(s.listening_level, 0.0)
+
+
 if __name__ == "__main__":
     unittest.main()

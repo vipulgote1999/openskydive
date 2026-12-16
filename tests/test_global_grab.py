@@ -74,5 +74,141 @@ class TestGlobalGrabDegradation(unittest.TestCase):
                 os.environ["DISPLAY"] = saved
 
 
+class ListenStubSession:
+    def __init__(self):
+        self.listening_active = False
+        self.starts = 0
+        self.stops = 0
+
+    def start_listening(self):
+        self.starts += 1
+        self.listening_active = True
+
+    def stop_listening(self):
+        self.stops += 1
+        self.listening_active = False
+
+
+class TestListenToggleStateMachine(unittest.TestCase):
+    def test_toggle_press_on_release_noop_press_off(self):
+        from openskydive.globalkey import ListenToggleStateMachine
+
+        s = ListenStubSession()
+        m = ListenToggleStateMachine(s, mode="toggle")
+        self.assertTrue(m.on_press())
+        self.assertTrue(s.listening_active)
+        self.assertEqual(s.starts, 1)
+        # Release alone must not toggle back off.
+        self.assertTrue(m.on_release())
+        self.assertTrue(s.listening_active)
+        self.assertFalse(m.on_press())
+        self.assertFalse(s.listening_active)
+        self.assertEqual(s.stops, 1)
+        m.on_release()
+        self.assertTrue(m.on_press())
+        self.assertTrue(s.listening_active)
+
+    def test_toggle_repeat_press_ignored_while_down(self):
+        from openskydive.globalkey import ListenToggleStateMachine
+
+        s = ListenStubSession()
+        m = ListenToggleStateMachine(s)  # toggle is the default mode
+        m.on_press()
+        m.on_press()  # auto-repeat: still held, must not flip off
+        m.on_press()
+        self.assertTrue(s.listening_active)
+        self.assertEqual((s.starts, s.stops), (1, 0))
+        m.on_release()
+        m.on_press()
+        self.assertFalse(s.listening_active)
+
+    def test_toggle_follows_session_active_as_source_of_truth(self):
+        from openskydive.globalkey import ListenToggleStateMachine
+
+        s = ListenStubSession()
+        s.listening_active = True  # e.g. started before watcher existed
+        m = ListenToggleStateMachine(s, mode="toggle")
+        self.assertFalse(m.on_press())
+        self.assertFalse(s.listening_active)
+        self.assertEqual(s.stops, 1)
+
+    def test_ptt_press_on_release_off_repeat_ignored(self):
+        from openskydive.globalkey import ListenToggleStateMachine
+
+        s = ListenStubSession()
+        m = ListenToggleStateMachine(s, mode="ptt")
+        # Stray release with no press is ignored.
+        self.assertFalse(m.on_release())
+        self.assertEqual((s.starts, s.stops), (0, 0))
+        self.assertTrue(m.on_press())
+        m.on_press()  # auto-repeat while held: ignored
+        m.on_press()
+        self.assertTrue(s.listening_active)
+        self.assertEqual((s.starts, s.stops), (1, 0))
+        self.assertFalse(m.on_release())
+        self.assertFalse(s.listening_active)
+        # Second stray release does not stop again.
+        self.assertFalse(m.on_release())
+        self.assertEqual(s.stops, 1)
+
+    def test_bad_mode_rejected(self):
+        from openskydive.globalkey import ListenToggleStateMachine
+
+        with self.assertRaises(ValueError):
+            ListenToggleStateMachine(ListenStubSession(), mode="hold")
+
+    def test_callbacks_without_session(self):
+        from openskydive.globalkey import ListenToggleStateMachine
+
+        calls = []
+        m = ListenToggleStateMachine(
+            mode="ptt",
+            on_start=lambda: calls.append("on"),
+            on_stop=lambda: calls.append("off"))
+        m.on_press(); m.on_press(); m.on_release()
+        self.assertEqual(calls, ["on", "off"])
+        self.assertFalse(m.active)
+
+
+class TestListenWatcher(unittest.TestCase):
+    def test_ctrl_space_constants(self):
+        from openskydive.globalkey import LISTEN_KEYSYM, LISTEN_MODIFIERS
+
+        self.assertEqual(LISTEN_KEYSYM, 0x20)   # XK_space
+        self.assertEqual(LISTEN_MODIFIERS, 1 << 2)  # ControlMask
+
+    def test_listen_watcher_routes_press_and_release_to_machine(self):
+        from openskydive.globalkey import (
+            GRAB_MODE_ASYNC, LISTEN_KEYSYM, LISTEN_MODIFIERS,
+            GlobalGrabWatcher, ListenToggleStateMachine,
+        )
+
+        s = ListenStubSession()
+        m = ListenToggleStateMachine(s, mode="ptt")
+        w = GlobalGrabWatcher(
+            s, keysym=LISTEN_KEYSYM, modifiers=LISTEN_MODIFIERS,
+            on_press=m.on_press, on_release=m.on_release,
+            grab_mode=GRAB_MODE_ASYNC, state_machine=m)
+        self.assertEqual(w.grab_mode, GRAB_MODE_ASYNC)
+        w._on_press()
+        self.assertTrue(s.listening_active)
+        w._on_release()
+        self.assertFalse(s.listening_active)
+        # Existing Escape/toggle watchers keep the proven Sync grab.
+        self.assertEqual(GlobalGrabWatcher(s).grab_mode, 1)
+
+    def test_start_listen_watcher_degrades_without_display(self):
+        from openskydive.globalkey import start_listen_watcher
+
+        saved = os.environ.pop("DISPLAY", None)
+        try:
+            self.assertIsNone(start_listen_watcher(ListenStubSession()))
+            self.assertIsNone(
+                start_listen_watcher(ListenStubSession(), mode="ptt"))
+        finally:
+            if saved is not None:
+                os.environ["DISPLAY"] = saved
+
+
 if __name__ == "__main__":
     unittest.main()

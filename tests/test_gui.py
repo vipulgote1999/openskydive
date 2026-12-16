@@ -93,7 +93,8 @@ class TestRunGuiHosting(unittest.TestCase):
 
 
 class TestPollStatusListening(unittest.TestCase):
-    def _window(self, *, running, was_running, listening, last_result=None):
+    def _window(self, *, running, was_running, listening, last_result=None,
+                listening_active=False):
         from types import SimpleNamespace
 
         from openskydive.gui import ControlWindow
@@ -103,7 +104,8 @@ class TestPollStatusListening(unittest.TestCase):
         win._was_listening = False
         win.controller = SimpleNamespace(
             running=running, last_result=last_result,
-            session=SimpleNamespace(listening_level=listening))
+            session=SimpleNamespace(listening_level=listening,
+                                    listening_active=listening_active))
         win.root = SimpleNamespace(
             after=lambda ms, fn: setattr(win, "_rescheduled", (ms, fn)))
         win._rescheduled = None
@@ -142,6 +144,22 @@ class TestPollStatusListening(unittest.TestCase):
         win._was_listening = True
         win._poll_status()
         self.assertEqual(win._status_kwargs["text"], "● Ready")
+
+    def test_finished_run_keeps_listening_when_persistent(self):
+        # Persistent listening (session.listening_active) outlives a
+        # finished run: the panel stays on Listening… and keeps
+        # polling instead of settling on the Done summary.
+        from types import SimpleNamespace
+
+        win = self._window(
+            running=False, was_running=True, listening=0.0,
+            listening_active=True,
+            last_result=SimpleNamespace(executed=["click"]))
+        win._poll_status()
+        self.assertEqual(win._status_kwargs["text"], "● Listening…")
+        self.assertEqual(win._status_kwargs["fg"], "#FBBF24")
+        self.assertFalse(win._was_running)
+        self.assertIsNotNone(win._rescheduled)
 
 
 class TestParseSpeed(unittest.TestCase):
@@ -259,7 +277,8 @@ class TestMakeFloatingWidget(unittest.TestCase):
 
 
 class TestPollStatusWidgetDrive(unittest.TestCase):
-    def _window(self, *, running, was_running, listening, last_result=None):
+    def _window(self, *, running, was_running, listening, last_result=None,
+                listening_active=False):
         from types import SimpleNamespace
 
         from openskydive.gui import ControlWindow
@@ -270,7 +289,8 @@ class TestPollStatusWidgetDrive(unittest.TestCase):
         win._status_text = "● Ready"
         win.controller = SimpleNamespace(
             running=running, last_result=last_result,
-            session=SimpleNamespace(listening_level=listening))
+            session=SimpleNamespace(listening_level=listening,
+                                    listening_active=listening_active))
         win.root = SimpleNamespace(
             after=lambda ms, fn: setattr(win, "_rescheduled", (ms, fn)),
             destroy=lambda: setattr(win, "_destroyed", True))
@@ -313,6 +333,17 @@ class TestPollStatusWidgetDrive(unittest.TestCase):
         self.assertEqual(win._widget.text, "● Done (1 executed)")
         self.assertFalse(win._widget.busy)
         self.assertIsNone(win._widget.level)
+
+    def test_finished_run_keeps_widget_listening_when_persistent(self):
+        from types import SimpleNamespace
+
+        win = self._window(running=False, was_running=True, listening=0.0,
+                           listening_active=True,
+                           last_result=SimpleNamespace(executed=["click"]))
+        win._poll_status()
+        self.assertEqual(win._widget.text, "● Listening…")
+        self.assertEqual(win._widget.level, 0.0)
+        self.assertIsNotNone(win._rescheduled)
 
     def test_poll_without_widget_is_safe(self):
         # __new__-built windows (and embedded mode) have no widget:
@@ -394,6 +425,49 @@ class TestTkOverlayWidgetDrive(unittest.TestCase):
         ov.close()
         self.assertTrue(stub.closed)
         self.assertTrue(ov._root_destroyed)
+
+    def test_pump_does_not_expire_widget_while_listening(self):
+        import time
+
+        ov = self._overlay()
+        ov.set_listening(0.0)
+        # Expire the show_text/annotate busy pulse long ago: while a
+        # listening level is present, pump must keep the widget on
+        # Listening/busy instead of letting the pulse lapse.
+        ov._widget_busy_until = time.monotonic() - 10
+        ov.pump()
+        self.assertEqual(ov._widget.text, "Listening")
+        self.assertEqual(ov._widget.level, 0.0)
+        self.assertTrue(ov._widget.busy)
+        self.assertFalse(ov._widget.closed)
+
+    def test_show_text_while_listening_keeps_widget_listening(self):
+        ov = self._overlay()
+        ov.set_listening(0.0)
+        ov.show_text("caption busy")
+        self.assertEqual(ov._widget.text, "Listening")
+        self.assertEqual(ov._widget.level, 0.0)
+        self.assertTrue(ov._widget.busy)
+
+    def test_clear_annotations_keeps_listening_widget(self):
+        ov = self._overlay()
+        ov.set_listening(0.0)
+        ov.clear_annotations()
+        self.assertEqual(ov._widget.text, "Listening")
+        self.assertEqual(ov._widget.level, 0.0)
+        self.assertFalse(ov._widget.closed)
+
+    def test_set_listening_none_clears_widget_after_expiry(self):
+        import time
+
+        ov = self._overlay()
+        ov.set_listening(0.5)
+        ov.set_listening(None)
+        ov._widget_busy_until = time.monotonic() - 10
+        ov.pump()
+        self.assertIsNone(ov._widget.level)
+        self.assertEqual(ov._widget.text, "caption text")
+        self.assertFalse(ov._widget.busy)
 
 
 if __name__ == "__main__":

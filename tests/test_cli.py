@@ -230,5 +230,142 @@ class TestCli(unittest.TestCase):
                 os.environ["OPENAI_API_KEY"] = saved
 
 
+class _FakeListenWatcher:
+    def __init__(self):
+        self.stopped = False
+
+    def stop_watching(self):
+        self.stopped = True
+
+
+class _FakeAudioSession:
+    """Session stand-in for the voice-audio-stream loop helper."""
+    def __init__(self):
+        self.listening_active = False
+        self.listening_level = None
+        self.sent = []
+        self.stop_after = None  # stop listening after N sent segments
+
+    def _set_listening(self, level):
+        self.listening_level = level
+
+    def start_listening(self):
+        self.listening_active = True
+        self._set_listening(0.0)
+
+    def stop_listening(self):
+        self.listening_active = False
+        self._set_listening(None)
+
+    def run_audio_instruction(self, seg):
+        from types import SimpleNamespace
+        self.sent.append(seg)
+        if self.stop_after is not None and len(self.sent) >= self.stop_after:
+            self.stop_listening()
+        return SimpleNamespace(executed=[], stopped_by=None)
+
+
+class _FakeChunkSource:
+    def __init__(self, chunks):
+        self._chunks = list(chunks)
+        self.closed = False
+
+    def chunks(self):
+        return iter(self._chunks)
+
+    def close(self):
+        self.closed = True
+
+
+def _loud_chunk(nbytes):
+    return b"\x00\x40" * (nbytes // 2)  # s16 samples well above silence
+
+
+class TestListenShortcutCli(unittest.TestCase):
+    def test_listen_shortcut_flag_accepted(self):
+        code, out, _ = run(["--listen-shortcut", "--display-backend", "synthetic",
+                            "--backend", "mock",
+                            "--instruction", "click at 42,77"])
+        self.assertEqual(code, 0)
+        self.assertIn("executed click", out)
+
+    def test_listen_ptt_flag_accepted(self):
+        code, out, _ = run(["--listen-ptt", "--display-backend", "synthetic",
+                            "--backend", "mock",
+                            "--instruction", "click at 42,77"])
+        self.assertEqual(code, 0)
+        self.assertIn("executed click", out)
+
+    def test_run_instruction_starts_and_stops_listen_watcher(self):
+        import openskydive.cli as cli
+        from types import SimpleNamespace
+
+        class FakeSession:
+            steer_inbox = None
+
+            def run_instruction(self, text, input_mode="text"):
+                return SimpleNamespace(executed=[])
+
+        fake = _FakeListenWatcher()
+        with patch.object(cli, "start_listen_watcher",
+                          return_value=fake) as start, \
+             patch.object(cli, "start_global_watcher", return_value=None), \
+             patch.object(cli, "start_toggle_watcher", return_value=None):
+            cli._run_instruction(FakeSession(), "click", "text",
+                                 global_esc=False, listen_shortcut=True)
+            self.assertEqual(start.call_args.kwargs.get("mode"), "toggle")
+            self.assertTrue(fake.stopped)
+            fake2 = _FakeListenWatcher()
+            start.return_value = fake2
+            cli._run_instruction(FakeSession(), "click", "text",
+                                 global_esc=False, listen_ptt=True)
+            self.assertEqual(start.call_args.kwargs.get("mode"), "ptt")
+            self.assertTrue(fake2.stopped)
+
+    def test_voice_audio_stream_drops_segments_while_inactive(self):
+        import openskydive.cli as cli
+
+        s = _FakeAudioSession()
+        src = _FakeChunkSource([_loud_chunk(100), _loud_chunk(100)])
+        with patch.object(cli, "start_listen_watcher",
+                          return_value=_FakeListenWatcher()):
+            results = cli._run_voice_audio_stream(
+                s, src, 100, listen_shortcut=True)
+        self.assertEqual(results, [])
+        self.assertEqual(s.sent, [])
+        # Taps are gated too: the pill must not light while toggled off.
+        self.assertIsNone(s.listening_level)
+
+    def test_voice_audio_stream_sends_while_active_and_drops_after_off(self):
+        import openskydive.cli as cli
+
+        s = _FakeAudioSession()
+        s.start_listening()
+        s.stop_after = 1  # watcher toggles off during the first step
+        src = _FakeChunkSource([_loud_chunk(100)] * 3)
+        with patch.object(cli, "start_listen_watcher",
+                          return_value=_FakeListenWatcher()) as start:
+            results = cli._run_voice_audio_stream(
+                s, src, 100, listen_shortcut=True)
+        self.assertEqual(start.call_args.kwargs.get("mode"), "toggle")
+        self.assertEqual(len(s.sent), 1)
+        self.assertEqual(len(results), 1)
+        self.assertFalse(s.listening_active)
+        self.assertIsNone(s.listening_level)
+
+    def test_voice_audio_stream_legacy_mode_sends_all_segments(self):
+        # No shortcut flags: legacy behaviour (every segment sent),
+        # with listening held active for the loop duration.
+        import openskydive.cli as cli
+
+        s = _FakeAudioSession()
+        src = _FakeChunkSource([_loud_chunk(100)] * 2)
+        results = cli._run_voice_audio_stream(s, src, 100)
+        self.assertEqual(len(s.sent), 2)
+        self.assertEqual(len(results), 2)
+        self.assertFalse(s.listening_active)  # cleaned up at loop end
+        self.assertIsNone(s.listening_level)
+
+
 if __name__ == "__main__":
     unittest.main()

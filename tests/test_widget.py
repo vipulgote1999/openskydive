@@ -251,6 +251,21 @@ class TestWidgetBars(unittest.TestCase):
         self.assertTrue(any(h > 2 for h in _bar_heights(w)))
         self.assertEqual(w.canvas.items[w._dot][2].get("fill"), "#FBBF24")
 
+    def test_listening_zero_level_uses_idle_floor(self):
+        # Persistent listening with level 0.0 (between audio steps)
+        # must still animate: effective level floors at ~0.15.
+        for phase in range(10):
+            self.assertEqual(bar_heights(phase, level=0.0),
+                             bar_heights(phase, level=0.15),
+                             f"phase {phase}")
+        tk, root = make_fake_tk()
+        w = FloatingStatusWidget(root, tk=tk)
+        w.set_status("Listening", level=0.0)
+        for _ in range(8):
+            w.tick()
+            self.assertTrue(any(h > 2 for h in _bar_heights(w)))
+        self.assertEqual(w.level, 0.0)  # stored level untouched by floor
+
     def test_set_status_updates_text_item(self):
         tk, root = make_fake_tk()
         w = FloatingStatusWidget(root, tk=tk)
