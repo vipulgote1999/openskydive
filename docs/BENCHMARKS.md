@@ -738,3 +738,7 @@ OpenSkydive fallback-session benchmark (fallback-session)
 PASS fallback-session-loop: elapsed=0.223s step_median=97.29ms frames=3 executed=['move x=160 y=100', 'click x=160 y=100']
 ALL PASS: True
 ```
+
+## Loop 69 release 0.2.0 verification (recorded)
+
+Clean clone: full suite OK (skipped=25 live-gated), --demo DEMO OK, pip --target entrypoint DEMO OK (__version__ 0.2.0), secrets grep clean. Tag v0.2.0 pushed; GitHub release published.
