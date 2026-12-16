@@ -137,6 +137,10 @@ class AgentSession:
                                        poll=self._steer_pending)
         self.history: list[str] = []
         self.events: list[Event] = []
+        # Optional UI hook invoked with every Event as it is recorded
+        # (live web UI / status consumers). Exceptions never disturb
+        # the agent loop.
+        self.event_listener = None
         self._stop = threading.Event()
         self._resume = threading.Event()
         self._resume.set()
@@ -273,6 +277,12 @@ class AgentSession:
                    dict(action.args) if action else None)
         result.events.append(ev)
         self.events.append(ev)
+        listener = getattr(self, "event_listener", None)
+        if callable(listener):
+            try:
+                listener(ev)
+            except Exception:
+                pass
         return ev
 
     def _safe_pointer(self):
