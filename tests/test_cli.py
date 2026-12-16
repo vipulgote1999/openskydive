@@ -14,6 +14,18 @@ def run(argv):
 
 
 class TestCli(unittest.TestCase):
+    def test_desktop_entry_file_is_launchable(self):
+        # Entry-point parity (F7/launch): the repo ships a .desktop
+        # launcher so the app can be started from a desktop menu/icon,
+        # the Linux analogue of Skydive's sidebar/Dock entry points.
+        import pathlib
+        path = pathlib.Path(__file__).resolve().parent.parent / "openskydive.desktop"
+        text = path.read_text()
+        self.assertIn("[Desktop Entry]", text)
+        self.assertIn("Name=OpenSkydive", text)
+        self.assertIn("Exec=openskydive", text)
+        self.assertIn("Terminal=true", text)
+
     def test_demo_exit_zero(self):
         code, out, _ = run(["--demo"])
         self.assertEqual(code, 0)
@@ -24,6 +36,22 @@ class TestCli(unittest.TestCase):
                             "--instruction", "click at 42,77"])
         self.assertEqual(code, 0)
         self.assertIn("executed click", out)
+
+    def test_tier_fastest_notice_and_fps_preset(self):
+        from openskydive.cli import TIERS
+        self.assertGreater(TIERS["fastest"]["fps"], TIERS["default"]["fps"])
+        code, out, _ = run(["--display-backend", "synthetic", "--backend", "mock",
+                            "--tier", "fastest", "--instruction", "click at 42,77"])
+        self.assertEqual(code, 0)
+        self.assertIn("(tier: fastest", out)
+        self.assertIn("executed click", out)
+
+    def test_usage_limit_flag_stops_instruction(self):
+        code, out, _ = run(["--display-backend", "synthetic", "--backend", "mock",
+                            "--usage-limit-s", "0.001",
+                            "--instruction", "click at 42,77"])
+        self.assertEqual(code, 0)
+        self.assertIn("stopped_by=usage-limit", out)
 
     def test_x11_without_display_is_clear_error(self):
         import os
