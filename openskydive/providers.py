@@ -1343,6 +1343,33 @@ def _d1_choice_label(answer) -> str | None:
     return None
 
 
+def _d1_answers_root(answers) -> dict:
+    root = answers.get("answers", answers) if isinstance(answers, dict) else {}
+    return root if isinstance(root, dict) else {}
+
+
+def _d1_grid_rc(root: dict):
+    """(row, col) indices of the region choice, or None."""
+    label = _d1_choice_label(root.get("region"))
+    if not label:
+        return None
+    parts = str(label).strip().lower().replace("_", "-").split("-")
+    if len(parts) != 2:
+        return None
+    if parts[0] not in _D1_GRID_ROWS or parts[1] not in _D1_GRID_COLS:
+        return None
+    return (_D1_GRID_ROWS.index(parts[0]), _D1_GRID_COLS.index(parts[1]))
+
+
+def _d1_gated(root: dict) -> bool:
+    """True when done/present gates say stop (see _actions_from_answers)."""
+    done_p = _d1_noul_prob(root.get("done"))
+    if done_p is not None and done_p > 0.5:
+        return True
+    present_p = _d1_noul_prob(root.get("present"))
+    return present_p is not None and present_p < 0.5
+
+
 def _d1_noul_prob(answer) -> float | None:
     """Extract a yes-probability from a noul answer (tolerant shapes)."""
     if isinstance(answer, (int, float)) and not isinstance(answer, bool):
@@ -1399,7 +1426,15 @@ class D1OmniProvider:
     name = "d1-omni"
 
     def __init__(self, url: str | None = None, transport=None,
-                 timeout: float | None = None, max_width: int = 960):
+                 timeout: float | None = None, max_width: int = 960,
+                 zoom: bool | None = None):
+        # zoom: two-stage grounding — after the coarse 3x3 choice, a
+        # second pass over the cropped cell's own 3x3 sub-grid
+        # refines the click to ~1/9 screen (costs one extra pass,
+        # ~0.35s total warm). Opt-in; env OPENSKYDIVE_D1_ZOOM=1.
+        if zoom is None:
+            zoom = os.environ.get("OPENSKYDIVE_D1_ZOOM") == "1"
+        self.zoom = bool(zoom)
         self.url = url or os.environ.get(
             "OPENSKYDIVE_D1_URL", "http://127.0.0.1:18080/v1/systemone")
         if timeout is None:
@@ -1481,35 +1516,85 @@ class D1OmniProvider:
             payload["files"] = [
                 f"data:audio/wav;base64,{base64.b64encode(audio_wav).decode()}"]
         answers = (self.transport or self._http_transport)(payload)
+        if self.zoom and frame is not None and images is not None:
+            refined = self._zoom_refine(
+                answers, payload, png, frame, scale)
+            if refined is not None:
+                return refined
         return self._actions_from_answers(answers, frame, sent_w, sent_h, scale)
+
+    def _zoom_refine(self, answers, payload: dict, png: bytes,
+                     frame: Frame, scale: float) -> list[Action] | None:
+        """Second pass over the cropped coarse cell: the model
+        picks a 3x3 sub-cell inside the crop; map it back to the
+        coarse cell's sub-region. Any failure/gate -> None (caller
+        falls back to the coarse click). Audio is not re-sent:
+        the target region is already decided."""
+        root = _d1_answers_root(answers)
+        if _d1_gated(root):
+            return None
+        rc = _d1_grid_rc(root)
+        if rc is None:
+            return None
+        r, c = rc
+        try:
+            import io as _io
+            from PIL import Image
+            with Image.open(_io.BytesIO(png)) as img:
+                w, h = img.size
+                x0, x1 = c * w // 3, (c + 1) * w // 3
+                y0, y1 = r * h // 3, (r + 1) * h // 3
+                crop = img.crop((x0, y0, x1, y1))
+                buf = _io.BytesIO()
+                crop.save(buf, format="PNG")
+                crop_png = buf.getvalue()
+        except Exception:
+            return None
+        import copy as _copy
+        payload2 = _copy.deepcopy(payload)
+        payload2.pop("files", None)
+        payload2["images"] = [
+            f"data:image/png;base64,{base64.b64encode(crop_png).decode()}"]
+        payload2["questions"]["region"]["instructions"] = (
+            "In which cell of a 3x3 grid of the shown crop is the "
+            "needed element?")
+        try:
+            answers2 = (self.transport or self._http_transport)(payload2)
+        except Exception:
+            return None
+        root2 = _d1_answers_root(answers2)
+        if _d1_gated(root2):
+            return None
+        rc2 = _d1_grid_rc(root2)
+        if rc2 is None:
+            return None
+        sr, sc = rc2
+        cell_w, cell_h = x1 - x0, y1 - y0
+        cx_sent = x0 + (sc * cell_w // 3 + (sc + 1) * cell_w // 3) // 2
+        cy_sent = y0 + (sr * cell_h // 3 + (sr + 1) * cell_h // 3) // 2
+        cx = int(round(cx_sent * scale))
+        cy = int(round(cy_sent * scale))
+        if frame.width:
+            cx = min(max(cx, 0), frame.width - 1)
+        if frame.height:
+            cy = min(max(cy, 0), frame.height - 1)
+        return [Action("click", {"x": cx, "y": cy}, self.name)]
 
     def _actions_from_answers(self, answers, frame: Frame | None,
                               sent_w: int, sent_h: int,
                               scale: float) -> list[Action]:
-        root = answers.get("answers", answers) if isinstance(answers, dict) else {}
-        if not isinstance(root, dict):
-            root = {}
-        done_p = _d1_noul_prob(root.get("done"))
-        if done_p is not None and done_p > 0.5:
-            return []
+        root = _d1_answers_root(answers)
         # Measured on the live quantized server: the composite `done`
         # question alone is unreliable for a consumed/absent target,
         # while `present` detects absence cleanly (0.10 vs ~0.9 when
         # visible) — gate on it too so the loop actually stops.
-        present_p = _d1_noul_prob(root.get("present"))
-        if present_p is not None and present_p < 0.5:
+        if _d1_gated(root):
             return []
-        label = _d1_choice_label(root.get("region"))
-        row = col = None
-        if label:
-            parts = str(label).strip().lower().replace("_", "-").split("-")
-            if len(parts) == 2 and parts[0] in _D1_GRID_ROWS and parts[1] in _D1_GRID_COLS:
-                row, col = parts
-        if row is None or frame is None or not sent_w or not sent_h:
+        rc = _d1_grid_rc(root)
+        if rc is None or frame is None or not sent_w or not sent_h:
             cx, cy = _centre(frame) if frame is not None else (640, 400)
             return [Action("click", {"x": cx, "y": cy}, self.name)]
-        r = _D1_GRID_ROWS.index(row)
-        c = _D1_GRID_COLS.index(col)
+        r, c = rc
         cx_sent = (c * sent_w // 3 + (c + 1) * sent_w // 3) // 2
         cy_sent = (r * sent_h // 3 + (r + 1) * sent_h // 3) // 2
         cx = int(round(cx_sent * scale))
