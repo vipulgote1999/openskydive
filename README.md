@@ -139,6 +139,7 @@ or retained by OpenSkydive.
 
 ```bash
 make benchmark   # local task+latency suite (synthetic/mock + fixture-server HTTP latency; recorded in docs/BENCHMARKS.md)
+python3 scripts/benchmark.py --reaction   # dot-reaction harness vs the eval-video 278/178 ms targets (local pipeline only)
 python3 scripts/benchmark.py --live   # real X11 desktop tasks (DISPLAY + xdotool/scrot/xterm)
 python3 scripts/benchmark.py --live-wayland   # real Wayland tasks (sway + grim/wtype/foot)
 python3 scripts/replay_events.py <events.jsonl>   # deterministic replay incl. denied/blocked (+args) comparison (synthetic/mock)
