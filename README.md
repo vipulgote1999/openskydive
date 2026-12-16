@@ -14,6 +14,133 @@ ledger). Python ≥3.10, **standard library only** — builds from a clean
 clone anywhere, nothing to pre-download.
 
 ![OpenSkydive](assets/hero.png)
+*Illustration (generated art). Real captures and measured results below.*
+
+## What we're building — and why
+
+Skydive's pitch is a new layer between you and the computer: instead of
+learning every app's menus, you *tell* the machine what you want (by
+voice or text) and watch it perceive the screen, move, click, type and
+navigates apps in real time — with on-screen annotations showing what it
+is doing, and you able to interrupt at any moment.
+
+OpenSkydive asks: **what does that experience look like on Linux, built
+in the open?** Concretely:
+
+- **Parity target, honestly tracked.** [`SPEC.md`](SPEC.md) distils
+  OpenAI's public page into behaviours F1–F17 (continuous live feed,
+  voice+text instruction, start-while-you-talk, real-time action,
+  overlay annotation, speed tiers, privacy, …) and records each one's
+  OpenSkydive status as *done / partial / not-done* with measured
+  evidence (E-ledger). Unknowns stay unknown (E5); vendor speed numbers
+  (17–26×, OSWorld) are recorded as *their* claims, never ours (E6).
+- **Linux-first, security-respecting.** X11 capture in-process via
+  libX11, Wayland via `grim`/portal + virtual input — never bypassing
+  Wayland compositor security, never silently falling through
+  Wayland→X11. Input is argv-only (no shell), text goes via stdin.
+- **User always wins.** Grab the mouse and the agent pauses; Esc Esc,
+  the on-screen stop button, or the session toggle stops it instantly;
+  steering mid-task (even mid-plan, mid-action) redirects or abandons
+  work. Risky actions (send/delete) are denied by default.
+- **Private by default.** Screen frames and mic audio are never written
+  to disk unless you explicitly opt in (`--retain-frames`); nothing is
+  uploaded except to a model endpoint *you* configure.
+- **Model-agnostic loop.** The perceive→plan→guard→act loop is the
+  product; the planner is swappable — offline mock for demos/tests,
+  any OpenAI-compatible LLM, local Dexter-1 VLA, a d1-Omni pilot, or
+  hybrids that combine one LLM plan with per-step local grounding.
+- **Standard library only.** A clean clone runs anywhere with nothing
+  to pre-download, install, or GPU-provision (real model servers are
+  optional opt-ins).
+
+## See it work
+
+### Control window (`--gui`)
+
+![OpenSkydive control window](assets/screenshot-gui.png)
+*The real `--gui` floating panel — instruction entry, Run/Stop, cursor
+speed, live status — captured live on Xvfb (1280×800, cropped to the
+panel). The backing session in this capture is synthetic/mock.*
+
+### On-screen annotation overlay
+
+![Tk overlay annotating a target](assets/screenshot-overlay.png)
+*The Tk overlay circling a target (“Save”) with a caption and the stop
+button, over a real xclock window — captured live on Xvfb. On X11 the
+overlay is XShape-transparent: the desktop shows through everywhere
+except the drawn ring, text glyphs and button, and clicks pass through
+outside them (live-proven, see SPEC F5).*
+
+### Headless demo (real terminal output)
+
+```text
+$ python3 -m openskydive --demo
+OpenSkydive demo — headless synthetic desktop, mock provider, no API key.
+[text] open editor, circle the save button and type hello
+  perceived — frame seq=0 source=synthetic
+  executed open_app app='editor' — risk=0
+  perceived — frame seq=1 source=synthetic
+  overlay annotate label='here' radius=28 x=160 y=100
+  perceived — frame seq=2 source=synthetic
+  executed type text='hello\n' — risk=0 ml=0.00
+  perceived — frame seq=3 source=synthetic
+  planner-done — planner returned no further actions
+  => planned=3 executed=3 blocked=0 denied=0 stopped_by=- frames=4/4
+DEMO OK
+```
+
+The full demo also exercises a voice-mode instruction, an unconfirmed
+risky `send_message` being denied, a simulated user takeover pausing the
+agent, and the Esc-Esc stop detector — all headless, no API key, no
+display.
+
+## Measured live results (this host)
+
+Local measurements on the development host (RTX 3050 6 GB, 2026-12-16),
+recorded in [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md) and
+[`SPEC.md`](SPEC.md). These are *this implementation's* numbers — not
+OSWorld, not Skydive, not vendor claims:
+
+| What | Measured result |
+|---|---|
+| Dexter-1 0.8B local VLA (`--backend dexter`) | ~300 ms/model call, ~2.3 GB VRAM on the RTX 3050; a real 1920×1080 frame produced an exact centre click plan (`docs/DEXTER.md`) |
+| d1-Omni-2B pilot, quantized GGUF (`--backend d1-omni`) | Warm medians: text 35 ms / image 164 ms / audio 46 ms; real-desktop clicks ~0.3 s/step, native audio path 0.22 s (`docs/D1-OMNI.md`) |
+| Planned hybrid (`--backend planned`) | 1 LLM call per task; the LLM plans once and Dexter re-grounds every pointer step live — open/circle/type completed in 54 s |
+| LibreOffice Calc, real desktop | Data entered exactly; the verified save-dialog flow (detect → type filename → Alt+S → Enter → click → Tab+Space) completed the save — `scores.ods` created and content-checked |
+| Excalidraw diagram, real desktop | A transformer-encoder diagram drawn via keyboard shortcuts and screenshot-verified after fixing sent-image coordinate space |
+| Scored harness (`--scored`) | 6/6 local mock/fixture tasks pass exact ordered-sequence criteria; the same tasks live against a hosted LLM scored 0/7 exact (wander/repeat-limit instead of stopping) — recorded honestly, not hidden |
+| Dot-reaction harness (`--reaction`) | Local perceive→plan→act median ~51 ms at cursor speed 1.0 (~6 ms at speed 10) vs the eval-video 4656/278/178 ms targets — pipeline shape only |
+
+## How it works
+
+```text
+   ┌──────────────┐  frames      ┌────────────────────┐  instruction   ┌───────────────┐
+   │ frame sources │ ───────────▶ │ AgentSession loop  │ ◀───────────── │ you: text/voice│
+   │ synthetic ·   │  latest-only │ perceive → plan →  │   REPL · GUI · │ steering lines │
+   │ X11 · Wayland │  buffer      │ guard → act →      │   GUI panel    └───────────────┘
+   │ portal        │              │ re-perceive        │
+   └──────────────┘              └─────────┬──────────┘
+                                           │ actions (risk-scored)
+        ┌──────────────────────────────────▼──────────────────────────────────┐
+        │ providers (planners): mock · openai-compatible · dexter · d1-omni · │
+        │ hybrid · planned · fallback · realtime-audio                       │
+        └────────────────────────────────────────────────────────────────────┘
+   actions ─▶ safety guard (block / deny-pending-review / confirm)
+           ─▶ input backends (synthetic · xdotool X11 · Wayland tools)
+   side channels: overlay annotations+captions · spoken announcements ·
+                  event log (--events-json) · deterministic replay
+```
+
+A producer thread streams frames continuously into a latest-only buffer.
+Each step takes the newest frame(s), asks the provider for actions
+(chat providers receive a *sequence* of recent frames with timestamps
+via `plan_stream`; Dexter receives newest + 200 ms-earlier frames), runs
+every action past the safety guard, executes it, then waits for a newer
+frame before re-planning. Steering, stop, and user takeover preempt
+between steps, during execution pacing, and — with interruptible plans
+(the default) — even while a slow plan is still in flight. Every
+executed action lands in the event log with its risk score, ready for
+`--events-json` export or deterministic replay.
 
 ## Try it (no API key, no display needed)
 
@@ -36,6 +163,14 @@ python3 -m openskydive --instruction "open editor, circle the save button and ty
 # With your own OpenAI-compatible model endpoint:
 OPENAI_API_KEY=... OPENAI_MODEL=... \
   python3 -m openskydive --backend openai-compatible --instruction "click Apply"
+
+# Planned hybrid: LLM plans the task once, Dexter grounds pointer steps live
+# (needs the upstream Dexter server — see docs/DEXTER.md):
+python3 -m openskydive --backend planned --instruction "click the center of the screen"
+
+# d1-Omni pilot server (local quantized model — see docs/D1-OMNI.md):
+OPENSKYDIVE_D1_URL=http://127.0.0.1:8000/v1/systemone \
+  python3 -m openskydive --backend d1-omni --instruction "click the center of the screen"
 
 # Interactive REPL (also: /voice /speed 2 /stop /resume /quit; lines typed while running steer the task):
 python3 -m openskydive
@@ -60,9 +195,12 @@ X11 → synthetic and tells you which it chose.
 | `wayland` | Capture via `grim` (wlroots; `OPENSKYDIVE_WAYLAND_OUTPUT` selects the output) or xdg-desktop-portal; input via `ydotool`/`wtype`/built-in wlvirtual+wlpointer (pure-Python virtual keyboard+pointer, multi-output aware) **only where the compositor permits** — never bypasses Wayland security, never falls through to X11 |
 | provider `mock` | Deterministic keyword planner (default/demo) |
 | provider `openai-compatible` | Any OpenAI-compatible `/chat/completions` endpoint, your key in `OPENAI_API_KEY` |
-| provider `realtime-audio` | Experimental realtime-audio adapter (audio chunks → function-call actions; needs `websockets` + API key + `OPENSKYDIVE_REALTIME_URL`, fake-transport proven incl. audio session steps, chunk-source streaming + `--voice-audio-stream` CLI) |
-| provider `fallback` | Tries configured real backends in order (OpenAI-compatible/Dexter), then mock — a failing backend never kills the step |
 | provider `dexter` | Steelman Labs **Dexter-1 0.8B** (Apache-2.0) VLA manipulator server, spoken via its real binary `vla_protocol` — see [`docs/DEXTER.md`](docs/DEXTER.md); weights (4.4 GB) are never bundled, serve them with the upstream server (`pip install openskydive[dexter]` for the client deps) |
+| provider `hybrid` | Dexter-first realtime routing: local VLA gestures execute immediately while semantic steps (typing, opening apps) go to a chat LLM; a failing leg degrades to the other instead of killing the step |
+| provider `planned` | The chat LLM plans the complete task **once**; Dexter re-grounds each pointer step on the fresh frame live, type/open/annotate steps pass through as planned — one LLM call per task (live-verified) |
+| provider `d1-omni` | LiquidAI **d1-Omni-2B** single-pass decision model (text+image+audio in → typed answers/boxes out) via a local quantized-GGUF server at `OPENSKYDIVE_D1_URL`; the current integration clicks a 3×3 grid — see [`docs/D1-OMNI.md`](docs/D1-OMNI.md) |
+| provider `fallback` | Tries configured real backends in order (OpenAI-compatible/Dexter/d1-omni when set), then mock — a failing backend never kills the step |
+| provider `realtime-audio` | Experimental realtime-audio adapter (audio chunks → function-call actions; needs `websockets` + API key + `OPENSKYDIVE_REALTIME_URL`, fake-transport proven incl. audio session steps, chunk-source streaming + `--voice-audio-stream` CLI) |
 
 Voice: set `OPENSKYDIVE_STT_CMD` to your speech-to-text command
 (e.g. whisper.cpp) and use `--voice` or `/voice` (or `--voice-stream` with
@@ -104,31 +242,59 @@ or retained by OpenSkydive.
 
 ## Honest gaps (see SPEC.md for the full matrix)
 
-- Realtime audio-token streaming and speculative “starts while you are
-  still talking” behaviour: **not implemented** (provider-dependent).
-  The frame feed is continuous locally, and OpenAI-compatible planning
-  sends the recent frame *sequence* with timestamps per request
-  (`plan_stream`); it is not token-level live video into the model
-  while an action executes.
-- No ChatGPT-style in-app entry point: launch is the `openskydive`
+- **Live video into the model** is partial: the local frame feed is
+  continuous, and `plan_stream` sends the recent frame *sequence* with
+  timestamps per request, but it is not token-level live video into the
+  model while an action executes. Realtime audio-token streaming and
+  speculative “starts while you are still talking” behaviour beyond
+  verb+object partials are also not implemented (provider-dependent).
+- **No ChatGPT-style in-app entry point**: launch is the `openskydive`
   command / `openskydive.desktop` icon, and the global toggle shortcut
   (`--toggle-shortcut`, Ctrl+Shift+O) is X11-only.
-- Live Dexter-1 inference: verified 2026-12-16 on this host (RTX 3050
-  6 GB — upstream server on `cuda:0`, ~300 ms/model call; predicted
-  actions executed on the synthetic backend, real-frame plan verified
-  without executing). See `docs/DEXTER.md`.
-- Tk overlay: live-verified under Xvfb (draw changes the screenshot;
-  stop button fires). Physical xdotool click dispatch could not be
-  observed under Termux Xvfb (widget-invoke verified instead), and a
-  global X11 keyboard grab (XRecord) is not implemented — Esc-Esc works
-  in the focused terminal via the key watcher.
-- Wayland is live-verified under headless sway (grim capture + wtype
+- **Dexter-1** needs its separate 4.4 GB weights + upstream server; it
+  grounds pointer gestures only (it cannot type or open apps alone —
+  hence `planned`/`hybrid`), and closed-loop live runs on static screens
+  drift/repeat instead of stopping cleanly.
+- **d1-Omni pilot**: GGUF box output is unsupported by the local server,
+  so clicks use a 3×3 grid (~⅓-screen precision); a small desktop icon
+  was missed by the present-gate in the pilot run.
+- **Wayland** is live-verified under headless sway (grim capture + wtype
   typing into foot; tools built from source — `docs/BUILDING-TOOLS.md`,
   gated tests `tests/test_live_wayland.py`). Interactive portal consent
   dialogs remain partial; the `ydotool` path is unproven (`/dev/uinput`
-  denied in Termux). X11 is likewise live-verified (`tests/test_live_x11.py`).
-- No speed/accuracy benchmark claims are made (OpenAI's 17–26× and
+  denied in Termux). X11 is likewise live-verified
+  (`tests/test_live_x11.py`).
+- **Realtime audio endpoint** is unverified against a real service
+  (fake-transport proven); it needs `websockets`, an API key, and
+  `OPENSKYDIVE_REALTIME_URL`.
+- **No speed/accuracy benchmark claims are made** (OpenAI's 17–26× and
   OSWorld numbers are *their* model's, per `SPEC.md` E6).
+
+## Benchmarks
+
+```bash
+make benchmark   # local task+latency suite (synthetic/mock + fixture-server HTTP latency; recorded in docs/BENCHMARKS.md)
+python3 scripts/benchmark.py --scored       # six OSWorld-style tasks, exact action-sequence criteria (local 6/6)
+python3 scripts/benchmark.py --reaction   # dot-reaction harness vs the eval-video 278/178 ms targets (local pipeline only)
+python3 scripts/benchmark.py --live   # real X11 desktop tasks (DISPLAY + xdotool/scrot/xterm)
+python3 scripts/benchmark.py --live-wayland   # real Wayland tasks (sway + grim/wtype/foot)
+python3 scripts/replay_events.py <events.jsonl>   # deterministic replay incl. denied/blocked (+args) comparison (synthetic/mock)
+```
+
+Local regression harness only — not an OSWorld/GPT-class claim (see SPEC F14).
+
+## Documentation
+
+- [`SPEC.md`](SPEC.md) — parity matrix (F1–F17) + evidence ledger (E1–E9): what Skydive does, what we do, what is measured vs unknown.
+- [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md) — every recorded run: latencies, live desktop attempts (including the failures), loop notes.
+- [`docs/DEXTER.md`](docs/DEXTER.md) — Dexter-1 server setup, `vla_protocol` flow, measured RTX 3050 results.
+- [`docs/D1-OMNI.md`](docs/D1-OMNI.md) — d1-Omni-2B quantized serving guide and pilot measurements.
+- [`docs/MODEL-RESEARCH-2026-12-16.md`](docs/MODEL-RESEARCH-2026-12-16.md) — which small open model can rival Skydive at ms latency (evidence for the Dexter/d1-Omni choices).
+- [`docs/PARITY-AUDIT-2026-12-16.md`](docs/PARITY-AUDIT-2026-12-16.md) — audit that corrected SPEC overstatements (F1/F5/F10).
+- [`docs/ROADMAP.md`](docs/ROADMAP.md) — loop-by-loop progress notes.
+- [`docs/TESTING-LINUX-MINT.md`](docs/TESTING-LINUX-MINT.md) — testing plan for a Linux Mint desktop.
+- [`docs/UPSTREAM.md`](docs/UPSTREAM.md) — prior-art evaluation (opensky) and adopted patterns.
+- [`docs/BUILDING-TOOLS.md`](docs/BUILDING-TOOLS.md) — building the Wayland tools (sway/grim/wtype/foot) from source for live tests.
 
 ## Prior art & credits
 
@@ -142,18 +308,9 @@ or retained by OpenSkydive.
 - Steelman Labs — [Dexter-1 0.8B](https://huggingface.co/SteelmanLabs/Dexter-1-0.8B)
   (Apache-2.0) and the `dexter` server/client; optional backend only,
   no weights or code included.
-
-## Benchmarks
-
-```bash
-make benchmark   # local task+latency suite (synthetic/mock + fixture-server HTTP latency; recorded in docs/BENCHMARKS.md)
-python3 scripts/benchmark.py --reaction   # dot-reaction harness vs the eval-video 278/178 ms targets (local pipeline only)
-python3 scripts/benchmark.py --live   # real X11 desktop tasks (DISPLAY + xdotool/scrot/xterm)
-python3 scripts/benchmark.py --live-wayland   # real Wayland tasks (sway + grim/wtype/foot)
-python3 scripts/replay_events.py <events.jsonl>   # deterministic replay incl. denied/blocked (+args) comparison (synthetic/mock)
-```
-
-Local regression harness only — not an OSWorld/GPT-class claim (see SPEC F14).
+- LiquidAI — [d1-Omni-2B](https://huggingface.co/LiquidAI/d1-Omni-2B)
+  (LFM Open v1.0) single-pass decision model; optional pilot backend
+  via a local quantized server, no weights included.
 
 ## Development
 
