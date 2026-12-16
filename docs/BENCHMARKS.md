@@ -1317,3 +1317,64 @@ Live checks: `'click at 960,540': executed click x=960 y=540`;
 `'click the center of the screen': executed click x=960 y=540` (both
 4-5 s plan+ground, real X11 frame, synthetic recording backend), 59
 provider tests OK.
+
+### Model lifecycle: app-start load, 60s idle unload, low-memory safety, UI status (2026-12-16)
+
+Implemented `openskydive/server_lifecycle.py`:
+- Dexter is no longer auto-started at boot (systemd unit disabled; StartLimitBurst added).
+- App start (planned/hybrid/dexter) auto-starts `dexter-server.service`, waits for
+  the websocket port, then handshakes.
+- Session busy tracking suppresses idle unload during instructions; after
+  `OPENSKYDIVE_IDLE_UNLOAD_S` (default 60s; CLI `--idle-unload-s`; 0 disables)
+  of inactivity the service is stopped (model unloaded). Next Dexter call
+  auto-reloads it.
+- Low-memory safety: monitor unloads the model when free system RAM <
+  `OPENSKYDIVE_LOW_MEMORY_MB` (default 1024) or free GPU VRAM <
+  `OPENSKYDIVE_LOW_GPU_MB` (default 512). Before loading, requires at least
+  `OPENSKYDIVE_DEXTER_MIN_FREE_MB` free VRAM (default 3000) so it refuses
+  to start instead of OOM-looping when another app holds the GPU.
+- App exit (`atexit`) stops the service (unloads model).
+- GUI footer shows live model state + reason, colour-coded: `model loaded`
+  (green), `model loading…`/`model unloaded — idle 60s`/`model unloaded —
+  low GPU memory (X MB free)` (amber), `model not loaded — low GPU memory
+  (X MB free)` (red). Planned hybrid with no Dexter shows `LLM only`.
+
+Live verification on this host (RTX 3050, systemd user unit):
+- Launch GUI: log `starting dexter-server.service (loading model)` → `model loaded`
+  (service active, footer screenshot green "planned-hybrid · x11 · model loaded").
+- Idle 60s: log `app idle for 60s — unloading model`; service inactive;
+  GPU used 3335 MiB → 1019 MiB; footer screenshot shows
+  "planned-hybrid · x11 · model unloaded — idle 60s".
+- Next GUI instruction: log `starting dexter-server.service` → `model loaded`;
+  executed action; service active again.
+- Low GPU memory guard live: another process held 4.0 GB VRAM (601 MB free) →
+  app log `insufficient free GPU memory for model (601 MB free < 3000 MB required)
+  — not loading`; service stayed inactive (no OOM loop); footer would show red
+  `model not loaded — low GPU memory (601 MB free)`; app fell back to LLM-only.
+- App exit: log `app exit — model unloaded (service stopped)`.
+
+### Realistic multi-step flow: Chrome -> new window -> YouTube -> search -> play -> stop -> close (2026-12-16)
+
+Instruction: "Open Google Chrome. Open a new window. Navigate to youtube.com,
+search for Lofi Girl and play the first video. Then stop the video, close the
+tab, and close the window." Planned-hybrid, real X11 input + frames, visible
+TkOverlay, max_seconds=240, max_steps=40.
+
+Result: completed with `stopped_by=None` in **52.5s**, 22 executed actions,
+0 denied, 0 blocked, planner-done:
+open_app Chrome; wait 2; key ctrl+n (new window); wait 2; key ctrl+t;
+wait 1; key ctrl+l; type youtube.com; enter; wait 4;
+click YouTube search box (810,56); type "Lofi Girl"; enter; wait 4;
+click first video result (440,440); wait 6; key k (pause); wait 1;
+key ctrl+w (close tab); wait 1; key ctrl+shift+w (close window); wait 1.
+Screenshots before/after saved in /tmp/opencode/real-flows/yt-*.png
+(intermediate steps not captured). Model lifecycle: auto-loaded at start,
+auto-unloaded on exit.
+
+### Stop button moved out of the taskbar (2026-12-16)
+
+User report: red Stop OpenSkydive button hid dock/taskbar buttons.
+`TkOverlay` Stop button now defaults to top-center just below the floating
+widget (`stop_button_default_pos` -> (960, 56) on 1920x1080) and is
+draggable (drag suppresses stop-command activation). Live Tk smoke on :0:
+button root pos (830,56) size 260x36. Unit test added.
