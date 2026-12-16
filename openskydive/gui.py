@@ -14,6 +14,7 @@ live-tested under Xvfb (tests/test_live_x11.py, gated on tkinter).
 """
 from __future__ import annotations
 
+import math
 import os
 import threading
 
@@ -26,6 +27,8 @@ def parse_speed(value) -> float:
         speed = float(str(value).strip())
     except (TypeError, ValueError) as exc:
         raise ValueError(f"invalid cursor speed: {value!r}") from exc
+    if not math.isfinite(speed):
+        raise ValueError(f"invalid cursor speed: {value!r}")
     return max(0.1, min(10.0, speed))
 
 
@@ -93,7 +96,7 @@ def _error_detail(result) -> str | None:
         kind = getattr(ev, "kind", "")
         if kind in ("provider-error", "action-failed", "no-frame",
                     "error", "deadline", "provider-timeout",
-                    "usage-limit", "repeat-limit"):
+                    "usage-limit", "repeat-limit", "verify-error"):
             detail = getattr(ev, "text", "") or getattr(ev, "detail", "")
             text = str(detail).strip()
             return f"{kind}: {text[:48]}" if text else str(kind)
@@ -120,8 +123,19 @@ def _result_summary(result) -> str:
     if would:
         parts.append(f"{len(would)} dry-run")
     stopped = getattr(result, "stopped_by", None)
+    verified = getattr(result, "verified", None)
+    reason = getattr(result, "verification_reason", None)
+    reason = str(reason).strip() if reason else ""
     if stopped:
-        parts.append(f"stopped: {stopped}")
+        if stopped == "unverified":
+            parts.append("stopped: unverified"
+                         + (f": {reason}" if reason else ""))
+        else:
+            parts.append(f"stopped: {stopped}")
+    if verified is True:
+        parts.append("verified" + (f": {reason}" if reason else ""))
+    elif verified is False and stopped != "unverified":
+        parts.append("unverified" + (f": {reason}" if reason else ""))
     if not executed and not denied and not blocked:
         err = _error_detail(result)
         if err:
@@ -140,7 +154,8 @@ def _log_result(instruction: str, result) -> None:
               if getattr(e, "kind", "") in
               ("provider-error", "action-failed", "error", "deadline",
                "provider-timeout", "repeat-limit", "usage-limit",
-               "no-frame", "planner-done", "blocked", "denied-risky")]
+               "no-frame", "planner-done", "blocked", "denied-risky",
+               "verify", "verify-error", "unverified")]
     print(f"[gui] {instruction!r} -> "
           f"executed={getattr(result, 'executed', None)} "
           f"denied={getattr(result, 'denied', None)} "
