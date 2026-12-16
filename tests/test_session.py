@@ -102,6 +102,62 @@ class TestSession(unittest.TestCase):
         self.assertFalse(s.usage_report()["exhausted"])
         self.assertIsNone(s.usage_report()["limit_s"])
 
+    def test_mid_task_steering_changes_instruction_between_steps(self):
+        # Steering (F3): a steer queued while a task is running takes
+        # effect between steps — the next plan call receives the new
+        # instruction, the old one is abandoned mid-task.
+        seen_instructions = []
+
+        class SteeringProvider:
+            name = "steering"
+
+            def __init__(self):
+                self.calls = 0
+                self.session = None
+
+            def plan(self, instruction, frame, history):
+                seen_instructions.append(instruction)
+                self.calls += 1
+                if self.calls == 1:
+                    self.session.queue_steer("type hello")
+                    return [Action("click", {"x": 10, "y": 10}, "steering")]
+                if instruction == "type hello" and self.calls == 2:
+                    return [Action("type", {"text": "hello\n"}, "steering")]
+                return []
+
+        provider = SteeringProvider()
+        s, _ = make_session(provider=provider)
+        provider.session = s
+        r = s.run_instruction("click at 10,10")
+        self.assertEqual(r.steered, ["type hello"])
+        self.assertIn("steer", [e.kind for e in r.events])
+        kinds = [a.split()[0] for a in r.executed]
+        self.assertEqual(kinds, ["click", "type"])
+        self.assertEqual(seen_instructions[0], "click at 10,10")
+        self.assertIn("type hello", seen_instructions[1:])
+
+    def test_conversation_history_carries_across_instructions(self):
+        # Conversational memory: later plan calls receive prior user
+        # turns and agent summaries, not only action descriptions.
+        recorded = []
+
+        class RecordingProvider:
+            name = "recording"
+
+            def plan(self, instruction, frame, history):
+                recorded.append((instruction, list(history)))
+                return []
+
+        s, _ = make_session(provider=RecordingProvider())
+        s.run_instruction("click at 42,77")
+        recorded.clear()
+        s.run_instruction("type goodbye")
+        flat = [h for _, hist in recorded for h in hist]
+        self.assertTrue(any("user: click at 42,77" in h for h in flat),
+                        f"prior user turn missing from history: {flat}")
+        self.assertTrue(any(h.startswith("agent:") for h in flat),
+                        f"agent summary missing from history: {flat}")
+
     def test_streaming_reperception_between_steps(self):
         seen_seqs = []
 
