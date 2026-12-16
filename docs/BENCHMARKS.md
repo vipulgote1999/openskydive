@@ -1255,3 +1255,41 @@ visible Tk overlay).
   speech remains unreliable (measured negative, consistent with
   earlier “noisy spoken-audio grounding”). Real human close-mic
   speech unmeasured — needs the user speaking at the mic.
+
+### GUI task "Done (0 executed)" bug + Ctrl+Space voice wired (2026-12-16)
+
+User reported: typed tasks show Done but nothing happens; Ctrl+Space
+did not record/stop while the pill showed.
+
+Root causes found & fixed:
+1. Chat planner `plan_task` occasionally returned `{"actions": []}`
+   for a valid instruction (live reproduced: "open the Google
+   Chrome browser" -> [] on attempt 0). PlannedHybrid reported
+   planner-done -> GUI "Done (0 executed)". Fix: one corrective
+   retry in `plan_task` (regression-tested); GUI summary now shows
+   stopped_by / denied / blocked / first error event, and every run
+   logs an outcome line to app.log.
+2. Dexter sometimes grounds a planned click to a motion-only
+   chunk (`move`, no press) -> planned click was dropped and the
+   session stopped with only a move. Fix: queue the planned click
+   after the motion as fallback (test `move_only_grounding...`).
+3. Ctrl+Space/voice was never wired into `--gui` (watchers only in
+   CLI paths) and after a finished run GUI polling stopped, so the
+   status went stale. Fix: standalone GUI starts `start_listen_watcher`
+   + `GuiVoiceListener` (mic PCM segments -> faster-whisper small.en
+   CPU int8 offline from HF cache ~0.9 s/segment -> transcript put
+   in entry + run via normal flow), continuous 100 ms status polling,
+   standalone panel set topmost so it can't hide behind terminals.
+
+Live verification (DISPLAY :0, persistent install):
+- typed "click the center of the screen" in GUI -> log:
+  `[gui] 'click the center of the screen' -> executed=['click x=932 y=311'] ... planner-done`
+  (real xdotool action; panel shows "Done (1 executed)").
+- Ctrl+Space via xdotool from another window: panel + floating
+  widget switch to "● Listening…" with live bars (screenshot
+  /tmp/openskydive-toggle-on.png), second press -> "● Ready"
+  (/tmp/openskydive-toggle-off.png).
+- During a user attempt: spoken "Hello, Hello, Hello" transcribed by
+  faster-whisper and submitted -> `executed=["speak text='Hello! How
+  can I help you?']` (proof of the full GUI voice loop).
+Suite: 101 targeted tests OK at fix time.
