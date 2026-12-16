@@ -25,6 +25,7 @@ import urllib.request
 import uuid
 
 from .actions import Action
+from .redact import redact
 from .frames import Frame, encode_png, frame_png
 
 
@@ -202,7 +203,11 @@ _SYSTEM = (
     "In native dialogs (Save/Open/confirm), if Enter does not "
     "confirm, use the button mnemonic via a key action (e.g. "
     "alt+s activates Save), or Tab to the default button and press "
-    "Space. Never ask for passwords or credentials."
+    "Space. Prefer reliable keyboard shortcuts on Linux (ctrl+...); "
+    "never click menu-bar menus when an accelerator works, and avoid "
+    "system-wide destructive shortcuts. After a click or Enter, re-read "
+    "the next frame before typing if focus may have changed. "
+    "Never ask for passwords or credentials."
 )
 
 
@@ -225,7 +230,10 @@ _PLAN_SYSTEM = (
     "and deliberate. In native dialogs (Save/Open/confirm), if Enter "
     "does not confirm, use the button mnemonic via a key action "
     "(e.g. alt+s activates Save), or Tab to the default button and "
-    "press Space. Never ask for passwords or credentials."
+    "press Space. On Linux use ctrl+... shortcuts (not cmd); avoid "
+    "clicking menu bars when a keyboard accelerator exists, and avoid "
+    "system-wide destructive shortcuts. "
+    "Never ask for passwords or credentials."
 )
 
 
@@ -303,6 +311,9 @@ class OpenAICompatibleProvider:
         # Stable per-provider routing id (required by OpenCode Go/Zen
         # endpoints: HTTP 400 MissingSessionID without it).
         self._session_id = uuid.uuid4().hex
+        # Optional control-mode hint ("dry-run" / "guide") injected by
+        # AgentSession; empty in normal drive mode.
+        self.mode_hint = ""
 
     @classmethod
     def from_env(cls) -> "OpenAICompatibleProvider":
@@ -354,7 +365,7 @@ class OpenAICompatibleProvider:
         except ProviderError:
             raise
         except Exception as exc:
-            raise ProviderError(f"provider request/parse failed: {exc}") from exc
+            raise ProviderError(f"provider request/parse failed: {redact(str(exc))}") from exc
         # Tolerant parse (live models occasionally emit malformed
         # entries like {"wait": 2} or junk): skip bad entries, keep
         # valid ones — one bad action must not kill the whole plan.
@@ -373,10 +384,19 @@ class OpenAICompatibleProvider:
     def _windows_text(self) -> str | None:
         return _windows_context(getattr(self, "window_lister", None))
 
+    def _mode_part(self) -> dict | None:
+        hint = getattr(self, "mode_hint", "")
+        if not hint:
+            return None
+        return {"type": "text", "text": hint}
+
     def plan(self, instruction: str, frame: Frame, history: list[str]) -> list[Action]:
         png, factor = _downscaled_png(frame, self.image_max_width)
         image = base64.b64encode(png).decode()
         content: list[dict] = [{"type": "text", "text": instruction}]
+        mode_part = self._mode_part()
+        if mode_part:
+            content.append(mode_part)
         done = _done_context(history)
         if done:
             content.append({"type": "text", "text": done})
@@ -401,6 +421,9 @@ class OpenAICompatibleProvider:
         png, factor = _downscaled_png(frame, self.image_max_width)
         image = base64.b64encode(png).decode()
         content: list[dict] = [{"type": "text", "text": instruction}]
+        mode_part = self._mode_part()
+        if mode_part:
+            content.append(mode_part)
         done = _done_context(history)
         if done:
             content.append({"type": "text", "text": done})
@@ -457,6 +480,9 @@ class OpenAICompatibleProvider:
              "Recent desktop frames in chronological order "
              f"(oldest first, newest last):\n{timing}"},
         ]
+        mode_part = self._mode_part()
+        if mode_part:
+            content.append(mode_part)
         done = _done_context(history)
         if done:
             content.append({"type": "text", "text": done})
@@ -659,11 +685,11 @@ class DexterProvider:
                            text=True, timeout=self.timeout or 60)
         if r.returncode != 0:
             raise ProviderError(
-                f"dexter command failed ({r.returncode}): {(r.stderr or '').strip()[:200]}")
+                f"dexter command failed ({r.returncode}): {redact((r.stderr or '').strip())[:200]}")
         try:
             return json.loads(r.stdout)
         except Exception as exc:
-            raise ProviderError(f"dexter command returned non-JSON: {exc}") from exc
+            raise ProviderError(f"dexter command returned non-JSON: {redact(str(exc))}") from exc
 
     # -- real vla_protocol transport (default) -------------------------
 
@@ -711,7 +737,7 @@ class DexterProvider:
                                      open_timeout=self.timeout)
         except Exception as exc:
             raise ProviderError(
-                f"dexter server unreachable at {self.url} ({exc}); start it "
+                f"dexter server unreachable at {redact(self.url)} ({redact(str(exc))}); start it "
                 "per docs/DEXTER.md. Note: another application may be "
                 "holding this port — pick a free one with "
                 "OPENSKYDIVE_DEXTER_WS_URL=ws://127.0.0.1:<port>/ws") from exc
@@ -722,7 +748,7 @@ class DexterProvider:
         except Exception as exc:
             raise ProviderError(
                 f"dexter server connection failed while sending "
-                f"{payload.get('type')}: {exc}") from exc
+                f"{payload.get('type')}: {redact(str(exc))}") from exc
 
     def _vla_recv(self, ws, msgpack) -> dict:
         try:
@@ -738,8 +764,8 @@ class DexterProvider:
             extra = {"busy": " (server busy: another client is connected)",
                      "key-refused": " (set OPENSKYDIVE_DEXTER_KEY)"}.get(verdict, "")
             raise ProviderError(
-                f"dexter server at {self.url} closed the connection "
-                f"(code={code}){extra}: {exc}") from exc
+                f"dexter server at {redact(self.url)} closed the connection "
+                f"(code={code}){extra}: {redact(str(exc))}") from exc
         if isinstance(data, str):
             raise ProviderError(
                 f"dexter server at {self.url} sent text, expected binary "
@@ -748,10 +774,10 @@ class DexterProvider:
             msg = msgpack.unpackb(data, raw=False)
         except Exception as exc:
             raise ProviderError(
-                f"dexter server at {self.url} sent non-msgpack data ({exc}); "
+                f"dexter server at {self.url} sent non-msgpack data ({redact(str(exc))}); "
                 "is a Dexter-1 server really on this port?") from exc
         if not isinstance(msg, dict) or "type" not in msg:
-            raise ProviderError(f"dexter server sent a malformed message: {msg!r}")
+            raise ProviderError(f"dexter server sent a malformed message: {redact(repr(msg))}")
         return msg
 
     @staticmethod
@@ -816,7 +842,7 @@ class DexterProvider:
             if reply.get("type") != "view_set":
                 raise ProviderError(
                     f"dexter server refused the view: "
-                    f"{reply.get('reason') or reply.get('type')!r}")
+                    f"{redact(str(reply.get('reason') or reply.get('type')))!r}")
             cap = reply["capture"]
             cap_rect = (int(cap["x"]), int(cap["y"]), int(cap["w"]), int(cap["h"]))
 
@@ -919,7 +945,7 @@ class DexterProvider:
             except ProviderError:
                 raise
             except Exception as exc:
-                raise ProviderError(f"dexter request failed: {exc}") from exc
+                raise ProviderError(f"dexter request failed: {redact(str(exc))}") from exc
             self._prev_png = png
             status = str(resp.get("status", "")).lower()
         else:
@@ -1562,14 +1588,14 @@ class D1OmniProvider:
                 body = resp.read().decode("utf-8", "replace")
         except Exception as exc:
             raise ProviderError(
-                f"d1-omni server unreachable at {self.url} ({exc}); "
+                f"d1-omni server unreachable at {self.url} ({redact(str(exc))}); "
                 "serve the quantized GGUF per docs/D1-OMNI.md, e.g. "
                 "llama-server -m model-Paretrix-Compact-33pc.gguf "
                 "--mmproj mmproj-Paretrix-Balanced.gguf --port 18080") from exc
         try:
             return json.loads(body)
         except Exception as exc:
-            raise ProviderError(f"d1-omni reply is not JSON: {exc}") from exc
+            raise ProviderError(f"d1-omni reply is not JSON: {redact(str(exc))}") from exc
 
     def _ask(self, instruction: str, frame: Frame | None,
              history: list[str], audio_wav: bytes | None = None) -> list[Action]:
