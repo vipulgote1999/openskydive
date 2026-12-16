@@ -8,6 +8,7 @@ unless ``retain_frames`` is explicitly opted into).
 """
 from __future__ import annotations
 
+import math
 import queue
 import threading
 import time
@@ -17,6 +18,7 @@ from pathlib import Path
 
 from .actions import Action
 from .frames import BackendUnavailable, FrameProducer, LatestFrameBuffer, frame_png
+from .redact import redact
 from .safety import ActionBlocked, SafetyGuard
 from .input_backends import ActionExecutor, ActionPreempted
 
@@ -24,6 +26,12 @@ from .input_backends import ActionExecutor, ActionPreempted
 # are still shown live in dry-run because they only draw/speak.
 _GUIDE_ALLOWED = {"annotate", "overlay_text", "overlay_style", "speak"}
 _DRY_RUN_ALLOWED = {"annotate", "overlay_text", "overlay_style", "speak"}
+# Actions handled by the session/overlay rather than the desktop executor.
+# Only real desktop executor actions warrant the post-action settle and
+# early frame request; wait/overlay/speech do not change the desktop.
+_NON_DESKTOP_KINDS = frozenset(
+    {"speak", "annotate", "overlay_text", "overlay_style", "wait"}
+)
 
 
 @dataclass
@@ -35,6 +43,31 @@ class Event:
     ts: float = field(default_factory=time.monotonic)
 
 
+_MISSING = object()
+
+
+def _safe_getattr(obj, name: str, default=None):
+    try:
+        return getattr(obj, name, default)
+    except Exception:
+        return default
+
+
+def _format_confidence(confidence) -> str:
+    """Format verifier confidence without letting malformed data crash us."""
+    if confidence is None:
+        return "n/a"
+    if isinstance(confidence, bool):
+        return "?"
+    try:
+        number = float(confidence)
+    except Exception:
+        return "?"
+    if not math.isfinite(number):
+        return "?"
+    return f"{number:.2f}"
+
+
 @dataclass
 class SessionResult:
     instruction: str
@@ -44,11 +77,14 @@ class SessionResult:
     blocked: list[str] = field(default_factory=list)
     denied: list[str] = field(default_factory=list)
     would_execute: list[str] = field(default_factory=list)  # dry-run preview
-    stopped_by: str | None = None   # None | "stop" | "takeover" | "no-frame"
+    stopped_by: str | None = None   # None | "stop" | "takeover" | "no-frame" | ...
     steered: list[str] = field(default_factory=list)  # mid-task steering texts applied
     frames_produced: int = 0
     frames_consumed: int = 0
     events: list[Event] = field(default_factory=list)
+    verification: object | None = None
+    verified: bool | None = None
+    verification_reason: str = ""
 
 
 @dataclass
@@ -60,6 +96,11 @@ class SessionConfig:
     takeover_pause_timeout: float | None = None  # None = wait until resumed
     max_steps: int = 25                 # planner steps per instruction
     frame_wait_timeout: float = 0.5     # max wait for the feed to advance per step
+    # Short, steer-preemptible grace before asking the frame producer for an
+    # early post-action capture (only used when no newer frame already
+    # arrived during the action). Keeps app reaction time bounded without
+    # waiting out the rest of a slow 1/fps tick.
+    post_action_settle_s: float = 0.05
     max_seconds: float | None = None    # per-instruction wall-clock budget
     usage_limit_s: float | None = None  # cumulative session budget (F13 local analogue)
     max_steers: int = 10             # mid-task steering segments per instruction (F3)
@@ -78,6 +119,40 @@ class SessionConfig:
     decider: object | None = None            # optional fast decision backend
     confirm_via_ui: bool = False             # web UI approval card for risky actions
     confirm_timeout_s: float = 30.0          # auto-deny after this long
+    # Continuous task-completion verification: when set, the session asks
+    # this verifier before accepting planner-done/completion claims.
+    verifier: object | None = None
+    max_re_verifications: int = 2
+
+    def __post_init__(self) -> None:
+        self.max_re_verifications = max(0, int(self.max_re_verifications))
+
+
+def _same_frame_content(a, b) -> bool:
+    """True when two perceived frames show the same desktop pixels (used to
+    dedupe unchanged stills in the model-facing stream). Frames without raw
+    or encoded content are always treated as changed."""
+    if (getattr(a, "width", 0) != getattr(b, "width", 0)
+            or getattr(a, "height", 0) != getattr(b, "height", 0)):
+        return False
+    if a.encoded is not None and b.encoded is not None:
+        return a.encoded == b.encoded
+    if a.pixels is not None and b.pixels is not None:
+        return a.pixels == b.pixels
+    return False
+
+
+def _remember_recent(recent: deque, frame) -> None:
+    """Append a perceived frame to the chronological model-facing stream.
+
+    Consecutive pixel-identical frames are collapse-replaced with the newest
+    frame instead of being appended: a static page no longer sends 8 copies
+    of the same PNG per plan step, while changing frames keep their motion
+    history and timestamps."""
+    if recent and _same_frame_content(recent[-1], frame):
+        recent[-1] = frame
+    else:
+        recent.append(frame)
 
 
 def _clamp_coords(action: Action, width: int, height: int) -> Action:
@@ -310,8 +385,205 @@ class AgentSession:
         if mode not in ("drive", "dry-run", "guide"):
             raise ValueError(f"unknown mode: {mode!r} "
                              "(expected drive, dry-run or guide)")
+        if self.state == "running":
+            raise ValueError("Cannot change mode while a task is running")
         self.config.mode = mode
+        self._sync_provider_mode_hint()
         return mode
+
+    def _clear_provider_caches(self) -> None:
+        """Drop provider-side request caches at the end of a task.
+
+        Best-effort: providers/wrappers without the hook are a no-op and
+        a failing hook must never break session teardown."""
+        try:
+            clearer = getattr(self.provider, "clear_caches", None)
+        except Exception:
+            return
+        if callable(clearer):
+            try:
+                clearer()
+            except Exception:
+                pass
+
+    def _evaluate_completion_verification(
+        self,
+        result: SessionResult,
+        instruction: str,
+        frame,
+        summary: str,
+        attempt: int,
+    ) -> str:
+        """Verify a pending completion claim before accepting it.
+
+        Returns one of: ``"accepted"``, ``"rejected"``, ``"stopped"`` or
+        ``"error"``.  The candidate ``planner-done`` event is passed to
+        the verifier but is only emitted to the session event stream by
+        the caller once the claim is accepted."""
+        if self._stop.is_set():
+            result.stopped_by = "stop"
+            self._event(result, "stopped", "stop requested")
+            return "stopped"
+        verifier = self.config.verifier
+        candidate = Event("planner-done", summary)
+        verifier_events = list(result.events)
+        if self.config.mode == "dry-run" and not any(
+            (e.get("kind") if isinstance(e, dict) else getattr(e, "kind", ""))
+            == "dry-run"
+            for e in verifier_events
+        ):
+            # Make the preview-only context explicit for verifiers even when
+            # no action was previewed in this run.
+            verifier_events.insert(
+                0, Event("dry-run", "dry-run mode sent no desktop input"))
+        verifier_events.append(candidate)
+        try:
+            verdict = verifier.verify(
+                instruction,
+                frame=frame,
+                history=list(self.history),
+                result_events=verifier_events,
+                attempts=attempt,
+            )
+        except Exception as exc:
+            try:
+                raw_message = str(exc)
+            except Exception:
+                raw_message = type(exc).__name__
+            message = redact(raw_message)
+            result.verified = False
+            result.verification_reason = message
+            self._event(result, "verify-error", message)
+            if self._stop.is_set():
+                result.stopped_by = "stop"
+                self._event(result, "stopped", "stop requested")
+                return "stopped"
+            result.stopped_by = "unverified"
+            return "error"
+
+        raw_verified = _safe_getattr(verdict, "verified", _MISSING)
+        if not isinstance(raw_verified, bool):
+            message = (
+                "verifier returned an invalid verdict "
+                "(missing boolean 'verified')"
+            )
+            result.verified = False
+            result.verification_reason = message
+            self._event(result, "verify-error", message)
+            if self._stop.is_set():
+                result.stopped_by = "stop"
+                self._event(result, "stopped", "stop requested")
+                return "stopped"
+            result.stopped_by = "unverified"
+            return "error"
+        verified = raw_verified
+
+        reason_raw = _safe_getattr(verdict, "reason", "")
+        if reason_raw is None:
+            reason = ""
+        elif isinstance(reason_raw, str):
+            reason = reason_raw.strip()
+        else:
+            try:
+                reason = str(reason_raw).strip()
+            except Exception:
+                reason = ""
+        backend_raw = (
+            _safe_getattr(verdict, "backend", "")
+            or _safe_getattr(verifier, "name", "")
+            or ""
+        )
+        try:
+            backend = str(backend_raw)
+        except Exception:
+            backend = "unknown"
+        confidence = _safe_getattr(verdict, "confidence", None)
+
+        # A stop that arrived while the verifier was running wins over
+        # accepting the completion claim.
+        if self._stop.is_set():
+            result.verification = verdict
+            result.verified = False
+            result.verification_reason = reason
+            result.stopped_by = "stop"
+            self._event(result, "stopped", "stop requested")
+            return "stopped"
+
+        overridden = False
+        if verified and self.config.mode == "dry-run":
+            # Dry-run sends no desktop input, so it can never prove task
+            # completion even if a verifier says otherwise.
+            verified = False
+            overridden = True
+            note = "dry-run mode preview only: no desktop input was sent"
+            if "dry-run" not in reason.lower():
+                reason = f"{note} — {reason}" if reason else note
+        result.verified = verified
+        result.verification_reason = reason
+        if overridden:
+            try:
+                from .verify import VerificationResult
+                latency_raw = _safe_getattr(verdict, "latency_ms", 0.0)
+                try:
+                    latency = float(latency_raw)
+                    if not math.isfinite(latency):
+                        latency = 0.0
+                except Exception:
+                    latency = 0.0
+                safe_confidence = (
+                    confidence
+                    if isinstance(confidence, (int, float))
+                    and not isinstance(confidence, bool)
+                    else None
+                )
+                result.verification = VerificationResult(
+                    verified=False,
+                    reason=reason,
+                    confidence=safe_confidence,
+                    backend=backend,
+                    latency_ms=latency,
+                )
+            except Exception:
+                result.verification = verdict
+        else:
+            result.verification = verdict
+
+        confidence_text = _format_confidence(confidence)
+        status = "verified" if verified else "not verified"
+        self._event(
+            result,
+            "verify",
+            f"attempt {attempt}: {status} "
+            f"(backend {backend or 'unknown'}, confidence {confidence_text}) "
+            f"— {reason}",
+        )
+        if self._stop.is_set():
+            result.verified = False
+            result.stopped_by = "stop"
+            self._event(result, "stopped", "stop requested")
+            return "stopped"
+        return "accepted" if verified else "rejected"
+
+    @staticmethod
+    def _feedback_instruction(base_instruction: str, reason: str,
+                              attempt: int) -> str:
+        detail = (reason or "completion was not verified").strip()
+        return (
+            f"{base_instruction}\n\n"
+            f"Verifier rejected the previous completion claim "
+            f"(attempt {attempt}): {detail}. "
+            "Take corrective actions and do not report done until the "
+            "requested result is actually achieved."
+        )
+
+    def _emit_unverified(self, result: SessionResult, attempts: int) -> None:
+        reason = result.verification_reason or "completion was not verified"
+        self._event(
+            result,
+            "unverified",
+            f"completion not verified after {attempts} attempt(s): {reason}",
+        )
+        result.stopped_by = "unverified"
 
     def _sync_provider_mode_hint(self) -> None:
         """Tell prompt-based planners about the active control mode."""
@@ -404,6 +676,31 @@ class AgentSession:
             time.sleep(0.02)
         return "stop" if self._stop.is_set() else None
 
+    def _record_executed(self, result: SessionResult, action: Action) -> None:
+        self._expected_pointer = self._safe_pointer()
+        risk, _reasons = self.guard.score(action)
+        ev_text = f"risk={risk}"
+        if action.kind in ("type", "key"):
+            ml = self.guard.ml_risk(str(action.args.get("text", "")))
+            ev_text += f" ml={ml:.2f}"
+        self._event(result, "executed", ev_text, action)
+        if action.kind == "scroll":
+            self._last_scroll = (
+                time.monotonic(),
+                str(action.args.get("direction", "down")),
+                int(action.args.get("amount", 3) or 3),
+            )
+
+    def _mark_dry_run_preview(self, result: SessionResult,
+                              action: Action) -> None:
+        if self.config.mode == "dry-run" and self.config.verifier is not None:
+            self._event(
+                result,
+                "dry-run",
+                "dry-run mode previewed action — no desktop input sent",
+                action,
+            )
+
     def _dispatch_overlay(self, result: SessionResult, action: Action) -> None:
         ov = self.overlay
         if ov is None:
@@ -462,6 +759,8 @@ class AgentSession:
                              name="openskydive-plan")
         t.start()
         status = self._join_plan_thread(t, timeout)
+        if status == "stopped":
+            return None, True, "stopped"
         if status == "steered":
             return None, True, "steered"
         if status == "alive":
@@ -474,13 +773,16 @@ class AgentSession:
     def _join_plan_thread(self, t: threading.Thread,
                           timeout: float | None) -> str:
         """Chunked join shared by text and audio plans (F3): returns
-        "done" when the thread finished, "steered" when a queued steer
-        abandons it (late result dropped; daemon thread), or "alive"
-        when the timeout expired first. Without a timeout, chunks
-        forever until done/steered — same hang semantics as a direct
+        "done" when the thread finished, "stopped" when stop was
+        requested, "steered" when a queued steer abandons it (late
+        result dropped; daemon thread), or "alive" when the timeout
+        expired first. Without a timeout, chunks forever until
+        done/stopped/steered — same hang semantics as a direct
         synchronous call, minus the uninterruptibility."""
         deadline = None if timeout is None else time.monotonic() + timeout
         while t.is_alive():
+            if self._stop.is_set():
+                return "stopped"
             if self._steer_pending():
                 return "steered"
             if deadline is None:
@@ -529,6 +831,7 @@ class AgentSession:
                 self._set_listening(0.0)
             else:
                 self._set_listening(None)
+            self._clear_provider_caches()
 
     def _run_audio_instruction_body(self, result, chunks, input_mode: str = "voice-audio") -> SessionResult:
         try:
@@ -540,6 +843,11 @@ class AgentSession:
             return result
         self._event(result, "perceived",
                     f"frame seq={frame.seq} source={frame.source}")
+        if self._stop.is_set():
+            result.stopped_by = "stop"
+            self._event(result, "stopped", "stop requested")
+            self.state = "idle"
+            return result
         plan_from_audio = getattr(self.provider, "plan_from_audio", None)
         if plan_from_audio is None:
             result.stopped_by = "stop"
@@ -575,6 +883,11 @@ class AgentSession:
                                  name="openskydive-plan-audio")
             t.start()
             status = self._join_plan_thread(t, timeout)
+            if status == "stopped":
+                result.stopped_by = "stop"
+                self._event(result, "stopped", "stop requested")
+                self.state = "idle"
+                return result
             if status == "steered":
                 result.stopped_by = "steered"
                 self._event(result, "steered",
@@ -594,13 +907,67 @@ class AgentSession:
                 self.state = "idle"
                 return result
             actions = val
+        if self._stop.is_set():
+            result.stopped_by = "stop"
+            self._event(result, "stopped", "stop requested")
+            self.state = "idle"
+            return result
         result.planned = len(actions)
         if not actions:
-            self._event(result, "planner-done",
-                        "provider returned no actions for audio")
+            summary = "provider returned no actions for audio"
+            if self.config.verifier is None:
+                self._event(result, "planner-done", summary)
+                self.state = "idle"
+                return result
+            if self._steer_pending():
+                result.stopped_by = "steered"
+                self._event(result, "steered",
+                            "completion verification deferred by queued steer")
+                self.state = "idle"
+                return result
+            outcome = self._evaluate_completion_verification(
+                result, result.instruction, frame, summary, 1)
+            if outcome == "accepted":
+                self._event(result, "planner-done", summary)
+            elif outcome == "rejected":
+                self._emit_unverified(result, 1)
             self.state = "idle"
             return result
         action = actions[0]
+        if self._stop.is_set():
+            result.stopped_by = "stop"
+            self._event(result, "stopped", "stop requested")
+            self.state = "idle"
+            return result
+        # Evaluate guide refusal and dry-run preview BEFORE the guard so
+        # an impossible action never prompts the confirmer or records a
+        # risky-action denial.
+        guide_refused = (
+            self.config.mode == "guide"
+            and action.kind not in _GUIDE_ALLOWED)
+        dry_run_preview = (
+            not guide_refused
+            and self.config.mode == "dry-run"
+            and action.kind not in _DRY_RUN_ALLOWED)
+        if guide_refused:
+            result.blocked.append(action.describe())
+            self._event(result, "guide-refused",
+                        "Guide mode only points, draws and speaks; no input was sent",
+                        action)
+            self.state = "idle"
+            return result
+        if dry_run_preview:
+            result.would_execute.append(action.describe())
+            self.history.append(action.describe())
+            self._event(result, "dry-run",
+                        "would execute — dry-run mode sent no input", action)
+            self.state = "idle"
+            return result
+        if self._stop.is_set():
+            result.stopped_by = "stop"
+            self._event(result, "stopped", "stop requested")
+            self.state = "idle"
+            return result
         try:
             self.guard.authorize(action)
         except ActionBlocked as exc:
@@ -613,20 +980,9 @@ class AgentSession:
             self._event(result, "denied-risky", str(exc), action)
             self.state = "idle"
             return result
-        if (self.config.mode == "guide"
-                and action.kind not in _GUIDE_ALLOWED):
-            result.blocked.append(action.describe())
-            self._event(result, "guide-refused",
-                        "Guide mode only points, draws and speaks; no input was sent",
-                        action)
-            self.state = "idle"
-            return result
-        if (self.config.mode == "dry-run"
-                and action.kind not in _DRY_RUN_ALLOWED):
-            result.would_execute.append(action.describe())
-            self.history.append(action.describe())
-            self._event(result, "dry-run",
-                        "would execute — dry-run mode sent no input", action)
+        if self._stop.is_set():
+            result.stopped_by = "stop"
+            self._event(result, "stopped", "stop requested")
             self.state = "idle"
             return result
         if action.kind == "speak":
@@ -651,17 +1007,29 @@ class AgentSession:
                 self._event(result, "action-failed", str(exc), action)
                 self.state = "idle"
                 return result
-            self._expected_pointer = self._safe_pointer()
-            risk, _reasons = self.guard.score(action)
-            ev_text = f"risk={risk}"
-            if action.kind in ("type", "key"):
-                ml = self.guard.ml_risk(str(action.args.get("text", "")))
-                ev_text += f" ml={ml:.2f}"
-            self._event(result, "executed", ev_text, action)
+        self._record_executed(result, action)
+        self._mark_dry_run_preview(result, action)
         result.executed.append(action.describe())
         self.history.append(action.describe())
         if self.config.announce_actions and action.kind != "speak":
             self._speak(result, action.describe())
+        # Audio actions get a single completion verification attempt (no
+        # feedback replan): accept emits planner-done, reject/error stops
+        # as unverified.
+        if self.config.verifier is not None:
+            if self._steer_pending():
+                result.stopped_by = "steered"
+                self._event(result, "steered",
+                            "completion verification deferred by queued steer")
+                self.state = "idle"
+                return result
+            summary = "audio action completed"
+            outcome = self._evaluate_completion_verification(
+                result, result.instruction, frame, summary, 1)
+            if outcome == "accepted":
+                self._event(result, "planner-done", summary)
+            elif outcome == "rejected":
+                self._emit_unverified(result, 1)
         self.state = "idle"
         return result
 
@@ -669,24 +1037,28 @@ class AgentSession:
         """Run an instruction; marks app activity so the idle unload
         timer never fires while work is in progress."""
         try:
-            from .server_lifecycle import begin_activity, end_activity
-        except Exception:
-            return self._run_instruction_impl(instruction, input_mode)
-        try:
-            begin_activity()
-        except Exception:
-            return self._run_instruction_impl(instruction, input_mode)
-        try:
-            return self._run_instruction_impl(instruction, input_mode)
-        finally:
             try:
-                end_activity()
+                from .server_lifecycle import begin_activity, end_activity
             except Exception:
-                pass
+                return self._run_instruction_impl(instruction, input_mode)
+            try:
+                begin_activity()
+            except Exception:
+                return self._run_instruction_impl(instruction, input_mode)
+            try:
+                return self._run_instruction_impl(instruction, input_mode)
+            finally:
+                try:
+                    end_activity()
+                except Exception:
+                    pass
+        finally:
+            self._clear_provider_caches()
 
     def _run_instruction_impl(self, instruction: str,
                               input_mode: str = "text") -> SessionResult:
         result = SessionResult(instruction=instruction, input_mode=input_mode)
+        original_instruction = instruction
         start_t = time.monotonic()
         self._steer_applied = 0
         self.state = "running"
@@ -728,6 +1100,9 @@ class AgentSession:
             last_desc: str | None = None
             repeat_count = 0
             pending: deque = deque()  # unexecuted chunk actions
+            loop_instruction = instruction  # planner-facing (steer/feedback)
+            instant_eligible = True
+            verify_attempt = 1
             while steps < self.config.max_steps:
                 if self._stop.is_set():
                     result.stopped_by = "stop"
@@ -755,6 +1130,9 @@ class AgentSession:
                     nxt = self._next_steer()
                     if nxt is not None:
                         instruction = nxt
+                        loop_instruction = nxt
+                        verify_attempt = 1
+                        instant_eligible = True
                         self._steer_applied += 1
                         result.steered.append(nxt)
                         self.conversation.append(f"user: {nxt}")
@@ -777,7 +1155,8 @@ class AgentSession:
                     action = pending.popleft()
                 else:
                     instant_hit = None
-                    if steps == 0 and self.config.instant_commands:
+                    if (instant_eligible and steps == 0
+                            and self.config.instant_commands):
                         try:
                             from .instant import instant_actions
                             instant_hit = instant_actions(
@@ -799,7 +1178,8 @@ class AgentSession:
                         try:
                             self._sync_provider_pointer(current)
                             actions, timed_out, terr = self._plan_with_timeout(
-                                instruction, current, list(seen), frames=list(recent))
+                                loop_instruction, current, list(seen),
+                                frames=list(recent))
                         except Exception as exc:
                             result.stopped_by = "stop"
                             self._event(result, "provider-error", str(exc))
@@ -809,13 +1189,47 @@ class AgentSession:
                                 # In-flight plan abandoned for a queued steer;
                                 # loop top applies it and replans.
                                 continue
+                            if terr == "stopped":
+                                result.stopped_by = "stop"
+                                self._event(result, "stopped", "stop requested")
+                                break
                             result.stopped_by = "provider-timeout"
                             self._event(result, "provider-timeout", terr or "")
                             break
+                        if self._stop.is_set():
+                            result.stopped_by = "stop"
+                            self._event(result, "stopped", "stop requested")
+                            break
                         result.planned += len(actions)
                         if not actions:
-                            self._event(result, "planner-done",
-                                        "planner returned no further actions")
+                            summary = "planner returned no further actions"
+                            if self.config.verifier is None:
+                                self._event(result, "planner-done", summary)
+                                break
+                            if self._steer_pending():
+                                # Apply steering instead of verifying a
+                                # completion claim the user just overrode.
+                                continue
+                            outcome = self._evaluate_completion_verification(
+                                result, original_instruction, current,
+                                summary, verify_attempt)
+                            if outcome == "accepted":
+                                self._event(result, "planner-done", summary)
+                                break
+                            if outcome in ("stopped", "error"):
+                                break
+                            if verify_attempt <= self.config.max_re_verifications:
+                                loop_instruction = self._feedback_instruction(
+                                    instruction, result.verification_reason,
+                                    verify_attempt)
+                                verify_attempt += 1
+                                steps = 0
+                                last_desc = None
+                                repeat_count = 0
+                                pending.clear()
+                                instant_eligible = False
+                                continue
+                            self._emit_unverified(result, verify_attempt)
                             break
                     # Chunk mode (DexterProvider.execute_chunk or config):
                     # execute the provider's whole returned chunk
@@ -826,55 +1240,82 @@ class AgentSession:
                     run_list = list(actions) if chunk_mode else actions[:1]
                     pending.extend(run_list[1:])
                     action = run_list[0]
+                if self._stop.is_set():
+                    result.stopped_by = "stop"
+                    self._event(result, "stopped", "stop requested")
+                    break
                 _clamp_coords(action, current.width, current.height)
                 preempted = False
                 repeat_hit = False
                 backend_failed = False
+                step_acted = False
                 fail_reason = ""
-                try:
-                    self.guard.authorize(action)
-                except ActionBlocked as exc:
+                guide_refused = False
+                dry_run_preview = False
+                action_blocked = False
+                action_denied = False
+                stop_requested = False
+                executed_now = False
+                # Mode refusals/previews are decided BEFORE the safety
+                # guard/confirmer: guide and dry-run must never prompt
+                # approval or record a denied-risky event for an action
+                # they would not send anyway.
+                guide_refused = (
+                    self.config.mode == "guide"
+                    and action.kind not in _GUIDE_ALLOWED)
+                dry_run_preview = (
+                    not guide_refused
+                    and self.config.mode == "dry-run"
+                    and action.kind not in _DRY_RUN_ALLOWED)
+                if guide_refused:
                     result.blocked.append(action.describe())
                     seen.append(action.describe())
-                    self._event(result, "blocked", exc.reason, action)
-                except PermissionError as exc:
-                    result.denied.append(action.describe())
+                    action_blocked = True
+                    self._event(
+                        result, "guide-refused",
+                        "Guide mode only points, draws and speaks; no input was sent",
+                        action)
+                elif dry_run_preview:
+                    result.would_execute.append(action.describe())
+                    self.history.append(action.describe())
                     seen.append(action.describe())
-                    self._event(result, "denied-risky", str(exc), action)
+                    self._event(
+                        result, "dry-run",
+                        "would execute — dry-run mode sent no input", action)
+                    if action.describe() == last_desc:
+                        repeat_count += 1
+                    else:
+                        last_desc = action.describe()
+                        repeat_count = 1
+                    if (self.config.max_identical_repeats > 0
+                            and repeat_count >= self.config.max_identical_repeats):
+                        repeat_hit = True
+                    if self.config.announce_actions and action.kind != "speak":
+                        self._speak(result, "Would " + action.describe())
                 else:
-                    guide_refused = (
-                        self.config.mode == "guide"
-                        and action.kind not in _GUIDE_ALLOWED)
-                    dry_run_preview = (
-                        not guide_refused
-                        and self.config.mode == "dry-run"
-                        and action.kind not in _DRY_RUN_ALLOWED)
-                    if guide_refused:
+                    authorized = False
+                    try:
+                        self.guard.authorize(action)
+                        authorized = True
+                    except ActionBlocked as exc:
                         result.blocked.append(action.describe())
                         seen.append(action.describe())
-                        self._event(
-                            result, "guide-refused",
-                            "Guide mode only points, draws and speaks; no input was sent",
-                            action)
-                    elif dry_run_preview:
-                        result.would_execute.append(action.describe())
-                        self.history.append(action.describe())
+                        action_blocked = True
+                        self._event(result, "blocked", exc.reason, action)
+                    except PermissionError as exc:
+                        result.denied.append(action.describe())
                         seen.append(action.describe())
-                        self._event(
-                            result, "dry-run",
-                            "would execute — dry-run mode sent no input", action)
-                        if action.describe() == last_desc:
-                            repeat_count += 1
-                        else:
-                            last_desc = action.describe()
-                            repeat_count = 1
-                        if (self.config.max_identical_repeats > 0
-                                and repeat_count >= self.config.max_identical_repeats):
-                            repeat_hit = True
-                        if self.config.announce_actions and action.kind != "speak":
-                            self._speak(result, "Would " + action.describe())
-                    else:
-                        if action.kind == "speak":
+                        action_denied = True
+                        self._event(result, "denied-risky", str(exc), action)
+                    if authorized:
+                        # H1: stop may arrive while waiting for approval
+                        # (e.g. a slow UI/CLI confirmer). Stop wins over
+                        # executing or dispatching the approved action.
+                        if self._stop.is_set():
+                            result.stopped_by = "stop"
+                            self._event(result, "stopped", "stop requested")
+                            stop_requested = True
+                        elif action.kind == "speak":
                             self._speak(result, str(action.args.get("text", "")))
                         elif action.kind in ("annotate", "overlay_text"):
                             self._dispatch_overlay(result, action)
@@ -898,30 +1339,23 @@ class AgentSession:
                                 # let the loop continue (model can recover).
                                 backend_failed = True
                                 fail_reason = str(exc)
-                            if backend_failed:
-                                self._event(result, "action-failed",
-                                            fail_reason, action)
-                            else:
-                                self._expected_pointer = self._safe_pointer()
-                                risk, _reasons = self.guard.score(action)
-                                ev_text = f"risk={risk}"
-                                if action.kind in ("type", "key"):
-                                    ml = self.guard.ml_risk(
-                                        str(action.args.get("text", "")))
-                                    ev_text += f" ml={ml:.2f}"
-                                self._event(result, "executed", ev_text, action)
-                                if action.kind == "scroll":
-                                    self._last_scroll = (
-                                        time.monotonic(),
-                                        str(action.args.get("direction", "down")),
-                                        int(action.args.get("amount", 3) or 3))
                         if backend_failed:
+                            self._event(result, "action-failed",
+                                        fail_reason, action)
                             result.blocked.append(action.describe())
                             seen.append(action.describe())
-                        else:
+                            action_blocked = True
+                        elif not stop_requested:
+                            # Only real desktop executor actions change
+                            # the screen enough to warrant settle/request.
+                            if action.kind not in _NON_DESKTOP_KINDS:
+                                step_acted = True
+                            self._record_executed(result, action)
+                            self._mark_dry_run_preview(result, action)
                             result.executed.append(action.describe())
                             self.history.append(action.describe())
                             seen.append(action.describe())
+                            executed_now = True
                             # Repeat backstop: identical consecutive executions
                             # (a looping live model) stop deterministically
                             # instead of burning steps until max_steps/deadline.
@@ -935,6 +1369,12 @@ class AgentSession:
                                 repeat_hit = True
                             if self.config.announce_actions and action.kind != "speak":
                                 self._speak(result, action.describe())
+                if stop_requested:
+                    break
+                if (instant_action and pending
+                        and (action_blocked or action_denied
+                             or dry_run_preview)):
+                    pending.clear()
                 pump = getattr(self.overlay, "pump", None)
                 if pump is not None:
                     try:
@@ -943,8 +1383,45 @@ class AgentSession:
                         pass
                 steps += 1
                 if instant_action and not pending:
-                    self._event(result, "planner-done",
-                                "instant command completed without a model call")
+                    if dry_run_preview:
+                        # Dry-run preview is not a completion claim.
+                        break
+                    if action_blocked:
+                        result.stopped_by = "blocked"
+                        break
+                    if action_denied:
+                        result.stopped_by = "denied"
+                        break
+                    if not executed_now:
+                        break
+                    summary = "instant command completed without a model call"
+                    if self.config.verifier is None:
+                        self._event(result, "planner-done", summary)
+                        break
+                    if self._steer_pending():
+                        # Apply steering instead of verifying a completion
+                        # claim the user just overrode.
+                        continue
+                    outcome = self._evaluate_completion_verification(
+                        result, original_instruction, current, summary,
+                        verify_attempt)
+                    if outcome == "accepted":
+                        self._event(result, "planner-done", summary)
+                        break
+                    if outcome in ("stopped", "error"):
+                        break
+                    if verify_attempt <= self.config.max_re_verifications:
+                        loop_instruction = self._feedback_instruction(
+                            instruction, result.verification_reason,
+                            verify_attempt)
+                        verify_attempt += 1
+                        steps = 0
+                        last_desc = None
+                        repeat_count = 0
+                        pending.clear()
+                        instant_eligible = False
+                        continue
+                    self._emit_unverified(result, verify_attempt)
                     break
                 if repeat_hit:
                     result.stopped_by = "repeat-limit"
@@ -968,14 +1445,55 @@ class AgentSession:
                 # of sleeping through the whole frame timeout.
                 newer = None
                 wait_deadline = time.monotonic() + self.config.frame_wait_timeout
-                while time.monotonic() < wait_deadline:
-                    if self._stop.is_set() or self._steer_pending():
-                        break
-                    newer = buffer.get_newer_than(
-                        current.seq,
-                        timeout=min(0.02, max(0.0, wait_deadline - time.monotonic())))
-                    if newer is not None:
-                        break
+                if not (self._stop.is_set() or self._steer_pending()):
+                    # Fast path: a frame newer than the perceived one already
+                    # arrived while the action ran — use it with no wait.
+                    newer = buffer.get_newer_than(current.seq, timeout=0.0)
+                if newer is None:
+                    if not (self._stop.is_set() or self._steer_pending()):
+                        # No newer frame yet: after a desktop action give the
+                        # app a short bounded settle, then wake the producer
+                        # for an early capture instead of waiting out the
+                        # remaining 1/fps tick. Non-acting/blocked steps keep
+                        # the normal cadence.
+                        settle = (max(0.0, float(
+                            self.config.post_action_settle_s or 0.0))
+                            if step_acted else 0.0)
+                        if settle:
+                            settle_deadline = min(
+                                wait_deadline, time.monotonic() + settle)
+                            while time.monotonic() < settle_deadline:
+                                if (self._stop.is_set()
+                                        or self._steer_pending()):
+                                    break
+                                remaining = max(
+                                    0.0, settle_deadline - time.monotonic())
+                                newer = buffer.get_newer_than(
+                                    current.seq,
+                                    timeout=min(0.01, remaining))
+                                if newer is not None:
+                                    break
+                        if (newer is None and step_acted
+                                and not (self._stop.is_set()
+                                         or self._steer_pending())):
+                            requester = getattr(producer, "request_frame", None)
+                            if callable(requester):
+                                try:
+                                    requester()
+                                except Exception:
+                                    pass
+                    if newer is None:
+                        while time.monotonic() < wait_deadline:
+                            if self._stop.is_set() or self._steer_pending():
+                                break
+                            newer = buffer.get_newer_than(
+                                current.seq,
+                                timeout=min(
+                                    0.02,
+                                    max(0.0,
+                                        wait_deadline - time.monotonic())))
+                            if newer is not None:
+                                break
                 if (newer is None and not self._stop.is_set()
                         and not self._steer_pending()):
                     newer = buffer.get_latest(timeout=0.1)
@@ -986,7 +1504,7 @@ class AgentSession:
                     self._event(result, "error", "frame stream ended")
                     break
                 current = newer
-                recent.append(current)
+                _remember_recent(recent, current)
                 self._event(result, "perceived",
                             f"frame seq={current.seq} source={current.source}")
                 if self.config.retain_frames:  # explicit opt-in only
