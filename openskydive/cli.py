@@ -28,7 +28,7 @@ from .session import AgentSession, EscEscDetector, SessionConfig
 from .voice import (
     audio_segments, is_actionable_partial, resolve_audio_chunk_source,
     resolve_speech_input,
-    resolve_speech_output, resolve_speech_stream,
+    resolve_speech_output, resolve_speech_stream, tapped_chunks,
 )
 
 # Speed tiers (F13 local analogue): Skydive's Default/Fastest draw on
@@ -167,6 +167,15 @@ def _write_events_json(path, results) -> None:
                     "result_index": idx}) + "\n")
 
 
+def _set_listening(session, level) -> None:
+    """Update the session's listening level and notify the overlay
+    (when it supports the realtime listening indicator)."""
+    session.listening_level = level
+    setter = getattr(getattr(session, "overlay", None), "set_listening", None)
+    if setter is not None:
+        setter(level)
+
+
 def _run_voice_stream(session, stream, global_esc: bool = True,
                       toggle_shortcut: bool = False):
     """Early action (F3): each NEW actionable partial executes one
@@ -183,6 +192,7 @@ def _run_voice_stream(session, stream, global_esc: bool = True,
             partial = stream.next_partial(timeout=30)
             if partial is None:
                 break
+            _set_listening(session, 0.6)
             if partial != last_acted and is_actionable_partial(partial):
                 last_acted = partial
                 saved = session.config.max_steps
@@ -197,6 +207,7 @@ def _run_voice_stream(session, stream, global_esc: bool = True,
                 _print_result(result)
     finally:
         stream.close()
+        _set_listening(session, None)
     final = stream.last_partial or last_acted
     if final and final != last_acted:
         final_result = _run_instruction(session, final, "voice", global_esc,
@@ -312,7 +323,11 @@ def run_repl(args, session, speech_input) -> int:
             continue
         mode = "text"
         if line == "/voice":
-            transcript = speech_input.transcribe()
+            _set_listening(session, 0.3)
+            try:
+                transcript = speech_input.transcribe()
+            finally:
+                _set_listening(session, None)
             if not transcript:
                 print("voice: no transcript available (configure OPENSKYDIVE_STT_CMD); "
                       "type the instruction instead")
@@ -434,7 +449,10 @@ def main(argv=None) -> int:
         started = _time.monotonic()
         try:
             for i, seg in enumerate(
-                    audio_segments(source.chunks(), seg_bytes), 1):
+                    audio_segments(tapped_chunks(
+                        source.chunks(),
+                        lambda level: _set_listening(session, level)),
+                        seg_bytes), 1):
                 r = session.run_audio_instruction(seg)
                 results.append(r)
                 acts = "; ".join(r.executed)
@@ -448,6 +466,7 @@ def main(argv=None) -> int:
         except KeyboardInterrupt:
             print("(audio stream interrupted; stopping)")
         finally:
+            _set_listening(session, None)
             source.close()
         if args.events_json:
             _write_events_json(args.events_json, results)
@@ -469,7 +488,11 @@ def main(argv=None) -> int:
     if args.instruction or args.voice:
         instruction, mode = args.instruction or "", "text"
         if args.voice:
-            transcript = speech_input.transcribe()
+            _set_listening(session, 0.3)
+            try:
+                transcript = speech_input.transcribe()
+            finally:
+                _set_listening(session, None)
             if transcript:
                 instruction, mode = transcript, "voice"
             else:
