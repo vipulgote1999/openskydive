@@ -29,6 +29,16 @@ def _validate_font_size(value) -> int:
     return max(8, min(48, int(value)))
 
 
+CAPTION_TAG = "caption"
+ANNOTATE_TAG = "annotate"
+
+
+def screen_geometry(width: int, height: int) -> str:
+    """Tk window geometry covering the whole display at (0, 0) (F5):
+    annotate(x, y) then lands on the actual screen coordinates."""
+    return f"{int(width)}x{int(height)}+0+0"
+
+
 class HeadlessOverlay:
     name = "headless"
 
@@ -345,12 +355,24 @@ class TkOverlay:
             self.root.attributes("-alpha", 0.92)
         except Exception:
             pass
-        self.canvas = tk.Canvas(self.root, width=640, height=120, bg=bg,
+        # Screen-sized borderless canvas (F5): annotation coordinates
+        # are screen coordinates, so the canvas must span the display
+        # at (0, 0) for circles to land on the target element. (Not
+        # transparent over the desktop — documented SPEC F5 limit.)
+        self._screen_w = self.root.winfo_screenwidth()
+        self._screen_h = self.root.winfo_screenheight()
+        self.root.geometry(screen_geometry(self._screen_w, self._screen_h))
+        try:
+            self.root.overrideredirect(True)
+        except Exception:
+            pass
+        self.canvas = tk.Canvas(self.root, width=self._screen_w,
+                                height=self._screen_h, bg=bg,
                                 highlightthickness=0)
-        self.canvas.pack()
+        self.canvas.pack(fill="both", expand=True)
         stop = tk.Button(self.root, text="■ Stop OpenSkydive (Esc Esc)",
                          command=self.on_stop, bg="#b91c1c", fg="white")
-        stop.pack(fill="x")
+        stop.place(x=8, y=max(0, self._screen_h - 44))
         self._stop_button = stop
         self.pump()
 
@@ -361,12 +383,17 @@ class TkOverlay:
         except Exception:
             pass
 
+    def _draw_caption(self) -> None:
+        # Replace only the caption item — annotations must survive text
+        # updates (previously delete("all") wiped every circle).
+        self.canvas.delete(CAPTION_TAG)
+        self.canvas.create_text(12, 24, anchor="nw", fill=self.fg,
+                                text=self._last_text, tags=CAPTION_TAG,
+                                font=("TkDefaultFont", self._font_size))
+
     def show_text(self, text: str) -> None:
         self._last_text = text[:120]
-        self.canvas.delete("all")
-        self.canvas.create_text(12, 24, anchor="nw", fill=self.fg,
-                                text=self._last_text,
-                                font=("TkDefaultFont", self._font_size))
+        self._draw_caption()
         self.pump()
 
     def set_style(self, bg=None, fg=None, font_size=None) -> None:
@@ -378,17 +405,19 @@ class TkOverlay:
         if font_size is not None:
             self._font_size = _validate_font_size(font_size)
         if self._last_text:
-            self.canvas.delete("all")
-            self.canvas.create_text(12, 24, anchor="nw", fill=self.fg,
-                                    text=self._last_text,
-                                    font=("TkDefaultFont", self._font_size))
+            self._draw_caption()
         self.pump()
 
     def annotate(self, x: int, y: int, radius: int = 28, label: str = "") -> None:
         self.canvas.create_oval(x - radius, y - radius, x + radius, y + radius,
-                                outline="#facc15", width=4)
+                                outline="#facc15", width=4, tags=ANNOTATE_TAG)
         if label:
-            self.canvas.create_text(x, y - radius - 10, fill="#facc15", text=label)
+            self.canvas.create_text(x, y - radius - 10, fill="#facc15",
+                                    text=label, tags=ANNOTATE_TAG)
+        self.pump()
+
+    def clear_annotations(self) -> None:
+        self.canvas.delete(ANNOTATE_TAG)
         self.pump()
 
     def close(self) -> None:
