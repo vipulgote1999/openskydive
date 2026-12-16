@@ -7,6 +7,9 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
+from types import SimpleNamespace
+
+from openskydive.actions import Action
 from openskydive.frames import SyntheticFrameSource
 from openskydive.input_backends import SyntheticInputBackend
 from openskydive.overlay import HeadlessOverlay
@@ -21,9 +24,10 @@ from openskydive.webui import (
 
 
 class FakeSession:
-    def __init__(self, delay=0.0, fail=False):
+    def __init__(self, delay=0.0, fail=False, would_execute=None):
         self.delay = delay
         self.fail = fail
+        self.would_execute = list(would_execute or [])
         self.runs = []
         self.stopped = 0
         self.speeds = []
@@ -44,7 +48,8 @@ class FakeSession:
             time.sleep(self.delay)
         if callable(self.event_listener):
             self.event_listener(Event("executed", "risk=0", "click x=10 y=20", {"x": 10, "y": 20}))
-        return SessionResult(instruction=text, executed=["click x=10 y=20"])
+        return SessionResult(instruction=text, executed=["click x=10 y=20"],
+                             would_execute=list(self.would_execute))
 
     def stop(self):
         self.stopped += 1
@@ -56,6 +61,27 @@ class FakeSession:
     def queue_steer(self, text):
         self.steers.append(text)
         return len(self.steers)
+
+
+class ConfirmSession(FakeSession):
+    """FakeSession whose risky action calls guard.confirmer()."""
+
+    def __init__(self, timeout=0.6):
+        super().__init__()
+        self.confirmed = []
+        self.guard = SimpleNamespace(confirmer=lambda action: False)
+        self.config = SimpleNamespace(cursor_speed=1.0, confirm_via_ui=True,
+                                      confirm_timeout_s=timeout)
+
+    def run_instruction(self, text, input_mode="text"):
+        action = Action("send_message", {"text": "hi"}, "test")
+        approved = bool(self.guard.confirmer(action))
+        self.confirmed.append(approved)
+        return SessionResult(
+            instruction=text,
+            executed=[action.describe()] if approved else [],
+            denied=[] if approved else [action.describe()],
+        )
 
 
 class TestSessionEventListener(unittest.TestCase):
@@ -153,6 +179,94 @@ class TestWebUiController(unittest.TestCase):
         while ctl.running and time.time() < deadline:
             time.sleep(0.01)
 
+    def test_set_mode_updates_state_and_dry_run_turn_tracks_previews(self):
+        s = FakeSession(would_execute=["click x=9 y=9"])
+        ctl = WebUiController(s)
+        self.assertEqual(ctl.state()["mode"], "drive")
+        self.assertEqual(ctl.set_mode("dry-run"), "dry-run")
+        self.assertEqual(ctl.state()["mode"], "dry-run")
+        with self.assertRaises(ValueError):
+            ctl.set_mode("turbo")
+        self.assertTrue(ctl.submit("click the thing")[0])
+        deadline = time.time() + 2
+        while ctl.running and time.time() < deadline:
+            time.sleep(0.01)
+        turn = ctl.snapshot()["turns"][0]
+        self.assertEqual(turn["wouldExecute"], ["click x=9 y=9"])
+        self.assertTrue(turn["executed"])
+        # Mode is locked while a task is running.
+        s2 = FakeSession(delay=0.25)
+        ctl2 = WebUiController(s2)
+        self.assertTrue(ctl2.submit("work")[0])
+        with self.assertRaises(ValueError):
+            ctl2.set_mode("guide")
+        deadline = time.time() + 2
+        while ctl2.running and time.time() < deadline:
+            time.sleep(0.01)
+
+    def test_confirmation_card_approve_deny_timeout_and_stop(self):
+        # Approve path
+        s = ConfirmSession()
+        ctl = WebUiController(s)
+        q = ctl.subscribe()
+        self.assertTrue(ctl.submit("send hi")[0])
+        deadline = time.time() + 2
+        req = None
+        while time.time() < deadline:
+            try:
+                msg = q.get(timeout=0.05)
+            except Exception:
+                msg = None
+            if msg and msg.get("type") == "confirm_request":
+                req = msg["request"]
+                break
+        self.assertIsNotNone(req)
+        self.assertEqual(req["kind"], "send_message")
+        self.assertIn("send_message", req["action"])
+        self.assertEqual(ctl.snapshot()["pendingConfirm"]["id"], req["id"])
+        ok, err = ctl.confirm("wrong-id", True)
+        self.assertFalse(ok)
+        self.assertIn("match", err)
+        ok, err = ctl.confirm(req["id"], True)
+        self.assertTrue(ok, err)
+        deadline = time.time() + 2
+        while ctl.running and time.time() < deadline:
+            time.sleep(0.01)
+        self.assertEqual(s.confirmed, [True])
+        self.assertEqual(ctl.snapshot()["turns"][0]["status"], "done")
+        self.assertIsNone(ctl.snapshot()["pendingConfirm"])
+        kinds = []
+        while not q.empty():
+            kinds.append(q.get_nowait()["type"])
+        self.assertIn("confirm_resolved", kinds)
+
+        # Timeout auto-denies
+        s2 = ConfirmSession(timeout=0.15)
+        ctl2 = WebUiController(s2)
+        self.assertTrue(ctl2.submit("send hi")[0])
+        deadline = time.time() + 2
+        while ctl2.running and time.time() < deadline:
+            time.sleep(0.01)
+        self.assertEqual(s2.confirmed, [False])
+        self.assertEqual(ctl2.snapshot()["turns"][0]["status"], "done")
+        self.assertEqual(ctl2.snapshot()["turns"][0]["denied"],
+                         ["send_message text='hi'"])
+
+        # Stop while waiting unblocks as denied
+        s3 = ConfirmSession(timeout=5.0)
+        ctl3 = WebUiController(s3)
+        self.assertTrue(ctl3.submit("send hi")[0])
+        deadline = time.time() + 2
+        while ctl3.snapshot()["pendingConfirm"] is None and time.time() < deadline:
+            time.sleep(0.01)
+        self.assertIsNotNone(ctl3.snapshot()["pendingConfirm"])
+        ctl3.stop()
+        deadline = time.time() + 1
+        while ctl3.running and time.time() < deadline:
+            time.sleep(0.01)
+        self.assertFalse(ctl3.running)
+        self.assertEqual(s3.confirmed, [False])
+
     def test_snapshot_exposes_ui_state(self):
         s = FakeSession()
         s.listening_active = True
@@ -230,6 +344,12 @@ class TestWebUiServer(unittest.TestCase):
         status, body = _post(self.url + "/api/speed", {"value": "2.5"})
         self.assertEqual(status, 200)
         self.assertEqual(body["speed"], 2.5)
+        status, body = _post(self.url + "/api/mode", {"mode": "guide"})
+        self.assertEqual(status, 200)
+        self.assertEqual(body["mode"], "guide")
+        self.assertEqual(body["state"]["mode"], "guide")
+        status, body = _post(self.url + "/api/mode", {"mode": "nonsense"})
+        self.assertEqual(status, 400)
         status, body = _post(self.url + "/api/run", {"instruction": " "})
         self.assertEqual(status, 409)
         self.assertFalse(body["ok"])
