@@ -20,6 +20,25 @@ class StubSession:
         self.speeds.append(speed)
 
 
+class TestMakeRoot(unittest.TestCase):
+    def test_make_root_selects_toplevel_when_hosted(self):
+        # In-app hosting design: with a host parent, the control
+        # window is a Toplevel inside the host's Tk root (host owns
+        # the mainloop); without one it creates its own Tk root.
+        from openskydive.gui import _make_root
+
+        class FakeTk:
+            def Tk(self):
+                return "own-root"
+
+            def Toplevel(self, parent):
+                return ("toplevel", parent)
+
+        sentinel = object()
+        self.assertEqual(_make_root(FakeTk(), sentinel), ("toplevel", sentinel))
+        self.assertEqual(_make_root(FakeTk(), None), "own-root")
+
+
 class TestParseSpeed(unittest.TestCase):
     def test_parse_speed_clamps_to_session_range(self):
         self.assertEqual(parse_speed("2"), 2.0)
