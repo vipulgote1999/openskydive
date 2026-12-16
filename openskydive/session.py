@@ -54,6 +54,7 @@ class SessionConfig:
     max_steps: int = 25                 # planner steps per instruction
     frame_wait_timeout: float = 0.5     # max wait for the feed to advance per step
     max_seconds: float | None = None    # per-instruction wall-clock budget
+    usage_limit_s: float | None = None  # cumulative session budget (F13 local analogue)
     provider_timeout_s: float | None = None  # per-plan-call hang budget
     stream_frames: int = 8               # recent frames sent to plan_stream providers (F1)
     first_frame_timeout: float = 2.0     # initial frame wait (slow sources: portal)
@@ -97,6 +98,20 @@ class AgentSession:
         self._esc = EscEscDetector()
         self._expected_pointer = None
         self.state = "idle"
+        # Cumulative seconds spent inside run_instruction (acting +
+        # listening while running). Local analogue of Skydive usage
+        # limits drawn from a plan allowance (F13); see usage_report().
+        self.usage_used_s = 0.0
+
+    def usage_report(self) -> dict:
+        limit = self.config.usage_limit_s
+        return {
+            "used_s": round(self.usage_used_s, 3),
+            "limit_s": limit,
+            "remaining_s": (None if limit is None
+                            else round(max(0.0, limit - self.usage_used_s), 3)),
+            "exhausted": limit is not None and self.usage_used_s >= limit,
+        }
 
     # -- control surface (stop button / shortcut / Esc-Esc / REPL) -----
     def stop(self) -> None:
@@ -353,6 +368,15 @@ class AgentSession:
                     self._event(result, "deadline",
                                 f"exceeded {self.config.max_seconds}s budget")
                     break
+                if (self.config.usage_limit_s is not None
+                        and self.usage_used_s + (time.monotonic() - start_t)
+                        >= self.config.usage_limit_s):
+                    result.stopped_by = "usage-limit"
+                    self._event(result, "usage-limit",
+                                f"usage budget exhausted "
+                                f"({self.usage_report()['used_s']}s used, "
+                                f"limit {self.config.usage_limit_s}s)")
+                    break
                 if self._takeover_detected():
                     abort = self._wait_out_takeover(result)
                     if abort:
@@ -446,5 +470,6 @@ class AgentSession:
             producer.join(timeout=2)
             result.frames_produced = buffer.produced
             result.frames_consumed = buffer.consumed
+            self.usage_used_s += time.monotonic() - start_t
             if self.state == "running":
                 self.state = "idle"
