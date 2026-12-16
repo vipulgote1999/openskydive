@@ -602,3 +602,22 @@ OpenSkydive realtime-session benchmark (realtime-session)
 PASS realtime-session-loop: elapsed=0.068s step_median=Nonems frames=0 executed=['click x=7 y=8']
 ALL PASS: True
 ```
+
+## Loop 62 live X11 dexter-session test (recorded)
+
+Gated: xlib capture + DexterProvider(bridge) click at first xterm center transfers focus (xdotool getactivewindow):
+
+```
+test_dexter_bridge_click_transfers_xterm_focus (tests.test_live_x11.TestLiveX11DexterSession.test_dexter_bridge_click_transfers_xterm_focus) ... /data/data/com.termux/files/usr/lib/python3.13/subprocess.py:1140: ResourceWarning: subprocess 6262 is still running
+  _warn("subprocess %s is still running" % self.pid,
+ResourceWarning: Enable tracemalloc to get the object allocation traceback
+/data/data/com.termux/files/usr/lib/python3.13/subprocess.py:1140: ResourceWarning: subprocess 6264 is still running
+  _warn("subprocess %s is still running" % self.pid,
+ResourceWarning: Enable tracemalloc to get the object allocation traceback
+ok
+
+----------------------------------------------------------------------
+Ran 1 test in 7.185s
+
+OK
+```

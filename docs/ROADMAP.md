@@ -547,6 +547,14 @@ with the coalesced click.
 session path (chunks -> RealtimeAudioProvider fake transport ->
 click executed) — the last provider without a benchmark mode.
 
+## Loop 62 — live X11 dexter session (done, ongoing cycle)
+
+A gated X11 test drives an AgentSession via DexterProvider
+(shipped bridge) over xlib capture/xdotool input: the coalesced
+click at the first xterm's center transfers focus from the second
+xterm (xdotool `getactivewindow`), completing the Dexter live
+matrix (synthetic + portal + X11).
+
 ## Permanently out of scope (unchanged)
 
 macOS/Windows, proprietary OpenAI code/models/benchmark claims,
