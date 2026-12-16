@@ -97,8 +97,21 @@ class X11InputBackend:
         _run(["xdotool", "mousemove", str(x), str(y), "click", "--repeat", "2", "1"])
     def right_click(self, x, y): _run(["xdotool", "mousemove", str(x), str(y), "click", "3"])
     def drag(self, x1, y1, x2, y2):
-        _run(["xdotool", "mousemove", str(x1), str(y1), "mousedown", "1",
-              "mousemove", str(x2), str(y2), "mouseup", "1"])
+        # Stream intermediate motions with settle delays (live-proven
+        # under Xvfb+openbox): a single jump in one xdotool invocation
+        # does not engage the WM titlebar drag grab.
+        _run(["xdotool", "mousemove", str(x1), str(y1)])
+        time.sleep(0.3)
+        _run(["xdotool", "mousedown", "1"])
+        time.sleep(0.1)
+        steps = max(1, max(abs(x2 - x1), abs(y2 - y1)) // 20)
+        for i in range(1, steps + 1):
+            _run(["xdotool", "mousemove",
+                  str(x1 + (x2 - x1) * i // steps),
+                  str(y1 + (y2 - y1) * i // steps)])
+            time.sleep(0.05)
+        time.sleep(0.3)
+        _run(["xdotool", "mouseup", "1"])
     def scroll(self, direction, amount=3, x=None, y=None):
         btn = "4" if direction == "up" else "5"
         _run(["xdotool", "click", "--repeat", str(int(amount)), btn])
