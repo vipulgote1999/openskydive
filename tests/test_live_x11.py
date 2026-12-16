@@ -163,6 +163,112 @@ class TestLiveTkOverlayTransparency(unittest.TestCase):
             ov.close()
 
 
+class _ClickListener:
+    """Raw-X11 window under the overlay recording ButtonPress events
+    (root-space coordinates), proving input-shape click-through."""
+
+    def __init__(self):
+        import ctypes
+        self._ct = ctypes
+        x11 = ctypes.CDLL("libX11.so.6")
+        self._x11 = x11
+        x11.XOpenDisplay.restype = ctypes.c_void_p
+        x11.XOpenDisplay.argtypes = [ctypes.c_char_p]
+        self._dpy = x11.XOpenDisplay(None)
+        assert self._dpy, "XOpenDisplay failed"
+        x11.XDefaultScreen.restype = ctypes.c_int
+        x11.XDefaultScreen.argtypes = [ctypes.c_void_p]
+        x11.XRootWindow.restype = ctypes.c_ulong
+        x11.XRootWindow.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        root = x11.XRootWindow(self._dpy, x11.XDefaultScreen(self._dpy))
+        x11.XCreateSimpleWindow.restype = ctypes.c_ulong
+        x11.XCreateSimpleWindow.argtypes = [
+            ctypes.c_void_p, ctypes.c_ulong, ctypes.c_int, ctypes.c_int,
+            ctypes.c_uint, ctypes.c_uint, ctypes.c_uint,
+            ctypes.c_ulong, ctypes.c_ulong]
+        self._win = x11.XCreateSimpleWindow(
+            self._dpy, root, 0, 0, 1280, 800, 0, 0, 0xFFFFFF)
+        x11.XSelectInput.argtypes = [ctypes.c_void_p, ctypes.c_ulong,
+                                     ctypes.c_long]
+        x11.XSelectInput(self._dpy, self._win, 1 << 2)  # ButtonPressMask
+        x11.XMapWindow.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
+        x11.XMapWindow(self._dpy, self._win)
+        x11.XFlush.argtypes = [ctypes.c_void_p]
+        x11.XFlush(self._dpy)
+        x11.XPending.restype = ctypes.c_int
+        x11.XPending.argtypes = [ctypes.c_void_p]
+        x11.XNextEvent.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        self.events: list[tuple[int, int]] = []
+
+    def poll(self):
+        buf = self._ct.create_string_buffer(192)
+        while self._x11.XPending(self._dpy) > 0:
+            self._x11.XNextEvent(self._dpy, buf)
+            raw = buf.raw
+            if int.from_bytes(raw[0:4], "little", signed=True) == 4:  # ButtonPress
+                x_root = int.from_bytes(raw[72:76], "little", signed=True)
+                y_root = int.from_bytes(raw[76:80], "little", signed=True)
+                self.events.append((x_root, y_root))
+
+    def close(self):
+        try:
+            self._x11.XDestroyWindow.argtypes = [self._ct.c_void_p,
+                                                 self._ct.c_ulong]
+            self._x11.XDestroyWindow(self._dpy, self._win)
+            self._x11.XCloseDisplay.argtypes = [self._ct.c_void_p]
+            self._x11.XCloseDisplay(self._dpy)
+        except Exception:
+            pass
+
+
+@unittest.skipUnless(LIVE and HAVE_TK, "live Tk XShape click-through test needs display + tkinter")
+class TestLiveTkOverlayClickThrough(unittest.TestCase):
+    def test_transparent_region_clicks_through_button_still_works(self):
+        from openskydive.overlay import TkOverlay
+
+        listener = _ClickListener()
+        stopped = []
+        ov = TkOverlay(on_stop=lambda: stopped.append(True))
+        try:
+            ov.pump()
+            time.sleep(0.5)
+            ov.pump()
+            listener.poll()
+
+            def click_and_pump(x, y, settle=2.0):
+                subprocess.run(["xdotool", "mousemove", str(x), str(y),
+                                "click", "1"], timeout=10)
+                deadline = time.time() + settle
+                while time.time() < deadline:
+                    ov.pump()
+                    listener.poll()
+                    time.sleep(0.05)
+
+            # 1. Transparent region: listener window beneath receives it.
+            click_and_pump(200, 180)
+            self.assertTrue(
+                any(abs(x - 200) <= 2 and abs(y - 180) <= 2
+                    for x, y in listener.events),
+                f"transparent-region click did not reach window beneath: {listener.events}")
+            self.assertEqual(stopped, [])
+
+            # 2. Stop-button rect: overlay button receives it, listener doesn't.
+            listener.events.clear()
+            btn = ov._stop_button
+            bx = btn.winfo_rootx() + btn.winfo_width() // 2
+            by = btn.winfo_rooty() + btn.winfo_height() // 2
+            click_and_pump(bx, by)
+            self.assertEqual(stopped, [True],
+                             "stop button did not receive its click")
+            self.assertFalse(
+                any(abs(x - bx) <= 3 and abs(y - by) <= 3
+                    for x, y in listener.events),
+                f"button click leaked through to window beneath: {listener.events}")
+        finally:
+            ov.close()
+            listener.close()
+
+
 @unittest.skipUnless(LIVE and HAVE_TK, "live Tk control-window test needs display + tkinter")
 class TestLiveTkControlWindow(unittest.TestCase):
     def test_run_stop_and_speed_wiring(self):
