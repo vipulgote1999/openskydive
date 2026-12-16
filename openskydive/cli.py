@@ -18,7 +18,7 @@ from pathlib import Path
 from .frames import BackendUnavailable, resolve_frame_source
 from .input_backends import resolve_input_backend
 from .overlay import resolve_overlay
-from .globalkey import start_global_watcher, start_toggle_watcher
+from .globalkey import start_global_watcher, start_listen_watcher, start_toggle_watcher
 from .keywatch import KeyWatcher
 from .providers import ProviderError, resolve_provider
 from .safety import (
@@ -117,18 +117,28 @@ def _print_result(result, out=None) -> None:
 
 
 def _run_instruction(session, instruction: str, mode: str, global_esc: bool = True,
-                       inbox=None, toggle_shortcut: bool = False):
+                       inbox=None, toggle_shortcut: bool = False,
+                       listen_shortcut: bool = False, listen_ptt: bool = False):
     """Run one instruction with the Esc-Esc key watcher live on a TTY.
 
     The watcher thread owns stdin only for the duration of the run
     (raw mode on a real terminal, restored afterwards); the REPL/main
     thread is busy in the session loop meanwhile. Non-TTY stdin runs
     unwatched (stop still works via overlay button / session API).
-    """
+
+    With listen_shortcut/listen_ptt, the Ctrl+Space listen watcher
+    (toggle / push-to-talk) also lives for the duration of the run;
+    toggling listening on/off mid-run is persistent session state,
+    so ending the run (and its watcher) does not by itself
+    clear a toggled-on listening indicator."""
     watcher = KeyWatcher(session, fd=0, inbox=inbox)
     started = False
     grabber = start_global_watcher(session) if global_esc else None
     toggler = start_toggle_watcher(session) if toggle_shortcut else None
+    listener = None
+    if listen_shortcut or listen_ptt:
+        listener = start_listen_watcher(
+            session, mode="ptt" if listen_ptt else "toggle")
     # Lines typed while the task runs steer it between steps (F3);
     # unclaimed leftovers remain queued for the REPL afterwards.
     prev_inbox = getattr(session, "steer_inbox", None)
@@ -147,6 +157,8 @@ def _run_instruction(session, instruction: str, mode: str, global_esc: bool = Tr
             grabber.stop_watching()
         if toggler is not None:
             toggler.stop_watching()
+        if listener is not None:
+            listener.stop_watching()
 
 
 def _write_events_json(path, results) -> None:
@@ -169,7 +181,18 @@ def _write_events_json(path, results) -> None:
 
 def _set_listening(session, level) -> None:
     """Update the session's listening level and notify the overlay
-    (when it supports the realtime listening indicator)."""
+    (when it supports the realtime listening indicator).
+
+    Delegates to the session's own _set_listening when available so
+    there is a single notify path; a clear (None) while the session
+    is in persistent-listening mode restores the idle 0.0 level
+    instead — only stop_listening()/stop() may clear it for real."""
+    if level is None and getattr(session, "listening_active", False):
+        level = 0.0
+    session_setter = getattr(session, "_set_listening", None)
+    if callable(session_setter):
+        session_setter(level)
+        return
     session.listening_level = level
     setter = getattr(getattr(session, "overlay", None), "set_listening", None)
     if setter is not None:
@@ -177,7 +200,8 @@ def _set_listening(session, level) -> None:
 
 
 def _run_voice_stream(session, stream, global_esc: bool = True,
-                      toggle_shortcut: bool = False):
+                      toggle_shortcut: bool = False,
+                      listen_shortcut: bool = False, listen_ptt: bool = False):
     """Early action (F3): each NEW actionable partial executes one
     further lookahead step (max_steps=1 per new partial) while the
     stream continues; when it ends, continue with the final
@@ -200,7 +224,9 @@ def _run_voice_stream(session, stream, global_esc: bool = True,
                 try:
                     result = _run_instruction(
                         session, partial, "voice-partial", global_esc,
-                        toggle_shortcut=toggle_shortcut)
+                        toggle_shortcut=toggle_shortcut,
+                        listen_shortcut=listen_shortcut,
+                        listen_ptt=listen_ptt)
                 finally:
                     session.config.max_steps = saved
                 partial_results.append(result)
@@ -211,13 +237,95 @@ def _run_voice_stream(session, stream, global_esc: bool = True,
     final = stream.last_partial or last_acted
     if final and final != last_acted:
         final_result = _run_instruction(session, final, "voice", global_esc,
-                                   toggle_shortcut=toggle_shortcut)
+                                   toggle_shortcut=toggle_shortcut,
+                                   listen_shortcut=listen_shortcut,
+                                   listen_ptt=listen_ptt)
         _print_result(final_result)
     elif final and not partial_results:
         final_result = _run_instruction(session, final, "voice", global_esc,
-                                   toggle_shortcut=toggle_shortcut)
+                                   toggle_shortcut=toggle_shortcut,
+                                   listen_shortcut=listen_shortcut,
+                                   listen_ptt=listen_ptt)
         _print_result(final_result)
     return partial_results, final_result
+
+
+def _run_voice_audio_stream(session, source, seg_bytes: int,
+                              max_seconds=None, listen_shortcut: bool = False,
+                              listen_ptt: bool = False):
+    """Realtime audio loop: one guarded audio step per segment.
+
+    ``source`` is an already-started chunk source (``chunks()`` tapped
+    for the listening level, then segmented). Returns the list of
+    SessionResults for segments actually sent.
+
+    Listening gating: a segment is SENT to run_audio_instruction
+    only while ``session.listening_active``; segments arriving
+    while inactive are dropped (but consumed). With a listen
+    shortcut, the Ctrl+Space watcher lives for the loop's duration
+    and its callback (start/stop_listening) is what flips the gate
+    — toggling off mid-loop clears the pill immediately via that
+    callback, and the level tap below stops forwarding so the pill
+    cannot relight. Without any shortcut flag the legacy behaviour
+    is kept: listening is held active for the whole loop (so the
+    pill now survives between steps) and every segment is sent.
+    The loop ending (stream end / idle / interrupt / max-seconds)
+    is the close that ends persistent listening for this stream.
+    """
+    import time as _time
+
+    listen_enabled = bool(listen_shortcut or listen_ptt)
+    listener = None
+    if listen_enabled:
+        listener = start_listen_watcher(
+            session, mode="ptt" if listen_ptt else "toggle")
+    elif getattr(session, "start_listening", None) is not None:
+        session.start_listening()
+
+    def _tap(level):
+        # While a shortcut gates listening, taps only forward to
+        # the pill while active; while inactive they must not
+        # relight a pill the toggle just cleared.
+        if listen_enabled and not getattr(session, "listening_active", False):
+            return
+        _set_listening(session, level)
+
+    def _active() -> bool:
+        active = getattr(session, "listening_active", None)
+        if active is not None:
+            return bool(active)
+        return not listen_enabled
+
+    results = []
+    started = _time.monotonic()
+    try:
+        try:
+            for seg in audio_segments(
+                    tapped_chunks(source.chunks(), _tap), seg_bytes):
+                if not _active():
+                    continue  # dropped: toggled off (or stopped)
+                r = session.run_audio_instruction(seg)
+                results.append(r)
+                acts = "; ".join(getattr(r, "executed", []) or [])
+                idx = len(results)
+                print(f"audio segment {idx}: {r.stopped_by or 'ok'}"
+                      + (f" [{acts}]" if acts else ""))
+                if (max_seconds
+                        and _time.monotonic() - started >= max_seconds):
+                    break
+        except queue.Empty:
+            print("(audio stream idle; stopping)")
+        except KeyboardInterrupt:
+            print("(audio stream interrupted; stopping)")
+    finally:
+        if listener is not None:
+            listener.stop_watching()
+        stop_listening = getattr(session, "stop_listening", None)
+        if stop_listening is not None:
+            stop_listening()
+        else:
+            _set_listening(session, None)
+    return results
 
 
 def run_demo(args) -> int:
@@ -335,7 +443,9 @@ def run_repl(args, session, speech_input) -> int:
             line, mode = transcript, "voice"
         session.resume()
         result = _run_instruction(session, line, mode, args.global_esc, inbox=inbox,
-                                      toggle_shortcut=getattr(args, "toggle_shortcut", False))
+                                      toggle_shortcut=getattr(args, "toggle_shortcut", False),
+                                      listen_shortcut=getattr(args, "listen_shortcut", False),
+                                      listen_ptt=getattr(args, "listen_ptt", False))
         _print_result(result)
         repl_results.append(result)
         if getattr(args, "events_json", None):
@@ -373,6 +483,13 @@ def main(argv=None) -> int:
                         "best-effort, needs DISPLAY)")
     p.add_argument("--toggle-shortcut", action="store_true",
                    help="global Ctrl+Shift+O toggles the session stop while an instruction runs (X11, best-effort)")
+    p.add_argument("--listen-shortcut", action="store_true",
+                   help="global Ctrl+Space toggles persistent listening while an instruction/audio loop runs: "
+                        "press to start (pill stays until toggled off / session stopped / closed), press again to stop "
+                        "(X11, best-effort; in --voice-audio-stream segments are only sent while listening)")
+    p.add_argument("--listen-ptt", action="store_true",
+                   help="push-to-talk variant of --listen-shortcut: global Ctrl+Space starts listening on press "
+                        "and stops it on release (X11 Sync grab with immediate replay-before-callback + key-state polling; best-effort)")
     p.add_argument("--voice-stream", action="store_true",
                    help="streaming STT (OPENSKYDIVE_STT_STREAM_CMD): "
                         "act on the first actionable partial, then continue on the final")
@@ -443,30 +560,16 @@ def main(argv=None) -> int:
         # fresh frame (speak -> act -> re-perceive), until the recorder
         # ends, goes idle 30 s, or --max-seconds elapses. A finite
         # recorder clip yields its segments back-to-back (single-use).
-        import time as _time
+        # With --listen-shortcut/--listen-ptt the Ctrl+Space watcher
+        # gates sending (see _run_voice_audio_stream).
         seg_bytes = max(1, int(16000 * 2 * args.voice_audio_segment_s))
-        results = []
-        started = _time.monotonic()
         try:
-            for i, seg in enumerate(
-                    audio_segments(tapped_chunks(
-                        source.chunks(),
-                        lambda level: _set_listening(session, level)),
-                        seg_bytes), 1):
-                r = session.run_audio_instruction(seg)
-                results.append(r)
-                acts = "; ".join(r.executed)
-                print(f"audio segment {i}: {r.stopped_by or 'ok'}"
-                      + (f" [{acts}]" if acts else ""))
-                if (args.max_seconds
-                        and _time.monotonic() - started >= args.max_seconds):
-                    break
-        except queue.Empty:
-            print("(audio stream idle; stopping)")
-        except KeyboardInterrupt:
-            print("(audio stream interrupted; stopping)")
+            results = _run_voice_audio_stream(
+                session, source, seg_bytes,
+                max_seconds=args.max_seconds,
+                listen_shortcut=getattr(args, "listen_shortcut", False),
+                listen_ptt=getattr(args, "listen_ptt", False))
         finally:
-            _set_listening(session, None)
             source.close()
         if args.events_json:
             _write_events_json(args.events_json, results)
@@ -478,7 +581,9 @@ def main(argv=None) -> int:
             return 2
         partial_results, final_result = _run_voice_stream(
             session, stream, args.global_esc,
-            toggle_shortcut=getattr(args, "toggle_shortcut", False))
+            toggle_shortcut=getattr(args, "toggle_shortcut", False),
+            listen_shortcut=getattr(args, "listen_shortcut", False),
+            listen_ptt=getattr(args, "listen_ptt", False))
         if args.events_json:
             _write_events_json(args.events_json,
                                [*partial_results, final_result])
@@ -502,7 +607,9 @@ def main(argv=None) -> int:
                   file=sys.stderr)
             return 2
         result = _run_instruction(session, instruction, mode, args.global_esc,
-                                      toggle_shortcut=getattr(args, "toggle_shortcut", False))
+                                      toggle_shortcut=getattr(args, "toggle_shortcut", False),
+                                      listen_shortcut=getattr(args, "listen_shortcut", False),
+                                      listen_ptt=getattr(args, "listen_ptt", False))
         _print_result(result)
         if args.events_json:
             _write_events_json(args.events_json, [result])
