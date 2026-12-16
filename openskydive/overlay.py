@@ -449,6 +449,14 @@ class WaylandOverlay:
     notifications; set_style is validated+stored (daemon-specific
     visual styling is not applied here). Delivery failure is recorded
     (delivered=False), never crashes the session.
+    Positioned rendering is impossible on this path by protocol: the
+    Desktop Notifications spec/libnotify has no position hint —
+    `notify-send --help` exposes only urgency/timeout/icon/category/
+    generic hints, and placement is entirely daemon-controlled.
+    Annotations therefore carry their coordinates as text
+    ("◎ label (x, y)"); positioned circles exist only on the
+    layer-shell and Tk/XWayland paths, which auto-resolution tries
+    before this fallback.
     On Termux there is no Wayland notification daemon available
     (dunst is X11-only there; mako needs xproto/sd-bus-provider
     packages that Termux does not ship) — the notify path is proven
