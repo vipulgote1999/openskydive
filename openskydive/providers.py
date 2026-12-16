@@ -214,7 +214,16 @@ class OpenAICompatibleProvider:
             raise
         except Exception as exc:
             raise ProviderError(f"provider request/parse failed: {exc}") from exc
-        return [Action.from_dict(a, self.name) for a in parsed.get("actions", [])]
+        # Tolerant parse (live models occasionally emit malformed
+        # entries like {"wait": 2} or junk): skip bad entries, keep
+        # valid ones — one bad action must not kill the whole plan.
+        actions = []
+        for entry in parsed.get("actions", []) or []:
+            try:
+                actions.append(Action.from_dict(entry, self.name))
+            except Exception:
+                continue
+        return actions
 
     def _history_messages(self, history) -> list[dict]:
         return [{"role": "assistant", "content": str(past)}
