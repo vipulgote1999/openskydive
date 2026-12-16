@@ -442,5 +442,95 @@ class TestLivePortalHttpSession(unittest.TestCase):
                 server.kill()
 
 
+import json as _json
+
+
+def _sway_titles():
+    out = subprocess.run(["swaymsg", "-t", "get_tree"],
+                         capture_output=True, text=True, timeout=10)
+    titles = []
+
+    def walk(node):
+        if node.get("type") == "con" and node.get("name"):
+            titles.append(node["name"])
+        for child in node.get("nodes", []):
+            walk(child)
+
+    walk(_json.loads(out.stdout or "{}"))
+    return titles
+
+
+def _focused_id():
+    out = subprocess.run(["swaymsg", "-t", "get_tree"],
+                         capture_output=True, text=True, timeout=10)
+    found = []
+
+    def walk(node):
+        if node.get("focused"):
+            found.append(node.get("id"))
+        for child in node.get("nodes", []):
+            walk(child)
+
+    walk(_json.loads(out.stdout or "{}"))
+    return found[0] if found else None
+
+
+@unittest.skipUnless(
+    os.environ.get("OPENSKYDIVE_LIVE_PORTAL") == "1"
+    and os.environ.get("WAYLAND_DISPLAY")
+    and shutil.which("foot"),
+    "needs portal live wrapper (dbus+sway+pipewire+wireplumber+portal-wlr backend)")
+class TestLivePortalDexterSession(unittest.TestCase):
+    def test_dexter_bridge_click_transfers_focus(self):
+        import sys
+        from pathlib import Path
+        from unittest.mock import patch
+        from openskydive.input_backends import WaylandInputBackend
+        from openskydive.portal import PortalFrameSource
+        from openskydive.providers import DexterProvider
+        from openskydive.safety import SafetyGuard
+        from openskydive.session import AgentSession, SessionConfig
+
+        bridge = (Path(__file__).resolve().parent.parent
+                  / "scripts" / "dexter_bridge.py")
+        foot1 = subprocess.Popen(["foot"])
+        foot2 = None
+        src = None
+        try:
+            time.sleep(3.0)
+            foot2 = subprocess.Popen(["foot"])
+            time.sleep(3.0)
+            before = _focused_id()
+            self.assertTrue(before)
+            titles = _sway_titles()
+            if len(titles) >= 2:
+                target = (1280 // 4, 720 // 2)
+            else:
+                target = (1280 // 2, 720 // 2)
+            src = PortalFrameSource(capture_timeout=45)
+            with patch.dict(os.environ,
+                            {"OPENSKYDIVE_DEXTER_CMD":
+                             f"{sys.executable} {bridge}"}):
+                provider = DexterProvider()
+                session = AgentSession(
+                    src, WaylandInputBackend(), provider,
+                    guard=SafetyGuard(), overlay=None,
+                    config=SessionConfig(fps=1, frame_wait_timeout=25.0,
+                                         first_frame_timeout=60.0,
+                                         max_steps=2))
+                result = session.run_instruction(
+                    f"click at {target[0]}, {target[1]}")
+            self.assertTrue(any("click" in e for e in result.executed),
+                            result.events)
+            time.sleep(1.0)
+            self.assertNotEqual(_focused_id(), before)
+        finally:
+            if src is not None:
+                src.close()
+            foot1.terminate()
+            if foot2 is not None:
+                foot2.terminate()
+
+
 if __name__ == "__main__":
     unittest.main()
