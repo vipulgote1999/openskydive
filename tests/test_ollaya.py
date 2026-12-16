@@ -224,7 +224,7 @@ class TestOllayaDecider(unittest.TestCase):
 
     def test_state_forms_and_compact_json_body(self):
         cases = [
-            ("text_only", "Open the editor", None, "Open the editor"),
+            ("text_only", "Open the editor", None, "User says: Open the editor"),
             ("state_only", "", {"mode": "drive"}, {"mode": "drive"}),
             ("both", "Open", {"mode": "drive"}, {"text": "Open", "state": {"mode": "drive"}}),
             ("empty", "", None, ""),
@@ -832,6 +832,68 @@ class TestOllayaEnvironment(unittest.TestCase):
             with self.subTest(kwargs=kwargs):
                 with self.assertRaises(ValueError):
                     OllayaDecider(**kwargs)
+
+
+
+class TestOllayaHttpPolicy(unittest.TestCase):
+    def test_non_loopback_and_credential_urls_rejected_redacted(self):
+        state_secret = "TOP-SECRET-STATE-TEXT"
+        key_secret = "sk-ollaya-key-secret-123"
+        bad_urls = (
+            "http://203.0.113.10:11435",
+            "https://10.0.0.5:11435",
+            "ws://127.0.0.1:11435",
+            "http://127.0.0.1:99999",
+            "127.0.0.1:11435",
+            "http://bob:pwsecret123@127.0.0.1:11435"
+            "?token=querysecret123456",
+            "https://bob:pwsecret123@localhost:11435",
+        )
+        for url in bad_urls:
+            with self.subTest(url=url):
+                decider = OllayaDecider(
+                    base_url=url, api_key=key_secret, timeout=0.1
+                )
+                with mock.patch(
+                    "openskydive.ollaya.urllib.request.urlopen",
+                    side_effect=AssertionError("must not call urlopen"),
+                ) as urlopen:
+                    with self.assertRaises(DecisionError) as ctx:
+                        run(
+                            decider.decide(
+                                [addressed_to_agent()],
+                                text=state_secret,
+                                state={"secret": state_secret},
+                            )
+                        )
+                urlopen.assert_not_called()
+                message = str(ctx.exception)
+                self.assertIn("ollaya endpoint rejected", message)
+                for leaked in (
+                    "pwsecret123",
+                    "querysecret123456",
+                    "bob",
+                    state_secret,
+                    key_secret,
+                    "203.0.113.10",
+                    "10.0.0.5",
+                ):
+                    self.assertNotIn(leaked, message)
+
+    def test_local_https_loopback_is_accepted(self):
+        decider = OllayaDecider(
+            base_url="https://127.0.0.1:11435", api_key="k", timeout=0.1
+        )
+        with mock.patch(
+            "openskydive.ollaya.urllib.request.urlopen",
+            side_effect=OSError("connection refused"),
+        ) as urlopen:
+            with self.assertRaises(DecisionError) as ctx:
+                run(decider.decide([addressed_to_agent()], text="Open"))
+        self.assertTrue(urlopen.called)
+        message = str(ctx.exception)
+        self.assertIn("ollaya request failed", message)
+        self.assertNotIn("endpoint rejected", message)
 
 
 if __name__ == "__main__":

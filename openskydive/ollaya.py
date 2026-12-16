@@ -16,6 +16,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import json
+import logging
 import math
 import os
 import re
@@ -25,7 +26,9 @@ import urllib.error
 import urllib.request
 from typing import Any, Callable, Sequence
 
+from . import logging_utils as _logging_utils
 from .decide import Answer, DecisionError, MalformedDecisionError, Question
+from .netpolicy import URLPolicyError, validate_local_provider_url
 
 Transport = Callable[[dict[str, Any]], Any]
 
@@ -34,6 +37,63 @@ DEFAULT_BASE_URL = "http://127.0.0.1:11435"
 DEFAULT_TIMEOUT = 3.0
 
 _SAFE_ERROR_CODE = re.compile(r"^[A-Za-z0-9_.:-]{1,64}$")
+
+
+def _logging_active() -> bool:
+    try:
+        return _logging_utils.get_logging_state() is not None
+    except Exception:
+        return False
+
+
+def _safe_log_endpoint(url: Any, *secrets: Any) -> str:
+    try:
+        text = str(url)
+    except Exception:
+        return "<unprintable>"
+    try:
+        text = re.sub(r"(?i)(://)[^/@?#]*@", r"\1[redacted]@", text)
+        if "?" in text:
+            text = text.split("?", 1)[0] + "?[redacted]"
+        if "#" in text:
+            text = text.split("#", 1)[0] + "#[redacted]"
+        extras = tuple(
+            secret for secret in secrets
+            if isinstance(secret, str) and len(secret) >= 8
+        )
+        return _logging_utils.redact(text, extras)
+    except Exception:
+        try:
+            return _logging_utils.redact(str(url))
+        except Exception:
+            return "[redacted]"
+
+
+def _redact_error(exc: Any, secret: str = "") -> str:
+    try:
+        extra = (secret,) if isinstance(secret, str) and len(secret) >= 8 else ()
+        if isinstance(exc, BaseException):
+            text = f"{type(exc).__name__}: {exc}"
+        else:
+            text = str(exc)
+        return _logging_utils.redact(text, extra)
+    except Exception:
+        return "<error>"
+
+
+def _answer_log_dict(answer: Answer) -> dict[str, Any]:
+    return {
+        "name": answer.name,
+        "kind": answer.kind,
+        "probability": answer.probability,
+        "choice": answer.choice,
+        "probabilities": (dict(answer.probabilities)
+                          if isinstance(answer.probabilities, dict) else None),
+        "score": answer.score,
+        "confidence": answer.confidence,
+        "latency_ms": answer.latency_ms,
+        "backend": answer.backend,
+    }
 
 # Low -> high risk labels for the common risk() scales.  Other score
 # questions get neutral "N of highest" level descriptions.
@@ -225,6 +285,23 @@ class OllayaDecider:
         if any(ch.isspace() for ch in model):
             raise ValueError("ollaya model must not contain whitespace")
         self.model = model
+        # Voice-gate calibration threshold: concise noul wording + plain
+        # "User says: ..." state scores laya commands high (>=0.707) and
+        # chatter lower; 0.60 separates them.  decima:small is an
+        # experimental fallback (weak/noisy) with a lower threshold.
+        threshold_raw = os.environ.get(
+            "OPENSKYDIVE_OLLAYA_ADDRESSED_THRESHOLD", "").strip()
+        threshold: float | None = None
+        if threshold_raw:
+            try:
+                parsed = float(threshold_raw)
+            except ValueError:
+                parsed = 0.0
+            if math.isfinite(parsed) and 0.0 < parsed <= 1.0:
+                threshold = parsed
+        if threshold is None:
+            threshold = 0.60 if self.model.casefold().startswith("laya") else 0.30
+        self.addressed_threshold = threshold
 
         if base_url is None:
             base_url = (
@@ -250,6 +327,25 @@ class OllayaDecider:
         self.api_key = api_key.strip() if isinstance(api_key, str) else ""
         self._transport = transport
         self.keep_alive = keep_alive
+        try:
+            if len(self.api_key) >= 8:
+                _logging_utils.remember_secret(self.api_key)
+        except Exception:
+            pass
+        if _logging_active():
+            try:
+                _logging_utils.log_event("config", "ollaya_init", {
+                    "model": self.model,
+                    "endpoint": _safe_log_endpoint(
+                        self.base_url.rstrip("/") + "/api/decide",
+                        self.api_key),
+                    "timeout": self.timeout,
+                    "addressed_threshold": self.addressed_threshold,
+                    "has_api_key": bool(self.api_key),
+                    "keep_alive": bool(self.keep_alive),
+                }, level=logging.DEBUG, component="ollaya")
+            except Exception:
+                pass
 
     def _local_answer(self, q: Question) -> Answer:
         options = list(q.options or [])
@@ -297,7 +393,7 @@ class OllayaDecider:
         if text and state is not None:
             value: Any = {"text": text, "state": state}
         elif text:
-            value = text
+            value = f"User says: {text}"
         elif state is not None:
             value = state
         else:
@@ -347,6 +443,14 @@ class OllayaDecider:
         return payload
 
     def _post(self, payload: dict[str, Any]) -> str:
+        try:
+            validate_local_provider_url(
+                self.base_url, allowed_schemes=("http", "https")
+            )
+        except URLPolicyError as exc:
+            raise DecisionError(
+                f"ollaya endpoint rejected: {exc}"
+            ) from exc
         url = self.base_url.rstrip("/") + "/api/decide"
         headers = {
             "Content-Type": "application/json",
@@ -450,65 +554,154 @@ class OllayaDecider:
     ) -> list[Answer]:
         if not questions:
             return []
-        if images:
-            raise DecisionError(
-                "ollaya decider is text-only; images are not supported"
-            )
-        seen: set[str] = set()
-        for q in questions:
-            if q.name in seen:
-                raise DecisionError(f"duplicate question name: {q.name!r}")
-            seen.add(q.name)
-
+        active = _logging_active()
         start = time.perf_counter()
-        local_answers: dict[int, Answer] = {}
-        remote: list[tuple[int, Question]] = []
-        for index, q in enumerate(questions):
-            if q.kind == "choice" and len(q.options or []) < 2:
-                local_answers[index] = self._local_answer(q)
-            else:
-                remote.append((index, q))
-
-        remote_answers: dict[str, Answer] = {}
-        if remote:
-            payload = self._build_payload(
-                [q for _, q in remote], text, images, state
-            )
-            try:
-                if self._transport is not None:
-                    response = self._transport(payload)
-                    if inspect.isawaitable(response):
-                        response = await response
-                else:
-                    response = await asyncio.to_thread(self._post, payload)
-            except DecisionError:
-                raise
-            except urllib.error.HTTPError as exc:
-                raise DecisionError(_http_error_message(exc)) from exc
-            except (urllib.error.URLError, TimeoutError, socket.timeout, OSError) as exc:
-                raise DecisionError(_network_error_message(exc)) from exc
-            except Exception as exc:
+        payload: dict[str, Any] | None = None
+        response_for_log: Any = None
+        answers_log: list[dict[str, Any]] = []
+        error_for_log: str | None = None
+        local_questions = 0
+        remote_questions = 0
+        try:
+            if images:
                 raise DecisionError(
-                    f"ollaya request failed: {type(exc).__name__}"
-                ) from exc
-
-            answers_raw = _extract_answers(response)
-            for _, q in remote:
-                if q.name not in answers_raw:
-                    raise MalformedDecisionError(
-                        f"ollaya response missing answer for {q.name!r}"
-                    )
-                remote_answers[q.name] = self._parse_answer(
-                    q, answers_raw[q.name]
+                    "ollaya decider is text-only; images are not supported"
                 )
+            seen: set[str] = set()
+            for q in questions:
+                if q.name in seen:
+                    raise DecisionError(f"duplicate question name: {q.name!r}")
+                seen.add(q.name)
 
-        elapsed_ms = (time.perf_counter() - start) * 1000.0
-        out: list[Answer] = []
-        for index, q in enumerate(questions):
-            answer = (
-                local_answers[index] if index in local_answers
-                else remote_answers[q.name]
-            )
-            answer.latency_ms = elapsed_ms
-            out.append(answer)
-        return out
+            local_answers: dict[int, Answer] = {}
+            remote: list[tuple[int, Question]] = []
+            for index, q in enumerate(questions):
+                if q.kind == "choice" and len(q.options or []) < 2:
+                    local_answers[index] = self._local_answer(q)
+                else:
+                    remote.append((index, q))
+            local_questions = len(local_answers)
+            remote_questions = len(remote)
+
+            remote_answers: dict[str, Answer] = {}
+            if remote:
+                payload = self._build_payload(
+                    [q for _, q in remote], text, images, state
+                )
+                try:
+                    if self._transport is not None:
+                        response = self._transport(payload)
+                        if inspect.isawaitable(response):
+                            response = await response
+                    else:
+                        response = await asyncio.to_thread(self._post, payload)
+                except DecisionError as exc:
+                    error_for_log = _redact_error(exc, self.api_key)
+                    raise
+                except urllib.error.HTTPError as exc:
+                    message = _http_error_message(exc)
+                    error_for_log = _redact_error(message, self.api_key)
+                    raise DecisionError(message) from exc
+                except (urllib.error.URLError, TimeoutError, socket.timeout,
+                        OSError) as exc:
+                    message = _network_error_message(exc)
+                    error_for_log = _redact_error(message, self.api_key)
+                    raise DecisionError(message) from exc
+                except Exception as exc:
+                    message = (
+                        f"ollaya request failed: {type(exc).__name__}")
+                    error_for_log = _redact_error(
+                        f"{message}: {exc}", self.api_key)
+                    raise DecisionError(message) from exc
+
+                response_for_log = response
+                answers_raw = _extract_answers(response)
+                for _, q in remote:
+                    if q.name not in answers_raw:
+                        raise MalformedDecisionError(
+                            f"ollaya response missing answer for {q.name!r}"
+                        )
+                    remote_answers[q.name] = self._parse_answer(
+                        q, answers_raw[q.name]
+                    )
+
+            elapsed_ms = (time.perf_counter() - start) * 1000.0
+            out: list[Answer] = []
+            for index, q in enumerate(questions):
+                answer = (
+                    local_answers[index] if index in local_answers
+                    else remote_answers[q.name]
+                )
+                answer.latency_ms = elapsed_ms
+                out.append(answer)
+            answers_log = [_answer_log_dict(answer) for answer in out]
+            return out
+        except BaseException as exc:
+            if error_for_log is None:
+                error_for_log = _redact_error(exc, self.api_key)
+            raise
+        finally:
+            if active:
+                try:
+                    response_log = {
+                        "raw": response_for_log,
+                        "answers": answers_log,
+                        "predicate_probs": {
+                            item.get("name"): item.get("probability")
+                            for item in answers_log
+                            if item.get("kind") == "predicate"
+                        },
+                        "probabilities": {
+                            item.get("name"): item.get("probabilities")
+                            for item in answers_log
+                            if item.get("probabilities") is not None
+                        },
+                        "confidence": {
+                            item.get("name"): item.get("confidence")
+                            for item in answers_log
+                            if item.get("confidence") is not None
+                        },
+                    }
+                    parsed_raw = response_for_log
+                    if isinstance(parsed_raw, (bytes, bytearray)):
+                        parsed_raw = parsed_raw.decode("utf-8", "replace")
+                    if isinstance(parsed_raw, str):
+                        try:
+                            parsed_raw = json.loads(parsed_raw)
+                        except Exception:
+                            parsed_raw = None
+                    if isinstance(parsed_raw, dict):
+                        if "usage" in parsed_raw:
+                            response_log["usage"] = parsed_raw.get("usage")
+                    validation_error = (
+                        payload is None and response_for_log is None
+                        and error_for_log is not None)
+                    _logging_utils.log_model_call(
+                        "decide.ollaya",
+                        model=self.model,
+                        backend=f"ollaya:{self.model}",
+                        endpoint=_safe_log_endpoint(
+                            self.base_url.rstrip("/") + "/api/decide",
+                            self.api_key),
+                        request=payload,
+                        response=response_log,
+                        duration_ms=round(
+                            (time.perf_counter() - start) * 1000.0, 3),
+                        status="error" if error_for_log is not None else "ok",
+                        error=error_for_log,
+                        extra={
+                            "api_key": (
+                                _logging_utils.MARK if self.api_key else ""),
+                            "has_api_key": bool(self.api_key),
+                            "transport": (
+                                "injected" if self._transport is not None
+                                else "urllib"),
+                            "addressed_threshold": self.addressed_threshold,
+                            "local_questions": local_questions,
+                            "remote_questions": remote_questions,
+                            "validation_error": bool(validation_error),
+                            "timeout": self.timeout,
+                        },
+                    )
+                except Exception:
+                    pass
