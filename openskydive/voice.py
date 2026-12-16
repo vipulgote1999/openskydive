@@ -297,6 +297,24 @@ class StreamingAudioChunkSource:
             self._thread.join(timeout=2.0)
 
 
+def audio_segments(chunks, segment_bytes: int):
+    """Yield fixed-size audio segments (each a one-chunk list) from a
+    chunk stream, flushing the remainder at EOF. This is the
+    realtime loop's segmentation: the caller runs one fresh-frame
+    audio step per segment instead of draining the whole stream
+    into a single clip (the pre-existing one-step behavior)."""
+    if segment_bytes <= 0:
+        raise ValueError("segment_bytes must be positive")
+    buf = bytearray()
+    for chunk in chunks:
+        buf += bytes(chunk)
+        while len(buf) >= segment_bytes:
+            yield [bytes(buf[:segment_bytes])]
+            del buf[:segment_bytes]
+    if buf:
+        yield [bytes(buf)]
+
+
 def resolve_audio_chunk_source():
     cmd = os.environ.get("OPENSKYDIVE_RECORD_STREAM_CMD", "").strip()
     if cmd:
