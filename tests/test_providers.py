@@ -302,6 +302,67 @@ class TestRealHttpProvider(unittest.TestCase):
         self.assertEqual(seen["path"], "/v1/chat/completions")
 
 
+class TestHybridProvider(unittest.TestCase):
+    def _providers(self, dexter_actions, llm_actions, dexter_raises=False):
+        from openskydive.providers import HybridProvider
+
+        class Fake:
+            def __init__(self, actions, raises=False):
+                self.actions = actions
+                self.raises = raises
+                self.calls = []
+
+            def plan(self, instruction, frame, history):
+                self.calls.append(instruction)
+                if self.raises:
+                    raise RuntimeError("dexter down")
+                return list(self.actions)
+
+            def plan_stream(self, instruction, frames, history):
+                self.calls.append(instruction)
+                if self.raises:
+                    raise RuntimeError("dexter down")
+                return list(self.actions)
+
+        dex = Fake(dexter_actions, raises=dexter_raises)
+        llm = Fake(llm_actions)
+        return HybridProvider(dex, llm), dex, llm
+
+    def test_click_instruction_routes_to_dexter(self):
+        h, dex, llm = self._providers(
+            [Action("click", {"x": 1, "y": 2})], [Action("type", {"text": "x"})])
+        acts = h.plan("Click the center of the screen", FRAME, [])
+        self.assertEqual([a.kind for a in acts], ["click"])
+        self.assertEqual(llm.calls, [])
+
+    def test_type_instruction_routes_to_llm(self):
+        h, dex, llm = self._providers(
+            [Action("move", {"x": 1, "y": 2})], [Action("type", {"text": "hi"})])
+        acts = h.plan("type hello world", FRAME, [])
+        self.assertEqual([a.kind for a in acts], ["type"])
+        self.assertEqual(dex.calls, [])
+
+    def test_dexter_empty_first_step_falls_back_to_llm(self):
+        h, dex, llm = self._providers([], [Action("click", {"x": 3, "y": 4})])
+        acts = h.plan("Click the Apply button", FRAME, [])
+        self.assertEqual([a.kind for a in acts], ["click"])
+        self.assertEqual(len(llm.calls), 1)
+
+    def test_dexter_failure_falls_back_to_llm(self):
+        h, dex, llm = self._providers([], [Action("click", {"x": 3, "y": 4})],
+                                      dexter_raises=True)
+        acts = h.plan("Click the Apply button", FRAME, [])
+        self.assertEqual([a.kind for a in acts], ["click"])
+
+    def test_dexter_done_not_overridden_after_progress(self):
+        # Once actions executed (history non-empty), dexter's empty
+        # (done) is respected — no llm second-guessing mid-task.
+        h, dex, llm = self._providers([], [Action("click", {"x": 3, "y": 4})])
+        acts = h.plan("Click the Apply button", FRAME, ["click x=1 y=2"])
+        self.assertEqual(acts, [])
+        self.assertEqual(llm.calls, [])
+
+
 class TestRealtimeAudioProvider(unittest.TestCase):
     def test_plan_text_path_maps_function_calls(self):
         sent = []
