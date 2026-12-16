@@ -14,6 +14,7 @@ from __future__ import annotations
 import statistics
 import time
 
+from .actions import Action
 from .frames import SyntheticFrameSource
 from .input_backends import SyntheticInputBackend
 from .overlay import HeadlessOverlay
@@ -728,6 +729,126 @@ def format_live_report(report: dict) -> str:
         lines.append(f"{verdict} {t['name']}: elapsed={t['elapsed_s']}s "
                      f"detail={t['detail']}")
     lines.append(f"ALL PASS: {report['all_passed']}")
+    return "\n".join(lines)
+
+
+# Reaction targets transcribed from OpenAI's published Skydive
+# evaluation video (60 s dot-click runs): reaction = appear→click.
+# Ours are a local pipeline measurement (mock-class planner), NOT a
+# model-speed claim — see run_reaction_benchmark().
+REACTION_TARGETS = {
+    "chatgpt_computer_use": {"median_ms": 4656, "clicks_per_minute": 12.0},
+    "skydive_default": {"median_ms": 278, "clicks_per_minute": 210},
+    "skydive_fastest": {"median_ms": 178, "clicks_per_minute": 322},
+}
+
+
+def _find_white_box_centroid(frame) -> tuple[int, int] | None:
+    """Centroid of pure-white pixels (the synthetic moving box is the
+    only pure-white region in SyntheticFrameSource frames)."""
+    px = frame.pixels
+    if not px or not frame.width or not frame.height:
+        return None
+    sx = sy = n = 0
+    w = frame.width
+    for i in range(0, len(px) - 2, 3):
+        if px[i] == 255 and px[i + 1] == 255 and px[i + 2] == 255:
+            p = i // 3
+            sx += p % w
+            sy += p // w
+            n += 1
+    if not n:
+        return None
+    return (sx // n, sy // n)
+
+
+class DotReactionProvider:
+    """Reaction-test planner: click the moving box's centroid each
+    step, `clicks` times, then planner-done. Stands in for a vision
+    model at zero inference latency so the harness measures the
+    local perceive→plan→act pipeline (grab + pacing + session loop)."""
+
+    name = "dot-reaction"
+
+    def __init__(self, clicks: int = 20):
+        self.remaining = clicks
+
+    def plan(self, instruction, frame, history):
+        if self.remaining <= 0:
+            return []
+        centre = _find_white_box_centroid(frame)
+        if centre is None:
+            return []
+        self.remaining -= 1
+        return [Action("click", {"x": centre[0], "y": centre[1]}, self.name)]
+
+    def plan_stream(self, instruction, frames, history):
+        if not frames:
+            return []
+        return self.plan(instruction, frames[-1], history)
+
+
+def run_reaction_benchmark(clicks: int = 20, cursor_speed: float = 1.0,
+                           fps: float = 50.0) -> dict:
+    """Dot-reaction measurement in the eval video's units: per click,
+    perceived(frame ts)→executed(ts) from session events. Local
+    pipeline only (zero-latency pixel-scan planner, synthetic source,
+    executor pacing included) — comparable in shape to OpenAI's
+    278 ms (Default) / 178 ms (Fastest) model-reaction numbers, not
+    a claim of matching model latency."""
+    session = AgentSession(
+        SyntheticFrameSource(320, 200), SyntheticInputBackend(),
+        DotReactionProvider(clicks), guard=SafetyGuard(),
+        overlay=HeadlessOverlay(),
+        config=SessionConfig(fps=fps, cursor_speed=cursor_speed,
+                             frame_wait_timeout=0.05,
+                             max_steps=clicks + 2))
+    result = session.run_instruction("click the moving box")
+    reactions_ms = []
+    last_perceived_ts = None
+    for ev in result.events:
+        if ev.kind == "perceived":
+            last_perceived_ts = ev.ts
+        elif ev.kind == "executed" and last_perceived_ts is not None:
+            reactions_ms.append(round((ev.ts - last_perceived_ts) * 1000, 2))
+            last_perceived_ts = None
+    median_ms = (round(statistics.median(reactions_ms), 2)
+                 if reactions_ms else None)
+    return {
+        "clicks": len(reactions_ms),
+        "requested_clicks": clicks,
+        "median_reaction_ms": median_ms,
+        "min_reaction_ms": min(reactions_ms) if reactions_ms else None,
+        "max_reaction_ms": max(reactions_ms) if reactions_ms else None,
+        "clicks_per_minute": (round(60000.0 / median_ms, 1)
+                              if median_ms else None),
+        "cursor_speed": cursor_speed,
+        "fps": fps,
+        "targets": {k: dict(v) for k, v in REACTION_TARGETS.items()},
+        "passed": len(reactions_ms) >= clicks,
+        "note": ("local pipeline only (pixel-scan planner, synthetic "
+                 "source); targets are OpenAI eval-video model numbers"),
+    }
+
+
+def format_reaction_report(report: dict) -> str:
+    lines = [
+        "OpenSkydive reaction benchmark (synthetic dot, local pipeline)",
+        f"clicks: {report['clicks']}/{report['requested_clicks']} "
+        f"median reaction: {report['median_reaction_ms']} ms "
+        f"(min {report['min_reaction_ms']} / max {report['max_reaction_ms']})",
+        f"rate: {report['clicks_per_minute']} clicks/min "
+        f"(cursor_speed={report['cursor_speed']}, fps={report['fps']})",
+        "OpenAI eval-video targets (for shape comparison only): "
+        f"ChatGPT Computer Use {REACTION_TARGETS['chatgpt_computer_use']['median_ms']} ms / "
+        f"{REACTION_TARGETS['chatgpt_computer_use']['clicks_per_minute']} clicks/min; "
+        f"Skydive Default {REACTION_TARGETS['skydive_default']['median_ms']} ms / "
+        f"{REACTION_TARGETS['skydive_default']['clicks_per_minute']} clicks/min; "
+        f"Skydive Fastest {REACTION_TARGETS['skydive_fastest']['median_ms']} ms / "
+        f"{REACTION_TARGETS['skydive_fastest']['clicks_per_minute']} clicks/min",
+        f"note: {report['note']}",
+        f"ALL PASS: {report['passed']}",
+    ]
     return "\n".join(lines)
 
 
