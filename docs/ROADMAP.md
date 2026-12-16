@@ -563,6 +563,13 @@ realtime transport: the returned click executes via wlvirtual and
 transfers foot focus (sway node id), proving the audio-driven
 live path with a fake transport (real endpoint still unverified).
 
+## Loop 64 — live X11 realtime audio session (done, ongoing cycle)
+
+A gated X11 test drives `run_audio_instruction` over xlib capture
+with recorder chunks (fake realtime transport): the click executes
+via xdotool and transfers xterm focus — completing the realtime
+live matrix (synthetic + portal + X11) with fake transports.
+
 ## Permanently out of scope (unchanged)
 
 macOS/Windows, proprietary OpenAI code/models/benchmark claims,

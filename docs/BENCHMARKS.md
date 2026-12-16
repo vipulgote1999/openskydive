@@ -651,3 +651,25 @@ OK
 warn: terminal.c:2034: slave exited with signal 1 (Hangup)
 warn: terminal.c:2034: slave exited with signal 1 (Hangup)
 ```
+
+## Loop 64 live X11 realtime audio session (recorded)
+
+Gated: recorder chunks -> realtime fake transport -> xlib frame -> xdotool click transfers xterm focus:
+
+```
+test_audio_chunks_click_transfers_xterm_focus (tests.test_live_x11.TestLiveX11RealtimeSession.test_audio_chunks_click_transfers_xterm_focus) ... /data/data/com.termux/files/usr/lib/python3.13/subprocess.py:1140: ResourceWarning: subprocess 7566 is still running
+  _warn("subprocess %s is still running" % self.pid,
+ResourceWarning: Enable tracemalloc to get the object allocation traceback
+/data/data/com.termux/files/usr/lib/python3.13/subprocess.py:1140: ResourceWarning: subprocess 7569 is still running
+  _warn("subprocess %s is still running" % self.pid,
+ResourceWarning: Enable tracemalloc to get the object allocation traceback
+/data/data/com.termux/files/usr/lib/python3.13/unittest/case.py:606: ResourceWarning: unclosed file <_io.BufferedReader name=4>
+  if method() is not None:
+ResourceWarning: Enable tracemalloc to get the object allocation traceback
+ok
+
+----------------------------------------------------------------------
+Ran 1 test in 5.783s
+
+OK
+```
