@@ -1,6 +1,7 @@
 import threading
 import time
 import unittest
+from unittest.mock import patch
 
 from openskydive.server_lifecycle import ServerIdleManager, port_ready
 
@@ -308,6 +309,47 @@ class TestServerIdleManager(unittest.TestCase):
                                        timeout=0.5))
         finally:
             srv.close()
+
+
+
+class TestPortReadyPolicy(unittest.TestCase):
+    def test_rejects_non_loopback_wss_userinfo_and_bad_urls_without_connect(self):
+        bad_urls = (
+            "ws://203.0.113.10:8765/ws",
+            "ws://192.168.1.10:8765/ws",
+            "wss://127.0.0.1:8765/ws",
+            "ws://alice:supersecretpw@127.0.0.1:8765/ws",
+            "ws://127.0.0.1:0/ws",
+            "ws://127.0.0.1:99999/ws",
+            "ws://127.0.0.1:abc/ws",
+            "http://127.0.0.1:8765/ws",
+            "127.0.0.1:8765",
+            "",
+        )
+        for url in bad_urls:
+            with self.subTest(url=url):
+                with patch(
+                    "openskydive.server_lifecycle.socket.create_connection",
+                    side_effect=AssertionError("must not connect"),
+                ) as connect:
+                    self.assertFalse(port_ready(url, timeout=0.1))
+                connect.assert_not_called()
+
+    def test_port_ready_uses_validated_loopback_host_and_port(self):
+        class FakeConn:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+        with patch(
+            "openskydive.server_lifecycle.socket.create_connection",
+            return_value=FakeConn(),
+        ) as connect:
+            self.assertTrue(port_ready("ws://localhost:18765/ws",
+                                       timeout=0.5))
+        connect.assert_called_once_with(("localhost", 18765), timeout=0.5)
 
 
 if __name__ == "__main__":

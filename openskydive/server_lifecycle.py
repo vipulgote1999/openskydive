@@ -24,12 +24,43 @@ server keeps working exactly as before.
 from __future__ import annotations
 
 import atexit
+import logging
 import os
 import socket
 import subprocess
 import threading
 import time
-from urllib.parse import urlparse
+
+from . import logging_utils as _logging_utils
+from .netpolicy import URLPolicyError, validate_local_provider_url
+
+_LOG_TEXT_LIMIT = 300
+
+
+def _logging_active() -> bool:
+    try:
+        return _logging_utils.get_logging_state() is not None
+    except Exception:
+        return False
+
+
+def _safe_text(value, limit: int = _LOG_TEXT_LIMIT) -> str:
+    try:
+        return _logging_utils.redact(str(value))[:limit]
+    except Exception:
+        return "<unprintable>"
+
+
+def _log_lifecycle(event: str, data: dict | None = None, *,
+                   level: int = logging.INFO) -> None:
+    if not _logging_active():
+        return
+    try:
+        _logging_utils.log_event(
+            "lifecycle", event, data or {}, level=level,
+            component="model_lifecycle")
+    except Exception:
+        pass
 
 DEFAULT_IDLE_UNLOAD_S = 60.0
 DEFAULT_SERVICE = "dexter-server.service"
@@ -76,13 +107,21 @@ def gpu_available_mb():
 
 def port_ready(url: str, timeout: float = 0.5) -> bool:
     """True when the server's websocket port accepts TCP connections
-    (the upstream Dexter server only binds after loading weights)."""
+    (the upstream Dexter server only binds after loading weights).
+
+    Only loopback ``ws://`` URLs without userinfo are probed; non-loopback,
+    ``wss://``, malformed or credential-bearing URLs return False without
+    opening a socket."""
     try:
-        u = urlparse(url)
-        host = u.hostname or "127.0.0.1"
-        port = u.port or (443 if u.scheme == "wss" else 80)
+        parsed = validate_local_provider_url(url, allowed_schemes=("ws",))
+        host = parsed.hostname
+        port = parsed.port if parsed.port is not None else 80
+        if not host:
+            return False
         with socket.create_connection((host, port), timeout=timeout):
             return True
+    except (URLPolicyError, OSError, ValueError):
+        return False
     except Exception:
         return False
 
@@ -194,8 +233,20 @@ class ServerIdleManager:
 
     # -- public lifecycle ------------------------------------------------
     def _set_status(self, text: str, kind: str) -> None:
+        old_text, old_kind = self.status_text, self.status_kind
         self.status_text = text
         self.status_kind = kind
+        if (old_text, old_kind) != (text, kind):
+            _log_lifecycle(
+                "status",
+                {
+                    "service": self.service,
+                    "kind": kind,
+                    "previous_kind": old_kind or None,
+                    "text": _safe_text(text),
+                },
+                level=logging.INFO,
+            )
 
     def touch(self) -> None:
         with self._lock:
@@ -217,11 +268,21 @@ class ServerIdleManager:
         Starts the service if needed and waits until ready (TCP port
         open or supplied ``ready`` callback). Returns True when ready."""
         if not self.available():
+            _log_lifecycle(
+                "ensure_loaded_skipped",
+                {"service": self.service, "reason": "manager unavailable"},
+                level=logging.DEBUG,
+            )
             return False
         with self._lock:
             self.last_activity = self._clock()
             if self.active():
                 self._set_status("model loaded", "loaded")
+                _log_lifecycle(
+                    "already_loaded",
+                    {"service": self.service},
+                    level=logging.DEBUG,
+                )
                 return True
         # An externally-started server already listening is fine even
         # if systemd reports inactive — do not try to start another.
@@ -230,6 +291,11 @@ class ServerIdleManager:
                 if ready():
                     self._set_status("model loaded", "loaded")
                     self.touch()
+                    _log_lifecycle(
+                        "already_loaded",
+                        {"service": self.service, "source": "ready_probe"},
+                        level=logging.DEBUG,
+                    )
                     return True
             except Exception:
                 pass
@@ -239,17 +305,38 @@ class ServerIdleManager:
             except Exception:
                 gfree = None
             if gfree is not None and gfree < self.min_load_gpu_mb:
-                self._log(
+                reason = (
                     f"insufficient free GPU memory for model "
                     f"({gfree:.0f} MB free < {self.min_load_gpu_mb:g} MB "
                     f"required) — not loading")
+                _log_lifecycle(
+                    "load_blocked",
+                    {
+                        "service": self.service,
+                        "reason": reason,
+                        "gpu_free_mb": round(float(gfree), 1),
+                        "min_load_gpu_mb": self.min_load_gpu_mb,
+                    },
+                    level=logging.WARNING,
+                )
+                self._log(reason)
                 self._set_status(
                     f"model not loaded — low GPU memory "
                     f"({gfree:.0f} MB free)", "blocked")
                 return False
+        _log_lifecycle(
+            "start",
+            {"service": self.service, "reason": "ensure_loaded"},
+            level=logging.INFO,
+        )
         self._log(f"starting {self.service} (loading model)")
         self._set_status("model loading…", "loading")
         if not self._runner("start"):
+            _log_lifecycle(
+                "start_failed",
+                {"service": self.service, "error": "service start failed"},
+                level=logging.WARNING,
+            )
             self._log("failed to start service")
             self._set_status("model not loaded — service start failed",
                              "blocked")
@@ -262,17 +349,32 @@ class ServerIdleManager:
                 # (Type=simple); a supplied readiness probe waits for
                 # the websocket port / handshake.
                 if check is None:
+                    _log_lifecycle(
+                        "loaded",
+                        {"service": self.service},
+                        level=logging.INFO,
+                    )
                     self._log("model loaded")
                     self._set_status("model loaded", "loaded")
                     return True
                 try:
                     if check():
+                        _log_lifecycle(
+                            "loaded",
+                            {"service": self.service},
+                            level=logging.INFO,
+                        )
                         self._log("model loaded")
                         self._set_status("model loaded", "loaded")
                         return True
                 except Exception:
                     pass
             time.sleep(0.25)
+        _log_lifecycle(
+            "load_timeout",
+            {"service": self.service, "timeout_s": float(timeout_s)},
+            level=logging.WARNING,
+        )
         self._log("timed out waiting for model to load")
         self._set_status("model not loaded — load timed out", "blocked")
         return False
@@ -292,14 +394,31 @@ class ServerIdleManager:
                 return False
             if not self.available() or not self.active():
                 return False
+            _log_lifecycle(
+                "idle_unload",
+                {"service": self.service, "idle_s": self.idle_s},
+                level=logging.INFO,
+            )
             self._log(f"app idle for {self.idle_s:g}s — "
                       f"unloading model (stopping {self.service})")
             ok = self._runner("stop")
             if ok:
+                _log_lifecycle(
+                    "unloaded",
+                    {"service": self.service, "reason": "idle",
+                     "idle_s": self.idle_s},
+                    level=logging.INFO,
+                )
                 self._log("model unloaded (memory freed)")
                 self._set_status(
                     f"model unloaded — idle {self.idle_s:g}s",
                     "idle-unloaded")
+            else:
+                _log_lifecycle(
+                    "stop_failed",
+                    {"service": self.service, "reason": "idle"},
+                    level=logging.WARNING,
+                )
             return bool(ok)
 
     def check_memory_pressure(self) -> bool:
@@ -328,12 +447,29 @@ class ServerIdleManager:
                           f"{self.min_gpu_mb:g} MB)")
         if reason is None:
             return False
+        _log_lifecycle(
+            "memory_unload",
+            {"service": self.service, "reason": reason},
+            level=logging.INFO,
+        )
         self._log(f"memory pressure: {reason} — unloading model")
         ok = self._runner("stop")
         if ok:
+            _log_lifecycle(
+                "unloaded",
+                {"service": self.service, "reason": "memory_pressure",
+                 "detail": reason},
+                level=logging.INFO,
+            )
             self._log("model unloaded (memory freed)")
             self._set_status(f"model unloaded — {reason}",
                              "memory-unloaded")
+        else:
+            _log_lifecycle(
+                "stop_failed",
+                {"service": self.service, "reason": "memory_pressure"},
+                level=logging.WARNING,
+            )
         return bool(ok)
 
     def start_monitor(self) -> None:
@@ -341,12 +477,23 @@ class ServerIdleManager:
         if self.idle_s <= 0 or self._thread is not None:
             return
         if not self.available():
+            _log_lifecycle(
+                "monitor_skipped",
+                {"service": self.service, "reason": "manager unavailable"},
+                level=logging.DEBUG,
+            )
             return
         self._stop_evt = threading.Event()
         self._thread = threading.Thread(
             target=self._monitor, daemon=True,
             name="openskydive-model-idle")
         self._thread.start()
+        _log_lifecycle(
+            "monitor_started",
+            {"service": self.service, "idle_s": self.idle_s,
+             "poll_s": self.poll_s},
+            level=logging.INFO,
+        )
 
     def _monitor(self) -> None:
         evt = self._stop_evt
@@ -354,14 +501,23 @@ class ServerIdleManager:
             try:
                 if not self.check_memory_pressure():
                     self.check_idle()
-            except Exception:
-                pass
+            except Exception as exc:
+                _log_lifecycle(
+                    "monitor_error",
+                    {"service": self.service, "error": _safe_text(exc)},
+                    level=logging.WARNING,
+                )
 
     def shutdown(self, stop_service: bool = True) -> None:
         """App exit: stop the monitor and unload the model."""
         if self._shutdown_done:
             return
         self._shutdown_done = True
+        _log_lifecycle(
+            "shutdown",
+            {"service": self.service, "stop_service": bool(stop_service)},
+            level=logging.INFO,
+        )
         evt = self._stop_evt
         if evt is not None:
             evt.set()
@@ -370,9 +526,20 @@ class ServerIdleManager:
             self._thread = None
         if stop_service and self.available() and self.active():
             if self._runner("stop"):
+                _log_lifecycle(
+                    "unloaded",
+                    {"service": self.service, "reason": "app_exit"},
+                    level=logging.INFO,
+                )
                 self._log("app exit — model unloaded (service stopped)")
                 self._set_status("model unloaded — app exit",
                                  "idle-unloaded")
+            else:
+                _log_lifecycle(
+                    "stop_failed",
+                    {"service": self.service, "reason": "app_exit"},
+                    level=logging.WARNING,
+                )
 
 
 # -- module singleton ----------------------------------------------------
@@ -389,6 +556,11 @@ def configure(idle_s: float | None = None) -> None:
     _idle_override = float(idle_s)
     if _manager is not None:
         _manager.idle_s = float(idle_s)
+    _log_lifecycle(
+        "configured",
+        {"idle_s": float(idle_s)},
+        level=logging.DEBUG,
+    )
 
 
 def get_server_manager() -> ServerIdleManager:
