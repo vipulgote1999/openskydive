@@ -149,6 +149,16 @@ class TestOpenAICompatibleProvider(unittest.TestCase):
         self.assertIn("newest frame", low)
         self.assertIn("not visible", low)
 
+    def test_prompts_teach_dialog_mnemonic_confirm(self):
+        # Dialog-confirm grounding (Calc save flow): Enter alone did
+        # not confirm the native save dialog; prompts must teach the
+        # button-mnemonic keyboard fallback (Alt+S for Save).
+        from openskydive.providers import _PLAN_SYSTEM, _SYSTEM
+        for prompt in (_SYSTEM, _PLAN_SYSTEM):
+            low = prompt.lower()
+            self.assertIn("mnemonic", low)
+            self.assertIn("alt+s", low)
+
     def test_malformed_action_entries_are_skipped_not_fatal(self):
         # Live deepseek at stream_frames=1 returned {"wait": 2}
         # (no "kind") — one malformed entry must not kill the whole
