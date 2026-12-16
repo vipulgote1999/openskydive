@@ -21,37 +21,84 @@ gpt-6.2-sol as planner); OpenSkydive does not reproduce or claim them.
 
 ## How OpenSkydive uses it
 
-`--backend dexter` selects `DexterProvider` (see `openskydive/providers.py`):
+`--backend dexter` selects `DexterProvider` (see `openskydive/providers.py`).
+The provider speaks the server's **real binary `vla_protocol`** (msgpack
+over websocket, protocol v106 — not JSON gestures):
 
-- Sends the current instruction + latest frame (in memory only) to a
-  Dexter server at `OPENSKYDIVE_DEXTER_WS_URL` (default
-  `ws://127.0.0.1:8765/ws`) using the `websockets` library if installed.
-- Maps returned gestures (`move`/`click`/`double_click`/`right_click`/
-  `scroll`/`hold`, integer x/y, `status`) onto OpenSkydive `Action`s, which
-  then still pass through the safety guard and the Linux input backend —
-  Dexter never touches the desktop directly in OpenSkydive.
-- Without `websockets` or a reachable server it fails with setup
-  instructions instead of pretending to work. The gesture-mapping logic
-  is unit-tested with a fake transport (no GPU, no 4.4 GB download).
+1. **Probe at startup** (`--backend dexter`): a config handshake; the reply
+   `server_config` names the model (`dexter-1-0.8b`) and is printed in the
+   provider notice. The upstream server only starts listening *after* the
+   weights are loaded, so an answered handshake proves the model is loaded.
+   (An unrelated process merely holding the port fails this probe.)
+2. **Per plan step**: `view` (display/wanted rects) → `warmup` (server runs
+   a probe forward pass on our JPEG; cached server-side per capture size)
+   → `session_begin` → `instruction` → 12 `obs` messages (JPEG frames at
+   the server-fitted capture size, cursor state, increasing frame ids) →
+   `ActionsMessage` rows `[x_norm, y_norm, left, right, scroll]`.
+3. Rows map to OpenSkydive `Action`s (`dexter_rows_to_actions`): press
+   onsets → click / double-click / right-click at the predicted point,
+   scroll rows → scroll, motion-only chunks → move. Step status
+   `complete`/`impossible` is latched per instruction so the session loop
+   terminates instead of re-issuing the same final click. Every action
+   still passes the safety guard and OpenSkydive's own input backend —
+   Dexter never touches the desktop directly in OpenSkydive.
 
-Weights are **never bundled** (`model.safetensors` is 4,433,456,944 bytes).
-Serve it yourself, per Steelman Labs:
+Frames too small for a served capture grid (e.g. the 320×200 synthetic
+source) fall back to a virtual served-size display (1366×768) with the
+frame stretched to it; coordinates scale back to frame pixels.
+
+Client dependencies are optional and version-pinned (the transport fails
+with an install hint otherwise):
+
+```bash
+pip install 'openskydive[dexter]'   # websockets>=16,<17, msgpack, Pillow
+# (websockets 10.x is too old: it has no websockets.sync.client)
+```
+
+The legacy `OPENSKYDIVE_DEXTER_CMD` JSON bridge (gestures on stdout) still
+works as an alternative transport and is unchanged.
+
+## Running the real model server
+
+Weights are **never bundled** (`pretrained_model/model.safetensors` is
+4,433,456,944 bytes; the server downloads them from Hugging Face on first
+start). Serve it yourself, per Steelman Labs (repo layout v0.1.2:
+`src/server`, Python ≥3.13 via `uv`):
 
 ```bash
 git clone https://github.com/Steelman-Labs/dexter
-cd dexter/server
-uv sync
-uv run dexter-server serve --host 127.0.0.1 --port 8765 --device cuda:0   # GPU
-pip install websockets   # client side, only needed for --backend dexter
-OPENSKYDIVE_DEXTER_WS_URL=ws://127.0.0.1:8765/ws \
+cd dexter/src/server
+uv sync    # heavy: torch (CUDA) + lerobot + transformers + flash-linear-attention
+uv run dexter-server serve --host 127.0.0.1 --port 8766 --device cuda:0
+```
+
+Then use it from OpenSkydive:
+
+```bash
+OPENSKYDIVE_DEXTER_WS_URL=ws://127.0.0.1:8766/ws \
   python -m openskydive --backend dexter --instruction 'Click the Apply button'
 ```
 
-Hardware reality (vendor-stated): a 4090-class GPU is the intended serve
-target; Apple-silicon MLX works but at 700 ms+/step with degraded quality.
-This ARM/Termux development host cannot serve it, so live Dexter inference
-is **partial/not-verified** here — the provider, mapping and safety path
-are verified; the model server is the user's machine.
+Notes:
+
+- Upstream examples use port 8765; if another app already holds that port,
+  serve on a free one (e.g. 8766) and set `OPENSKYDIVE_DEXTER_WS_URL`
+  accordingly. Only one client session holds the server at a time.
+- If the server was started with `DEXTER_SERVER_KEY`, set the same value
+  in `OPENSKYDIVE_DEXTER_KEY` on the client side.
+- Raise `OPENSKYDIVE_PROVIDER_TIMEOUT` above the default 30 s when serving
+  on CPU (one forward pass can take much longer than on GPU).
+
+## Hardware reality
+
+Vendor-stated: a 4090-class GPU is the intended serve target (the upstream
+PyTorch server loads the checkpoint in fp32 — ~4.4 GB of weights plus
+activations — so plan VRAM headroom accordingly); Apple-silicon MLX works
+but at 700 ms+/step with degraded quality. CPU serving (`--device cpu`)
+also loads and runs the same code path, just far slower per step.
+
+On this development host (RTX 3050 6 GB, x86_64): see the live-load record
+in `SPEC.md` E8 / CHANGELOG for the measured result.
 
 Linux notes from Steelman Labs' client: X11 via XTEST/XInput2; Wayland via
 `xdg-desktop-portal` RemoteDesktop/ScreenCast + PipeWire (GNOME 46
