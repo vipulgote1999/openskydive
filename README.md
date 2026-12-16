@@ -113,8 +113,10 @@ or retained by OpenSkydive.
 - No ChatGPT-style in-app entry point: launch is the `openskydive`
   command / `openskydive.desktop` icon, and the global toggle shortcut
   (`--toggle-shortcut`, Ctrl+Shift+O) is X11-only.
-- Live Dexter-1 inference: verified via fake transport; serving the
-  model needs GPU-class hardware (not this dev host).
+- Live Dexter-1 inference: verified 2026-12-16 on this host (RTX 3050
+  6 GB — upstream server on `cuda:0`, ~300 ms/model call; predicted
+  actions executed on the synthetic backend, real-frame plan verified
+  without executing). See `docs/DEXTER.md`.
 - Tk overlay: live-verified under Xvfb (draw changes the screenshot;
   stop button fires). Physical xdotool click dispatch could not be
   observed under Termux Xvfb (widget-invoke verified instead), and a
