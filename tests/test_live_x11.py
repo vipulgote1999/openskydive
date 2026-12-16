@@ -183,5 +183,64 @@ class TestLiveX11Drag(unittest.TestCase):
             wm.terminate()
 
 
+@unittest.skipUnless(
+    LIVE, "needs DISPLAY + xdotool/scrot/xterm (see module docstring)")
+class TestLiveX11DexterSession(unittest.TestCase):
+    def _active(self):
+        return subprocess.run(
+            ["xdotool", "getactivewindow"], capture_output=True,
+            text=True, timeout=10).stdout.strip()
+
+    def _win(self, name):
+        out = subprocess.run(
+            ["xdotool", "search", "--name", name], capture_output=True,
+            text=True, timeout=10).stdout.strip().splitlines()
+        return out[0].strip() if out else None
+
+    def test_dexter_bridge_click_transfers_xterm_focus(self):
+        import sys
+        from pathlib import Path
+        from unittest.mock import patch
+        from openskydive.frames import XlibFrameSource
+        from openskydive.input_backends import X11InputBackend
+        from openskydive.providers import DexterProvider
+        from openskydive.safety import SafetyGuard
+        from openskydive.session import AgentSession, SessionConfig
+
+        bridge = (Path(__file__).resolve().parent.parent
+                  / "scripts" / "dexter_bridge.py")
+        t1 = subprocess.Popen(
+            ["xterm", "-T", "dex-one", "-geometry", "80x24+50+50"])
+        t2 = None
+        try:
+            time.sleep(2.0)
+            t2 = subprocess.Popen(
+                ["xterm", "-T", "dex-two", "-geometry", "80x24+400+50"])
+            time.sleep(2.0)
+            win1 = self._win("dex-one")
+            self.assertTrue(win1, "first xterm not found")
+            self.assertNotEqual(self._active(), win1)
+            cx, cy = 290, 215
+            with patch.dict(os.environ,
+                            {"OPENSKYDIVE_DEXTER_CMD":
+                             f"{sys.executable} {bridge}"}):
+                provider = DexterProvider()
+                session = AgentSession(
+                    XlibFrameSource(), X11InputBackend(), provider,
+                    guard=SafetyGuard(), overlay=None,
+                    config=SessionConfig(fps=1, frame_wait_timeout=2.0,
+                                         first_frame_timeout=10.0,
+                                         max_steps=2))
+                result = session.run_instruction(f"click at {cx}, {cy}")
+            self.assertTrue(any("click" in e for e in result.executed),
+                            result.events)
+            time.sleep(1.0)
+            self.assertEqual(self._active(), win1)
+        finally:
+            t1.terminate()
+            if t2 is not None:
+                t2.terminate()
+
+
 if __name__ == "__main__":
     unittest.main()
