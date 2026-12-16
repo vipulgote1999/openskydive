@@ -337,7 +337,7 @@ def main(argv=None) -> int:
                    help="open the Tk control window (instruction entry, Run/Stop, cursor speed); needs tkinter + DISPLAY")
     p.add_argument("--instruction", help="run one instruction and exit")
     p.add_argument("--backend", default="auto",
-                   choices=["auto", "mock", "dexter", "openai-compatible", "fallback", "realtime-audio"])
+                   choices=["auto", "mock", "dexter", "hybrid", "openai-compatible", "fallback", "realtime-audio"])
     p.add_argument("--display-backend", default="auto",
                    choices=["auto", "synthetic", "x11", "wayland", "portal"])
     p.add_argument("--overlay", default="auto", choices=["auto", "headless", "tk"])
