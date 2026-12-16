@@ -70,13 +70,23 @@ def _nb_tokens(text: str) -> list[str]:
     return re.findall(r"[a-z0-9_$()/.-]+", (text or "").lower())
 
 
+def _nb_features(text: str) -> list[str]:
+    """Word tokens (weighted x2) plus character trigrams of the
+    normalized text — trigrams let unseen word variants (e.g.
+    'backups' vs 'backup') inherit signal from seed phrases."""
+    words = _nb_tokens(text)
+    norm = " " + " ".join(words) + " "
+    grams = [norm[i:i + 3] for i in range(len(norm) - 2)] if len(norm) >= 3 else []
+    return words * 2 + grams
+
+
 def _build_nb():
     vocab: set[str] = set()
     counts: dict[str, dict[str, int]] = {"risky": {}, "safe": {}}
     totals = {"risky": 0, "safe": 0}
     for label, corpus in (("risky", _NB_RISKY), ("safe", _NB_SAFE)):
         for phrase in corpus:
-            for tok in _nb_tokens(phrase):
+            for tok in _nb_features(phrase):
                 vocab.add(tok)
                 counts[label][tok] = counts[label].get(tok, 0) + 1
                 totals[label] += 1
@@ -153,7 +163,7 @@ class SafetyGuard:
         Tiny embedded corpus + Laplace smoothing; observability
         signal only — check() verdicts remain rule-based."""
         import math
-        toks = _nb_tokens(text)
+        toks = _nb_features(text)
         scores = {}
         for label in ("risky", "safe"):
             total = _NB_TOTALS[label] + len(_NB_VOCAB)
