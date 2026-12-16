@@ -36,6 +36,18 @@ class TestPortalProbeParsing(unittest.TestCase):
         self.assertIsNone(
             portal_probe.extract_stream_node("(uint32 1, @a{sv} {})"))
 
+    def test_extract_stream_info_includes_source_type(self):
+        screen = ("(uint32 0, {'streams': <[(uint32 31, "
+                  "{'source_type': <uint32 1>})]>})")
+        window = ("(uint32 0, {'streams': <[(uint32 41, "
+                  "{'source_type': <uint32 2>})]>})")
+        info = portal_probe.extract_stream_info(screen)
+        self.assertEqual((info.node_id, info.source_type), (31, 1))
+        self.assertEqual(portal_probe.extract_stream_info(window),
+                         (41, 2))
+        self.assertEqual(portal_probe.extract_stream_info(""),
+                         (None, None))
+
     def test_gst_capture_argv(self):
         argv = portal_probe.gst_capture_argv(31, "/tmp/frame.png", timeout=9)
         self.assertIn("pipewiresrc", argv)

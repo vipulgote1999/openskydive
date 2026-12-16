@@ -15,6 +15,7 @@ import os
 import re
 import subprocess
 import sys
+from typing import NamedTuple
 
 DEST = "org.freedesktop.portal.Desktop"
 PATH = "/org/freedesktop/portal/desktop"
@@ -37,9 +38,24 @@ def parse_response_code(text: str) -> int | None:
     return int(m.group(1)) if m else None
 
 
+class StreamInfo(NamedTuple):
+    node_id: int | None
+    source_type: int | None
+
+
+def extract_stream_info(text: str) -> StreamInfo:
+    raw = text if isinstance(text, str) else ""
+    m = re.search(r"streams': <\[\((?:uint32 )?(\d+),", raw)
+    if not m:
+        return StreamInfo(None, None)
+    tail = raw[m.end():m.end() + 4096]
+    source = re.search(r"'source_type'\s*:\s*<uint32\s+(\d+)>", tail)
+    return StreamInfo(int(m.group(1)),
+                      int(source.group(1)) if source else None)
+
+
 def extract_stream_node(text: str) -> int | None:
-    m = re.search(r"streams': <\[\((?:uint32 )?(\d+),", text or "")
-    return int(m.group(1)) if m else None
+    return extract_stream_info(text).node_id
 
 
 def gst_capture_argv(node_id: int, out_path: str, timeout: int = 12) -> list[str]:
