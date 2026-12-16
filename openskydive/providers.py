@@ -1586,8 +1586,17 @@ class D1OmniProvider:
                     criteria[f"{row}-{col}"] = f"{row} row, {col} column"
             images = [f"data:image/png;base64,{base64.b64encode(png).decode()}"]
         state = instruction
-        if history:
-            state += "\nAlready done previously: " + "; ".join(history[-5:])
+        # Only executed actions are "already done"; conversation
+        # renderings ("user: <instruction>", "agent: ...") are passed
+        # in the shared history by AgentSession but must NOT be folded
+        # into the state. Live D1 bug: the first step included
+        # "Already done previously: user: Click the D1 Target button",
+        # pushing the done gate high so the model returned [] and the
+        # session stopped before clicking anything.
+        done = [str(h) for h in history or []
+                if str(h) and not str(h).startswith(("user:", "agent:"))]
+        if done:
+            state += "\nAlready done previously: " + "; ".join(done[-5:])
         if audio_wav is not None and not instruction:
             state = ("The user gave a spoken instruction (attached audio). "
                      "Act on what they asked for.")
