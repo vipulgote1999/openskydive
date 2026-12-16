@@ -136,6 +136,17 @@ class ControlWindow:
         self.controller = controller
         self.root = _make_root(tk, parent)
         self.root.title("OpenSkydive")
+        # App icon (generated asset in repo-root assets/): best-effort.
+        try:
+            from pathlib import Path as _Path
+            icon_path = _Path(__file__).resolve().parent.parent / \
+                "assets" / "openskydive-icon.png"
+            if icon_path.exists():
+                self._icon_img = tk.PhotoImage(file=str(icon_path))
+                self._icon_img = self._icon_img.subsample(8, 8)
+                self.root.iconphoto(True, self._icon_img)
+        except Exception:
+            pass
         self.root.configure(bg=self._BG)
         self.root.geometry("540x248")
         font = ("DejaVu Sans", 11)
