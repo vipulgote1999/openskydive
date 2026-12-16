@@ -395,6 +395,59 @@ class TestDialogDetection(unittest.TestCase):
         self.assertFalse(dialog_appeared(a, b))
 
 
+class TestConfirmSaveDialog(unittest.TestCase):
+    def _frame(self, dialog=False):
+        from openskydive.frames import Frame
+        w, h = 200, 160
+        px = bytearray(w * h * 3)
+        if dialog:
+            for y in range(h // 4, 3 * h // 4):
+                for x in range(w // 4, 3 * w // 4):
+                    i = (y * w + x) * 3
+                    px[i:i + 3] = b"\xff\xff\xff"
+        return Frame(0, 0.0, w, h, "test", pixels=bytes(px))
+
+    def test_confirm_via_mnemonic_when_dialog_disappears(self):
+        from openskydive.dialogs import confirm_save_dialog
+        from openskydive.actions import Action
+        state = {"dialog": True, "file": False}
+        acts = []
+
+        def grab():
+            return self._frame(dialog=state["dialog"])
+
+        def act(action):
+            acts.append(action)
+            if action.kind == "key" and action.args.get("keys") == ["alt", "s"]:
+                state["dialog"] = False
+                state["file"] = True
+
+        before = self._frame()
+        result = confirm_save_dialog(grab, act, before,
+                                     file_exists=lambda: state["file"])
+        self.assertTrue(result["confirmed"])
+        self.assertEqual(result["via"], "mnemonic-alt+s")
+
+    def test_confirm_escalates_to_button_click(self):
+        from openskydive.dialogs import confirm_save_dialog
+        state = {"dialog": True, "file": False}
+        clicks = []
+
+        def grab():
+            return self._frame(dialog=state["dialog"])
+
+        def click(x, y):
+            clicks.append((x, y))
+            state.update(dialog=False, file=True)
+
+        result = confirm_save_dialog(grab, lambda a: None, self._frame(),
+                                     file_exists=lambda: state["file"],
+                                     click=click)
+        self.assertTrue(result["confirmed"])
+        self.assertEqual(result["via"], "save-button-click")
+        self.assertTrue(clicks)
+
+
 class TestVoice(unittest.TestCase):
     def test_null_backends_degrade_safely(self):
         self.assertIsNone(NullSpeechInput().transcribe())
