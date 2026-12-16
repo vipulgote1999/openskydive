@@ -638,6 +638,13 @@ captures (bytes change show_text -> annotate), and `ml_risk`
 gains char 12-gram features with eight more seed phrases per
 class (80/class total).
 
+## Loop 75 — live portal drag session + NB scorer v13 (done, ongoing cycle)
+
+A gated portal test executes a stub-provider drag action through
+the session loop: the sway-IPC backend path moves the foot
+window (sway tree rects change). `ml_risk` gains char 13-gram
+features with eight more seed phrases per class (88/class).
+
 ## Permanently out of scope (unchanged)
 
 macOS/Windows, proprietary OpenAI code/models/benchmark claims,

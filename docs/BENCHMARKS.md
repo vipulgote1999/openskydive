@@ -850,3 +850,21 @@ Ran 2 tests in 4.736s
 
 OK
 ```
+
+## Loop 75 live portal drag session (recorded)
+
+Gated: stub-provider drag over PortalFrameSource; sway-IPC backend moves floating foot (rects change):
+
+```
+test_drag_action_moves_foot_window (tests.test_live_wayland.TestLivePortalDragSession.test_drag_action_moves_foot_window) ... warn: wayland.c:1854: compositor does not implement the xdg-toplevel-icon protocol
+warn: terminal.c:2034: slave exited with signal 1 (Hangup)
+/data/data/com.termux/files/usr/lib/python3.13/subprocess.py:1140: ResourceWarning: subprocess 4958 is still running
+  _warn("subprocess %s is still running" % self.pid,
+ResourceWarning: Enable tracemalloc to get the object allocation traceback
+ok
+
+----------------------------------------------------------------------
+Ran 1 test in 8.244s
+
+OK
+```
