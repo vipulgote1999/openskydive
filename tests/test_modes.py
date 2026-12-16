@@ -130,5 +130,26 @@ class TestExecutionModes(unittest.TestCase):
         self.assertEqual(provider.mode_hint, "")
 
 
+    def test_guide_refuses_and_dry_run_previews_open_url(self):
+        url_action = Action("open_url", {"url": "https://www.youtube.com"}, "p")
+        # Guide: refused before guard/execution, never touches browser.
+        s, backend, overlay, provider = session_for(
+            [url_action], mode="guide", instant_commands=False)
+        r = s.run_instruction("open YouTube")
+        self.assertEqual(backend.executed, [])
+        self.assertEqual(r.executed, [])
+        self.assertEqual(r.blocked, [url_action.describe()])
+        self.assertIn("guide-refused", [e.kind for e in r.events])
+        # Dry-run: real plan is previewed, no desktop/browser input.
+        s2, backend2, overlay2, provider2 = session_for(
+            [url_action], mode="dry-run", instant_commands=False)
+        r2 = s2.run_instruction("open YouTube")
+        self.assertEqual(backend2.executed, [])
+        self.assertEqual(r2.executed, [])
+        self.assertEqual(r2.would_execute, [url_action.describe()])
+        self.assertIn("dry-run", [e.kind for e in r2.events])
+        self.assertNotIn("executed", [e.kind for e in r2.events])
+
+
 if __name__ == "__main__":
     unittest.main()
