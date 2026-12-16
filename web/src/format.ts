@@ -107,7 +107,10 @@ function verificationStatus(ev: SessionEvent): boolean | null {
   return null;
 }
 
-export function presentEvent(ev: SessionEvent): EventPresentation {
+export function presentEvent(
+  ev: SessionEvent,
+  context?: { blocked?: boolean; demo?: boolean },
+): EventPresentation {
   const parsed = parseAction(ev.action);
   switch (ev.kind) {
     case "executed": {
@@ -213,6 +216,22 @@ export function presentEvent(ev: SessionEvent): EventPresentation {
         glyph: "alert",
       };
     case "planner-done":
+      if (context?.blocked) {
+        return {
+          label: "Planner stopped — not completed",
+          detail: ev.text || "The planner stopped without executing the requested result.",
+          tone: "warn",
+          glyph: "alert",
+        };
+      }
+      if (context?.demo) {
+        return {
+          label: "Plan complete (demo only)",
+          detail: ev.text || "Offline mock planner — not verified.",
+          tone: "warn",
+          glyph: "alert",
+        };
+      }
       return { label: "Plan complete", detail: "No further actions needed.", tone: "done", glyph: "check" };
     case "repeat-limit":
       return { label: "Stopped a loop", detail: ev.text, tone: "warn", glyph: "pause" };
@@ -336,16 +355,158 @@ export function orbMode(state: SessionState, turns: Turn[]): OrbMode {
 
 export function providerLabel(provider: string): string {
   const map: Record<string, string> = {
-    "planned-hybrid": "Planned hybrid",
+    "planned-hybrid": "Planned",
+    "planned": "Planned",
     "openai-compatible": "Chat model",
     "d1-omni": "d1-Omni",
     "dexter": "Dexter",
-    "mock": "Mock planner",
+    "mock": "Mock planner (offline)",
     "hybrid": "Hybrid",
     "fallback": "Fallback",
     "realtime-audio": "Realtime audio",
   };
   return map[provider] || titleCase(provider.replace(/[-_]/g, " "));
+}
+
+export function componentStatusLabel(value: string): string {
+  if (!value) return "off";
+  return value;
+}
+
+const MODEL_DISPLAY_NAMES: Record<string, string> = {
+  "deepseek-v4.1-flash": "DeepSeek V4.1 Flash 1214",
+};
+
+export function modelDisplayName(model: string): string {
+  return model
+    .split(" + ")
+    .map((part) => MODEL_DISPLAY_NAMES[part.trim()] || part.trim())
+    .join(" + ");
+}
+
+export function plannerProviderLabel(state: SessionState): string {
+  if (state.isMock || state.provider === "mock") return "Mock planner";
+  if (
+    state.provider === "openai-compatible" &&
+    /deepseek-v4\.1-flash/i.test(state.model || "")
+  ) {
+    return "OpenCode Go";
+  }
+  return providerLabel(state.provider);
+}
+
+export type CursorPhase =
+  | "idle"
+  | "listening"
+  | "thinking"
+  | "working"
+  | "paused"
+  | "error"
+  | "done";
+
+export interface CursorPhaseInfo {
+  phase: CursorPhase;
+  label: string;
+  detail: string;
+}
+
+export function cursorPhase(state: SessionState, turns: Turn[]): CursorPhaseInfo {
+  if (state.sessionState === "paused-by-user") {
+    return { phase: "paused", label: "Paused", detail: "You have control" };
+  }
+  if (state.listening) {
+    return {
+      phase: "listening",
+      label: "Listening",
+      detail: state.listeningActive ? "Rings follow your voice" : "Voice channel open",
+    };
+  }
+  if (state.running) {
+    const active = [...turns].reverse().find((t) => t.status === "running");
+    const events = active?.events ?? [];
+    if (events.length === 0) {
+      return { phase: "thinking", label: "Thinking", detail: "Reading the screen" };
+    }
+    const last = events[events.length - 1];
+    const doing = presentEvent(last).label.toLowerCase();
+    return { phase: "working", label: "Working", detail: doing };
+  }
+  const latest = turns.length ? turns[turns.length - 1] : null;
+  if (latest?.status === "error" || latest?.status === "blocked") {
+    return { phase: "error", label: "Error", detail: "Something needs attention" };
+  }
+  if (latest?.status === "stopped") {
+    return { phase: "paused", label: "Paused", detail: "Stopped for you" };
+  }
+  if (latest?.status === "done") {
+    return { phase: "done", label: "Done", detail: "Last task finished" };
+  }
+  const mock = state.isMock || state.provider === "mock";
+  return {
+    phase: "idle",
+    label: "Standing by",
+    detail:
+      mock
+        ? "Mock planner — open Settings to configure OpenCode Go"
+        : state.mode === "dry-run"
+          ? "Dry-run ready"
+          : state.mode === "guide"
+            ? "Guide ready"
+            : "Waiting for you",
+  };
+}
+
+export function sttShort(state: SessionState): string {
+  if (!state.speechInputAvailable) return "unavailable";
+  switch ((state.sttBackend || "").toLowerCase()) {
+    case "hex":
+      return "Hex";
+    case "whisper":
+      return "Whisper";
+    case "auto":
+      return "Auto";
+    default:
+      return state.sttBackend || "voice";
+  }
+}
+
+export function voicePanelState(state: SessionState): {
+  label: string;
+  hint: string;
+  unavailable: boolean;
+} {
+  if (!state.speechInputAvailable) {
+    return {
+      label: "Voice unavailable",
+      hint: state.speechInput || "Configure a recorder/STT in Settings",
+      unavailable: true,
+    };
+  }
+  const shortcutReason = state.globalShortcutReason;
+  const shortcutOk = state.globalShortcut !== "unavailable";
+  const shortcutHint = shortcutOk
+    ? `Ctrl+Space to ${state.listeningActive ? "stop" : "start"}`
+    : "Click Listen (Ctrl+Space works in this page only)";
+  if (state.listeningActive) {
+    return {
+      label: `Listening — ${sttShort(state)} ${state.sttState || "listening"}`,
+      hint: shortcutHint,
+      unavailable: false,
+    };
+  }
+  if (state.listening) {
+    return {
+      label: `Listening now · ${sttShort(state)} ${state.sttState || "listening"}`,
+      hint: shortcutHint,
+      unavailable: false,
+    };
+  }
+  const shortcutDetail = shortcutReason ? ` · global shortcut unavailable: ${shortcutReason}` : "";
+  return {
+    label: `Voice ready · ${sttShort(state)} ${state.sttState || "idle"}`,
+    hint: shortcutHint + shortcutDetail,
+    unavailable: false,
+  };
 }
 
 export function backendLabel(backend: string): string {
@@ -367,6 +528,8 @@ export function modelTone(kind: string): Tone | "muted" {
       return "warn";
     case "blocked":
       return "danger";
+    case "mock":
+      return "warn";
     default:
       return "muted";
   }
@@ -382,10 +545,14 @@ export function turnStatusLabel(turn: Turn): string {
       return turn.stoppedBy === "takeover" ? "Paused by you" : "Stopped";
     case "error":
       return "Error";
+    case "blocked":
+      return turn.demo ? "Demo · not verified" : "Not completed";
   }
 }
 
 export function modelShort(state: SessionState): string {
-  if (state.model) return state.model;
-  return "Model idle";
+  if (state.isMock || state.provider === "mock") return "Mock (offline)";
+  if (state.model) return modelDisplayName(state.model);
+  if (state.provider) return providerLabel(state.provider);
+  return "—";
 }
