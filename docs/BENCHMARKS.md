@@ -805,3 +805,22 @@ Ran 2 tests in 4.776s
 
 OK
 ```
+
+## Loop 73 live layer-shell restyle (recorded)
+
+Gated Wayland: grim bytes change after LayerShellOverlay.set_style (per-widget overrides; CSS provider empty on this GTK build):
+
+```
+test_layer_shell_restyled_visible_in_grim_capture (tests.test_live_wayland.TestLiveLayerShellStyle.test_layer_shell_restyled_visible_in_grim_capture) ... /data/data/com.termux/files/home/openskydive/tests/test_live_wayland.py:731: ResourceWarning: unclosed file <_io.BufferedReader name='/data/data/com.termux/files/usr/tmp/tmpyk2frmi3/before.png'>
+  self.assertNotEqual(open(before, "rb").read(),
+ResourceWarning: Enable tracemalloc to get the object allocation traceback
+/data/data/com.termux/files/home/openskydive/tests/test_live_wayland.py:732: ResourceWarning: unclosed file <_io.BufferedReader name='/data/data/com.termux/files/usr/tmp/tmpyk2frmi3/after.png'>
+  open(after, "rb").read())
+ResourceWarning: Enable tracemalloc to get the object allocation traceback
+ok
+
+----------------------------------------------------------------------
+Ran 1 test in 3.009s
+
+OK
+```

@@ -624,6 +624,13 @@ per class (64/class total), and a gated X11 test proves overlay
 restyling visible in screenshots (bytes change after
 `set_style(bg=#ff0000)`).
 
+## Loop 73 — live layer-shell restyle proof + NB scorer v11 (done, ongoing cycle)
+
+A gated Wayland test proves layer-shell overlay restyling
+visible in grim captures (bytes change after `set_style`), and
+`ml_risk` gains char 11-gram features with eight more seed
+phrases per class (72/class total).
+
 ## Permanently out of scope (unchanged)
 
 macOS/Windows, proprietary OpenAI code/models/benchmark claims,
