@@ -315,5 +315,50 @@ class TestLiveX11RealtimeSession(unittest.TestCase):
                 t2.terminate()
 
 
+@unittest.skipUnless(
+    LIVE, "needs DISPLAY + xdotool/scrot/xterm (see module docstring)")
+class TestLiveX11VoiceStreamEarlyAction(unittest.TestCase):
+    def test_early_action_on_partial_before_final_transcript(self):
+        import sys
+        from openskydive.frames import XlibFrameSource
+        from openskydive.input_backends import X11InputBackend
+        from openskydive.providers import MockProvider
+        from openskydive.safety import SafetyGuard
+        from openskydive.session import AgentSession, SessionConfig
+        from openskydive.voice import StreamingSpeechInput
+
+        term = subprocess.Popen(["xterm", "-geometry", "80x24+50+50"])
+        source = None
+        try:
+            with TemporaryDirectory() as d:
+                proof = os.path.join(d, "proof.txt")
+                script = ("import sys,time; "
+                          f"print('type echo voice-x11 > {proof}', flush=True); "
+                          "time.sleep(30); "
+                          f"print('type echo voice-x11 > {proof}', flush=True)")
+                source = StreamingSpeechInput([sys.executable, "-c", script])
+                self.assertTrue(source.start())
+                partial = source.next_partial(timeout=10)
+                self.assertEqual(partial, f"type echo voice-x11 > {proof}")
+                session = AgentSession(
+                    XlibFrameSource(), X11InputBackend(), MockProvider(),
+                    guard=SafetyGuard(), overlay=None,
+                    config=SessionConfig(fps=1, frame_wait_timeout=2.0,
+                                         first_frame_timeout=10.0))
+                time.sleep(2.0)
+                result = session.run_instruction(partial)
+                self.assertTrue(result.executed, result.events)
+                deadline = time.time() + 8
+                while time.time() < deadline and not os.path.exists(proof):
+                    time.sleep(0.25)
+                self.assertTrue(os.path.exists(proof),
+                                "no typed command from early partial action")
+                self.assertEqual(open(proof).read().strip(), "voice-x11")
+        finally:
+            if source is not None:
+                source.close()
+            term.terminate()
+
+
 if __name__ == "__main__":
     unittest.main()
