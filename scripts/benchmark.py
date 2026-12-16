@@ -19,12 +19,13 @@ from openskydive.benchmark import (
     format_live_session_report, format_live_x11_http_session_report,
     format_live_x11_session_report, format_reaction_report,
     format_realtime_session_report,
-    format_report, run_benchmark, run_fallback_session_benchmark,
+    format_report, format_scored_report, run_benchmark,
+    run_fallback_session_benchmark,
     run_dexter_session_benchmark, run_live_benchmark,
     run_live_portal_http_session_benchmark, run_live_session_benchmark,
     run_live_wayland_benchmark, run_live_x11_http_session_benchmark,
     run_live_x11_session_benchmark, run_reaction_benchmark,
-    run_realtime_session_benchmark,
+    run_realtime_session_benchmark, run_scored_benchmark,
 )
 from openskydive.frames import BackendUnavailable
 from openskydive.providers import ProviderError
@@ -54,7 +55,13 @@ def main() -> int:
                         help="dot-reaction benchmark vs OpenAI eval-video targets (local pipeline)")
     parser.add_argument("--reaction-clicks", type=int, default=20,
                         help="reaction benchmark click count")
+    parser.add_argument("--scored", action="store_true",
+                        help="scored multi-step tasks (exact ordered sequences + per-step latency)")
     args = parser.parse_args()
+    if args.scored:
+        report = run_scored_benchmark()
+        print(format_scored_report(report))
+        return 0 if report["all_passed"] else 1
     if args.reaction:
         report = run_reaction_benchmark(clicks=args.reaction_clicks)
         print(format_reaction_report(report))
