@@ -583,6 +583,13 @@ Mirror of Loop 65 over X11: actionable STT partial acted on over
 xlib capture/xdotool while the fake STT holds the final line 30s
 (never consumed); echo proof lands in xterm.
 
+## Loop 67 — NB scorer v6 (done, ongoing cycle)
+
+`ml_risk` gains char 6-gram features and eight more seed phrases
+per class (32/class total). Unseen variants still inherit signal
+via shared n-grams. Still a tiny toy model — production ML
+remains not-done (F11).
+
 ## Permanently out of scope (unchanged)
 
 macOS/Windows, proprietary OpenAI code/models/benchmark claims,
