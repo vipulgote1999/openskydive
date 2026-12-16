@@ -38,6 +38,31 @@ class TestMakeRoot(unittest.TestCase):
         self.assertEqual(_make_root(FakeTk(), sentinel), ("toplevel", sentinel))
         self.assertEqual(_make_root(FakeTk(), None), "own-root")
 
+    def test_make_root_frame_parent_embeds_in_frame(self):
+        # Specific-host embedding: a Frame parent gets a child Frame
+        # (panel widgets inside the host's own layout), not a Toplevel.
+        from openskydive.gui import _make_root
+
+        class Frame:
+            def __init__(self, parent, width=None, height=None):
+                self.parent = parent
+                self.size = (width, height)
+
+        class FakeTk:
+            def Toplevel(self, parent):
+                return ("toplevel", parent)
+
+            def Tk(self):
+                return "own-root"
+
+        FakeTk.Frame = Frame
+
+        host_frame = Frame(object())
+        made = _make_root(FakeTk(), host_frame)
+        self.assertIsInstance(made, Frame)
+        self.assertIs(made.parent, host_frame)
+        self.assertEqual(made.size, (540, 248))
+
 
 class TestRunGuiHosting(unittest.TestCase):
     def test_run_gui_hosted_returns_window_without_mainloop(self):
