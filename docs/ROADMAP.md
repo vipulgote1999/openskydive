@@ -524,6 +524,14 @@ provider x desktop matrix (mock/HTTP x portal/X11): the fixture
 HTTP provider drives an xlib-capture/xdotool AgentSession against
 xterm with a proof file, 3-step cap for the stateless fixture.
 
+## Loop 59 — dexter-session benchmark (done, ongoing cycle)
+
+`scripts/benchmark.py --dexter-session` drives a full
+AgentSession through DexterProvider over the shipped
+dexter_bridge subprocess (target move gesture executed on the synthetic
+desktop), closing the session-level Dexter gap beyond the
+provider-level latency measure.
+
 ## Permanently out of scope (unchanged)
 
 macOS/Windows, proprietary OpenAI code/models/benchmark claims,

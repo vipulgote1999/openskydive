@@ -555,3 +555,13 @@ OpenSkydive LIVE X11 HTTP-session benchmark (live-x11-http-session)
 PASS x11-http-session-loop: elapsed=9.27s step_median=3073.51ms frames=3 executed=["type text='echo x11-http > /data/data/com.termux/files/usr/tmp/tmpb9c3rn8p/proof.txt\\n'", "type text='echo x11-http > /data/data/com.termux/files/usr/tmp/tmpb9c3rn8p/proof.txt\\n'", "type text='echo x11-http > /data/data/com.termux/files/usr/tmp/tmpb9c3rn8p/proof.txt\\n'"]
 ALL PASS: True
 ```
+
+## Loop 59 dexter-session benchmark (recorded)
+
+scripts/benchmark.py --dexter-session (session executes one gesture per fresh frame; stateless bridge re-emits move to target):
+
+```
+OpenSkydive dexter-session benchmark (dexter-session)
+PASS dexter-session-loop: elapsed=1.486s step_median=509.57ms frames=3 executed=['move x=100 y=80', 'move x=100 y=80', 'move x=100 y=80']
+ALL PASS: True
+```
