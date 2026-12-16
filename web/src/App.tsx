@@ -4,6 +4,7 @@ import { TopBar } from "./components/TopBar";
 import { PresencePanel } from "./components/PresencePanel";
 import { FlightLog } from "./components/FlightLog";
 import { Composer } from "./components/Composer";
+import { ApprovalCard } from "./components/ApprovalCard";
 
 export default function App() {
   const sk = useSkydive();
@@ -61,10 +62,17 @@ export default function App() {
           state={sk.state}
           turns={sk.turns}
           onSpeedChange={(v) => void sk.setSpeed(v)}
+          onModeChange={(m) => void sk.setMode(m)}
           onStop={() => void sk.stop()}
         />
         <main className="flightPanel">
           <FlightLog turns={sk.turns} state={sk.state} onPickPrompt={handlePick} />
+          {sk.pendingConfirm && (
+            <ApprovalCard
+              request={sk.pendingConfirm}
+              onDecision={sk.decideConfirm}
+            />
+          )}
           <Composer
             draft={draft}
             setDraft={setDraft}
