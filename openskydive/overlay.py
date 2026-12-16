@@ -118,6 +118,42 @@ def _load_gtk_lib(ctypes_mod, soname: str):
     return None
 
 
+def _oval_ring_rects(x1, y1, x2, y2, stroke_width: float = 4.0
+                     ) -> list[tuple[int, int, int, int]]:
+    """Glyph-perfect (per-row) rectangles covering an oval's stroke
+    ring, NOT its bounding box: corners and hollow center excluded.
+    Used for XShape shaping so desktop shows through the ring hole."""
+    import math
+    if x2 <= x1 or y2 <= y1:
+        return []
+    cx = (x1 + x2) / 2.0
+    cy = (y1 + y2) / 2.0
+    rx = (x2 - x1) / 2.0
+    ry = (y2 - y1) / 2.0
+    half = max(0.5, float(stroke_width) / 2.0)
+    orx, ory = rx + half, ry + half
+    irx, iry = max(rx - half, 0.0), max(ry - half, 0.0)
+    rects = []
+    for yy in range(int(math.floor(y1 - half)), int(math.ceil(y2 + half)) + 1):
+        def _dx(rad_x, rad_y):
+            if rad_y <= 0 or rad_x <= 0:
+                return 0.0
+            t = (yy - cy) / rad_y
+            if abs(t) > 1:
+                return None
+            return rad_x * math.sqrt(max(0.0, 1.0 - t * t))
+
+        dxo = _dx(orx, ory)
+        if dxo is None:
+            continue
+        dxi = _dx(irx, iry) or 0.0
+        for lo, hi in ((cx - dxo, cx - dxi), (cx + dxi, cx + dxo)):
+            x_lo, x_hi = int(math.floor(lo)), int(math.ceil(hi))
+            if x_hi > x_lo:
+                rects.append((x_lo, yy, x_hi - x_lo, 1))
+    return rects
+
+
 _XRECT_CACHE = None
 
 
@@ -645,9 +681,25 @@ class TkOverlay:
             return None
 
     def _canvas_rects(self) -> list[tuple[int, int, int, int]]:
-        """Canvas-item bounding boxes in canvas-window coordinates."""
+        """Shape rects in canvas-window coordinates: ovals use
+        glyph-perfect ring rects (hollow center/corners excluded);
+        other items (text) use their tight bounding boxes."""
         rects = []
         for item in self.canvas.find_all():
+            try:
+                if self.canvas.type(item) == "oval":
+                    coords = self.canvas.coords(item)
+                    if len(coords) == 4:
+                        try:
+                            sw = float(self.canvas.itemcget(item, "width"))
+                        except Exception:
+                            sw = 4.0
+                        rects.extend(_oval_ring_rects(
+                            coords[0], coords[1], coords[2], coords[3],
+                            stroke_width=sw))
+                        continue
+            except Exception:
+                pass
             bb = self.canvas.bbox(item)
             if bb:
                 rects.append((bb[0], bb[1], bb[2] - bb[0], bb[3] - bb[1]))
