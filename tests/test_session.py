@@ -200,6 +200,26 @@ class TestSession(unittest.TestCase):
         self.assertEqual(backend.executed[0].args, {"x": 7, "y": 8})
         self.assertIsNone(r.stopped_by)
 
+    def test_audio_instruction_executes_provider_action(self):
+        from openskydive.providers import RealtimeAudioProvider
+
+        sent = []
+
+        def transport(events):
+            sent.extend(events)
+            return [{"type": "response.output_item.added",
+                     "item": {"type": "function_call", "name": "click",
+                              "arguments": '{"kind":"click","x":7,"y":8}'}}]
+
+        s, backend = make_session(
+            provider=RealtimeAudioProvider(transport=transport))
+        r = s.run_audio_instruction([b"\x01\x02"])
+        self.assertEqual([a.kind for a in backend.executed], ["click"])
+        self.assertEqual(backend.executed[0].args, {"x": 7, "y": 8})
+        self.assertTrue(any(e["type"] == "input_audio_buffer.append"
+                            for e in sent))
+        self.assertIsNone(r.stopped_by)
+
     def test_voice_mode_recorded(self):
         s, _ = make_session()
         r = s.run_instruction("click at 42,77", input_mode="voice")

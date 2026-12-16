@@ -212,6 +212,86 @@ class AgentSession:
             raise val
         return val, False, None
 
+    def run_audio_instruction(self, chunks, input_mode: str = "voice-audio") -> SessionResult:
+        """One audio-driven step: plan from audio chunks against the
+        current frame via provider.plan_from_audio(), execute the
+        first returned action through the same guard/executor path
+        as the text loop, then stop (caller re-invokes per segment).
+        Audio itself is never recorded in events (privacy)."""
+        result = SessionResult(instruction="<audio>", input_mode=input_mode)
+        self.state = "running"
+        self._event(result, "instruction", "<audio>")
+        self._event(result, "input_mode", input_mode)
+        try:
+            frame = self.frame_source.grab(0)
+        except Exception as exc:
+            result.stopped_by = "no-frame"
+            self._event(result, "error", f"no frame received ({exc})")
+            self.state = "idle"
+            return result
+        self._event(result, "perceived",
+                    f"frame seq={frame.seq} source={frame.source}")
+        plan_from_audio = getattr(self.provider, "plan_from_audio", None)
+        if plan_from_audio is None:
+            result.stopped_by = "stop"
+            self._event(result, "provider-error",
+                        "provider has no plan_from_audio()")
+            self.state = "idle"
+            return result
+        try:
+            actions = plan_from_audio(chunks, frame, list(self.history))
+        except Exception as exc:
+            result.stopped_by = "stop"
+            self._event(result, "provider-error", str(exc))
+            self.state = "idle"
+            return result
+        result.planned = len(actions)
+        if not actions:
+            self._event(result, "planner-done",
+                        "provider returned no actions for audio")
+            self.state = "idle"
+            return result
+        action = actions[0]
+        try:
+            self.guard.authorize(action)
+        except ActionBlocked as exc:
+            result.blocked.append(action.describe())
+            self._event(result, "blocked", exc.reason, action)
+            self.state = "idle"
+            return result
+        except PermissionError as exc:
+            result.denied.append(action.describe())
+            self._event(result, "denied-risky", str(exc), action)
+            self.state = "idle"
+            return result
+        if action.kind == "speak":
+            self._speak(result, str(action.args.get("text", "")))
+        elif action.kind in ("annotate", "overlay_text"):
+            self._dispatch_overlay(result, action)
+            self._event(result, "overlay", action.describe(), action)
+        elif action.kind == "overlay_style":
+            setter = getattr(self.overlay, "set_style", None)
+            if setter is not None:
+                setter(bg=action.args.get("bg"),
+                       fg=action.args.get("fg"),
+                       font_size=action.args.get("font_size"))
+            self._event(result, "overlay", action.describe(), action)
+        else:
+            self.executor.execute(action)
+            self._expected_pointer = self._safe_pointer()
+            risk, _reasons = self.guard.score(action)
+            ev_text = f"risk={risk}"
+            if action.kind in ("type", "key"):
+                ml = self.guard.ml_risk(str(action.args.get("text", "")))
+                ev_text += f" ml={ml:.2f}"
+            self._event(result, "executed", ev_text, action)
+        result.executed.append(action.describe())
+        self.history.append(action.describe())
+        if self.config.announce_actions and action.kind != "speak":
+            self._speak(result, action.describe())
+        self.state = "idle"
+        return result
+
     def run_instruction(self, instruction: str, input_mode: str = "text") -> SessionResult:
         result = SessionResult(instruction=instruction, input_mode=input_mode)
         start_t = time.monotonic()
