@@ -13,6 +13,7 @@ Providers never execute anything and never retain frames. Three backends:
 from __future__ import annotations
 
 import base64
+from collections import deque
 import json
 import os
 import re
@@ -190,6 +191,25 @@ _SYSTEM = (
 )
 
 
+_PLAN_SYSTEM = (
+    "You are the planner of a desktop computer-use agent. Plan the "
+    "COMPLETE task up front: reply with ONLY JSON "
+    "{\"actions\":[{\"kind\":..., ...args}, ...]} containing the "
+    "complete ordered list of steps to finish the task, in order. Allowed "
+    "kinds: move, click, double_click, right_click, drag, scroll, "
+    "type, key, wait, open_app, annotate, overlay_text, speak. "
+    "Arg schemas: move/click/double_click/right_click {x,y} (plus "
+    "optional target description); drag {x1,y1,x,y}; "
+    "scroll {direction:up|down, amount}; type {text}; key {keys:[...]}; "
+    "wait {seconds}; open_app {app}; annotate {x,y,radius,label}; "
+    "overlay_text {text}; speak {text}. Coordinates are integer "
+    "pixels in the ORIGINAL desktop frame space. For pointer steps, "
+    "include a short target description when you can (args.target) — "
+    "a grounding model will localize it live. Keep the plan minimal "
+    "and deliberate. Never ask for passwords or credentials."
+)
+
+
 def _done_context(history) -> str | None:
     """'Already executed' text part for plan payloads (termination
     teaching): lists recent executed actions for the model.
@@ -294,6 +314,24 @@ class OpenAICompatibleProvider:
         content.append({"type": "image_url",
                         "image_url": {"url": f"data:image/png;base64,{image}"}})
         messages = ([{"role": "system", "content": _SYSTEM}]
+                    + self._history_messages(history)
+                    + [{"role": "user", "content": content}])
+        return _scale_actions(self._call_messages(messages), factor)
+
+    def plan_task(self, instruction: str, frame: Frame,
+                  history: list[str]) -> list[Action]:
+        """Plan the COMPLETE task in one call (ordered step list).
+        Used by PlannedHybridProvider so the expensive chat model is
+        called once per task instead of once per step."""
+        png, factor = _downscaled_png(frame, self.image_max_width)
+        image = base64.b64encode(png).decode()
+        content: list[dict] = [{"type": "text", "text": instruction}]
+        done = _done_context(history)
+        if done:
+            content.append({"type": "text", "text": done})
+        content.append({"type": "image_url",
+                        "image_url": {"url": f"data:image/png;base64,{image}"}})
+        messages = ([{"role": "system", "content": _PLAN_SYSTEM}]
                     + self._history_messages(history)
                     + [{"role": "user", "content": content}])
         return _scale_actions(self._call_messages(messages), factor)
@@ -912,6 +950,115 @@ class HybridProvider:
         return self._plan_routed(instruction, frames[-1], list(frames), history)
 
 
+_POINTER_KINDS = {"move", "click", "double_click", "right_click",
+                  "drag", "scroll"}
+
+
+def _pointer_instruction(step: Action, instruction: str) -> str:
+    """Render a planned pointer step as a Dexter grounding
+    instruction (element descriptions, not literal coordinates —
+    Dexter grounds to visible elements)."""
+    a = step.args
+    target = a.get("target") or a.get("label") or a.get("text") or ""
+    verb = {"click": "Click", "double_click": "Double click",
+            "right_click": "Right click", "move": "Move the mouse to",
+            "drag": "Drag", "scroll": "Scroll"}.get(step.kind, "Click")
+    if step.kind == "scroll":
+        return f"Scroll {a.get('direction', 'down')}"
+    if target:
+        return f"{verb} the {target}" if verb in ("Click", "Double click",
+                                                  "Right click") \
+            else f"{verb} the {target}"
+    if "x" in a and "y" in a:
+        return f"{verb} at {a['x']},{a['y']}"
+    return instruction
+
+
+class PlannedHybridProvider:
+    """Plan-once hybrid (latency-optimized): the chat LLM plans the
+    complete ordered task ONCE (plan_task); each pointer step is then
+    grounded live by Dexter (~0.65 s/call measured) on the current
+    frame, while type/open/annotate/key steps pass through as
+    planned. The session still replans per step, but the expensive
+    LLM is called once per task instead of once per step. Dexter
+    failures fall back to the planned coordinates."""
+
+    name = "planned-hybrid"
+    execute_chunk = False  # per-step grounding needs fresh frames
+
+    def __init__(self, realtime=None, llm=None):
+        self.realtime = realtime
+        self.llm = llm
+        self._plan_key: str | None = None
+        self._plan: deque = deque()
+        self._dexter_pending: deque = deque()
+        self._exhausted = False
+        self.errors: list[str] = []
+
+    def _refill(self, instruction, frame, history):
+        if self.llm is None or not hasattr(self.llm, "plan_task"):
+            return []
+        steps = self.llm.plan_task(instruction, frame, list(history))
+        self._plan = deque(steps)
+        self._plan_key = instruction
+        return steps
+
+    def _plan_routed(self, instruction, frame, frames, history):
+        if self._dexter_pending:
+            return [self._dexter_pending.popleft()]
+        if self.llm is None:
+            if self.realtime is None:
+                raise ProviderError("planned-hybrid: no provider available")
+            return self._delegate(self.realtime, instruction, frame,
+                                  frames, history)
+        if self._plan_key != instruction:
+            self._plan.clear()
+            self._dexter_pending.clear()
+            self._exhausted = False
+            self._plan_key = instruction
+        if not self._plan:
+            if self._exhausted:
+                # Plan finished: report done once, then allow replan.
+                self._exhausted = False
+                self._plan_key = None
+                return []
+            self._refill(instruction, frame, history)
+            if not self._plan:
+                self._plan_key = None  # empty plan: next call replans
+                return []
+        step = self._plan.popleft()
+        if not self._plan:
+            self._exhausted = True
+        if step.kind in _POINTER_KINDS and self.realtime is not None:
+            try:
+                grounded = self._delegate(
+                    self.realtime, _pointer_instruction(step, instruction),
+                    frame, frames, history)
+            except Exception as exc:
+                self.errors.append(f"dexter grounding failed: {exc}")
+                return [step]  # planned coordinates as fallback
+            if grounded:
+                self._dexter_pending.extend(grounded[1:])
+                return [grounded[0]]
+        return [step]
+
+    def _delegate(self, provider, instruction, frame, frames, history):
+        if frames:
+            stream = getattr(provider, "plan_stream", None)
+            if stream is not None:
+                return stream(instruction, frames, history)
+            return provider.plan(instruction, frames[-1], history)
+        return provider.plan(instruction, frame, history)
+
+    def plan(self, instruction, frame, history):
+        return self._plan_routed(instruction, frame, None, history)
+
+    def plan_stream(self, instruction, frames, history):
+        if not frames:
+            raise ProviderError("plan_stream needs at least one frame")
+        return self._plan_routed(instruction, frames[-1], list(frames), history)
+
+
 def _probe_dexter_ws(url: str, timeout: float = 5.0) -> str:
     """Real dexter check: complete the vla_protocol config handshake and
     return the served model name. (The old TCP-connect probe passed for
@@ -1120,6 +1267,30 @@ def resolve_provider(kind: str):
                 f"and/or OPENAI_API_KEY; not available: {'; '.join(notes)}")
         return (HybridProvider(realtime, llm),
                 "hybrid provider (dexter-first): " + "; ".join(notes))
+    if kind == "planned":
+        realtime = None
+        notes = []
+        try:
+            dex, note = resolve_provider("dexter")
+            realtime = dex
+            notes.append(note)
+        except Exception as exc:
+            notes.append(f"dexter unavailable ({exc})")
+        llm = None
+        if os.environ.get("OPENAI_API_KEY"):
+            try:
+                llm = OpenAICompatibleProvider.from_env()
+                notes.append("chat LLM planner (OPENAI_API_KEY set)")
+            except ProviderError as exc:
+                notes.append(f"chat LLM unavailable ({exc})")
+        if realtime is None and llm is None:
+            raise ProviderError(
+                "planned hybrid needs a Dexter server "
+                f"(OPENSKYDIVE_DEXTER_WS_URL) and/or OPENAI_API_KEY; "
+                f"not available: {'; '.join(notes)}")
+        return (PlannedHybridProvider(realtime, llm),
+                "planned-hybrid provider (LLM plans once, Dexter grounds): "
+                + "; ".join(notes))
     if kind == "openai-compatible":
         return OpenAICompatibleProvider.from_env(), "OpenAI-compatible provider (user-supplied key)"
     if kind == "realtime-audio":
