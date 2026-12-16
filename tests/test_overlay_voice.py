@@ -297,6 +297,32 @@ class TestGlyphInkRect(unittest.TestCase):
         self.assertGreaterEqual(r[2], 27)
 
 
+class TestFreeTypeInkFractions(unittest.TestCase):
+    def test_ink_rect_from_fractions(self):
+        # Fractions (left/width of advance, top/height of ascent)
+        # mapped onto a Tk cell bbox: pen at bb_x+1, baseline bb_y+ascent.
+        from openskydive.overlay import _ink_rect_from_fractions
+        bb = (99, 24, 120, 54)  # Tk cell for 'W' at size 13 (probed)
+        fr = {"left": 0.0, "top": 0.52, "width": 1.0, "height": 0.52}
+        r = _ink_rect_from_fractions(bb, fr, ascent=23, descent=7)
+        self.assertIsNotNone(r)
+        x0, y0, x1, y1 = r
+        self.assertLessEqual(x0, 101)     # starts near pen position
+        self.assertGreaterEqual(y0, 33)   # ink top ~12px above baseline 47
+        self.assertLessEqual(y1, 49)      # ink bottom at baseline (+pad)
+        self.assertGreaterEqual(x1, 115)  # wide glyph fills cell width
+
+    def test_freetype_fractions_distinguish_glyphs(self):
+        from openskydive.overlay import _ft_glyph_fractions
+        fw = _ft_glyph_fractions("W")
+        fi = _ft_glyph_fractions("i")
+        if fw is None or fi is None:
+            self.skipTest("libfreetype/font unavailable on this host")
+        self.assertGreater(fw["width"], 0.9)
+        self.assertLess(fi["width"], 0.75)
+        self.assertGreater(fi["left"], 0.0)
+
+
 class TestVoice(unittest.TestCase):
     def test_null_backends_degrade_safely(self):
         self.assertIsNone(NullSpeechInput().transcribe())
