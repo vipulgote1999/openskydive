@@ -53,7 +53,11 @@ class GlobalGrabWatcher(threading.Thread):
             self.error = "no DISPLAY for X11 global grab"
             return False
         try:
-            self._x11 = ctypes.CDLL("libX11.so")
+            # Runtime soname first: plain libX11.so needs libx11-dev.
+            try:
+                self._x11 = ctypes.CDLL("libX11.so.6")
+            except OSError:
+                self._x11 = ctypes.CDLL("libX11.so")
         except OSError as exc:
             self.error = f"libX11 unavailable: {exc}"
             return False
