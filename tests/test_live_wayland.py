@@ -22,6 +22,71 @@ LIVE = (os.environ.get("OPENSKYDIVE_LIVE_WAYLAND") == "1"
         and all(shutil.which(t) for t in ("grim", "wtype", "foot")))
 
 
+def _decode_png_rgb(path):
+    """Minimal stdlib PNG reader (8-bit RGB/RGBA, non-interlaced) —
+    enough for grim captures; returns (width, height, rows-of-RGB)."""
+    import struct
+    import zlib
+    data = open(path, "rb").read()
+    assert data[:8] == b"\x89PNG\r\n\x1a\n", "not a PNG"
+    pos = 8
+    idat = bytearray()
+    width = height = bitdepth = colortype = None
+    while pos < len(data):
+        (length,) = struct.unpack(">I", data[pos:pos + 4])
+        tag = data[pos + 4:pos + 8]
+        chunk = data[pos + 8:pos + 8 + length]
+        if tag == b"IHDR":
+            width, height, bitdepth, colortype = struct.unpack(">IIBB", chunk[:10])
+        elif tag == b"IDAT":
+            idat.extend(chunk)
+        elif tag == b"IEND":
+            break
+        pos += 12 + length
+    assert bitdepth == 8 and colortype in (2, 6), (bitdepth, colortype)
+    bpp = 3 if colortype == 2 else 4
+    raw = zlib.decompress(bytes(idat))
+    stride = width * bpp
+    rows = []
+    prev = bytearray(stride)
+    off = 0
+    for _y in range(height):
+        filt = raw[off]
+        line = bytearray(raw[off + 1:off + 1 + stride])
+        off += 1 + stride
+        if filt == 1:
+            for i in range(bpp, stride):
+                line[i] = (line[i] + line[i - bpp]) & 0xFF
+        elif filt == 2:
+            for i in range(stride):
+                line[i] = (line[i] + prev[i]) & 0xFF
+        elif filt == 3:
+            for i in range(stride):
+                left = line[i - bpp] if i >= bpp else 0
+                line[i] = (line[i] + (left + prev[i]) // 2) & 0xFF
+        elif filt == 4:
+            for i in range(stride):
+                a = line[i - bpp] if i >= bpp else 0
+                b = prev[i]
+                c = prev[i - bpp] if i >= bpp else 0
+                p = a + b - c
+                pa, pb, pc = abs(p - a), abs(p - b), abs(p - c)
+                pred = a if (pa <= pb and pa <= pc) else (b if pb <= pc else c)
+                line[i] = (line[i] + pred) & 0xFF
+        elif filt != 0:
+            raise AssertionError(f"unknown PNG filter {filt}")
+        if bpp == 3:
+            rows.append(bytes(line))
+        else:
+            rgb = bytearray(width * 3)
+            rgb[0::3] = line[0::4]
+            rgb[1::3] = line[1::4]
+            rgb[2::3] = line[2::4]
+            rows.append(bytes(rgb))
+        prev = line
+    return width, height, rows
+
+
 @unittest.skipUnless(LIVE, "live Wayland test: OPENSKYDIVE_LIVE_WAYLAND=1 + WAYLAND_DISPLAY + grim/wtype/foot")
 class TestLiveWayland(unittest.TestCase):
     def test_capture_returns_real_png(self):
@@ -757,6 +822,66 @@ class TestLiveLayerShellStyle(unittest.TestCase):
                                     open(after, "rb").read())
         finally:
             overlay.close()
+
+
+    def test_layer_shell_annotate_circle_positioned_in_grim_capture(self):
+        # F5 positioned annotations: the cairo circle must appear at
+        # the requested coordinates (ring band around (300,250)),
+        # while far-away desktop pixels stay identical.
+        import tempfile
+        from openskydive.overlay import LayerShellOverlay
+
+        cx, cy, r = 300, 250, 40
+        overlay = LayerShellOverlay()
+        try:
+            with tempfile.TemporaryDirectory() as d:
+                before = os.path.join(d, "before.png")
+                after = os.path.join(d, "after.png")
+                overlay.show_text("position proof")
+                overlay.pump()
+                time.sleep(0.5)
+                overlay.pump()
+                subprocess.run(["grim", before], check=True, timeout=30)
+                overlay.annotate(cx, cy, r, "here")
+                overlay.pump()
+                time.sleep(0.5)
+                for _ in range(3):
+                    overlay.pump()
+                    time.sleep(0.2)
+                subprocess.run(["grim", after], check=True, timeout=30)
+            ev = [e for e in overlay.events if e["kind"] == "annotate"]
+            self.assertTrue(ev and ev[-1].get("positioned"),
+                            f"annotation not positioned: {ev}")
+        finally:
+            overlay.close()
+
+        bw, bh, brows = _decode_png_rgb(before)
+        aw, ah, arows = _decode_png_rgb(after)
+        self.assertEqual((bw, bh), (aw, ah))
+
+        def px(rows, x, y):
+            i = x * 3
+            return rows[y][i:i + 3]
+
+        ring_changed = 0
+        for y in range(cy - r - 6, cy + r + 7):
+            for x in range(cx - r - 6, cx + r + 7):
+                if not (0 <= x < bw and 0 <= y < bh):
+                    continue
+                dist = ((x - cx) ** 2 + (y - cy) ** 2) ** 0.5
+                if r - 6 <= dist <= r + 6 and px(brows, x, y) != px(arows, x, y):
+                    ring_changed += 1
+        self.assertGreaterEqual(
+            ring_changed, 20,
+            f"circle ring at ({cx},{cy}) r={r} not visible: {ring_changed} px changed")
+
+        far_changed = 0
+        for y in range(bh * 2 // 3, bh - 8, 3):
+            for x in range(bw * 3 // 4, bw - 8, 3):
+                if px(brows, x, y) != px(arows, x, y):
+                    far_changed += 1
+        self.assertEqual(far_changed, 0,
+                         f"far desktop pixels changed: {far_changed}")
 
 
 @unittest.skipUnless(
