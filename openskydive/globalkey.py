@@ -26,6 +26,22 @@ from .frames import BackendUnavailable
 
 _ESCAPE_KEYSYM = 0xFF1B
 _ANY_MODIFIER = 1 << 15
+# Concrete modifier masks for the global Escape grab: plain Escape plus
+# CapsLock / NumLock variants (LockMask=2, Mod2Mask=16). We must NOT
+# use XGrabKey AnyModifier: it is a single request for every modifier
+# combination and fails atomically with BadAccess if the window manager
+# owns ANY Esc combo (metacity/Cinnamon bind Alt+Escape). Live :99 bug:
+# watcher reported "started" but captured zero keys. Grabbing each mask
+# separately lets a conflicting combo fail alone while plain Esc works.
+_ESCAPE_GRAB_MASKS = (0, 1 << 1, 1 << 4, (1 << 1) | (1 << 4))
+
+
+def _grab_masks_for(modifiers: int) -> tuple[int, ...]:
+    """Modifier masks to XGrabKey. AnyModifier is expanded to concrete
+    Esc lock-state variants; explicit shortcut modifiers pass through."""
+    if modifiers == _ANY_MODIFIER:
+        return _ESCAPE_GRAB_MASKS
+    return (int(modifiers),)
 # Toggle shortcut (F7 third leg: same shortcut starts/stops): Ctrl+Shift+O.
 TOGGLE_KEYSYM = 0x6F  # 'o'
 TOGGLE_MODIFIERS = (1 << 0) | (1 << 2)  # ShiftMask | ControlMask
@@ -202,6 +218,7 @@ class GlobalGrabWatcher(threading.Thread):
         self.session = session
         self._keysym = keysym
         self._modifiers = modifiers
+        self._grab_masks = _grab_masks_for(modifiers)
         # GrabModeSync freezes the keyboard until
         # XAllowEvents(ReplayKeyboard) — safe only because run()
         # replays every press/release BEFORE invoking callbacks
@@ -269,8 +286,9 @@ class GlobalGrabWatcher(threading.Thread):
         self._esc_keycode = x11.XKeysymToKeycode(self._dpy, self._keysym) or 9
         x11.XGrabKey.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_uint,
                                   ctypes.c_ulong, ctypes.c_int, ctypes.c_int, ctypes.c_int]
-        x11.XGrabKey(self._dpy, self._esc_keycode, self._modifiers, self._root, 0,
-                     self.grab_mode, self.grab_mode)
+        for mask in self._grab_masks:
+            x11.XGrabKey(self._dpy, self._esc_keycode, mask, self._root, 0,
+                         self.grab_mode, self.grab_mode)
         x11.XSync.argtypes = [ctypes.c_void_p, ctypes.c_int]
         x11.XSync(self._dpy, 0)
         self.start()
@@ -377,7 +395,9 @@ class GlobalGrabWatcher(threading.Thread):
             try:
                 x11.XUngrabKey.argtypes = [ctypes.c_void_p, ctypes.c_int,
                                             ctypes.c_uint, ctypes.c_ulong]
-                x11.XUngrabKey(self._dpy, self._esc_keycode, self._modifiers, self._root)
+                for mask in self._grab_masks:
+                    x11.XUngrabKey(self._dpy, self._esc_keycode, mask,
+                                   self._root)
                 x11.XCloseDisplay.argtypes = [ctypes.c_void_p]
                 x11.XCloseDisplay(self._dpy)
             except Exception:
