@@ -97,8 +97,16 @@ activations — so plan VRAM headroom accordingly); Apple-silicon MLX works
 but at 700 ms+/step with degraded quality. CPU serving (`--device cpu`)
 also loads and runs the same code path, just far slower per step.
 
-On this development host (RTX 3050 6 GB, x86_64): see the live-load record
-in `SPEC.md` E8 / CHANGELOG for the measured result.
+On this development host (RTX 3050 6 GB, x86_64) it loads and serves
+**live-verified 2026-12-16**: upstream server on `cuda:0` (~2.3 GB VRAM,
+~300 ms per model call via the torch fallback path — the
+flash-linear-attention fast path was unavailable), OpenSkydive probe
+reporting `model=dexter-1-0.8b`, a synthetic session executing predicted
+move/click actions, and a real 1920×1080 X11 frame yielding a centre
+click prediction (plan-only). Ports 8765 and 8766 are held by an
+unrelated app on this host (PhoneBoxAgent), so the server ran on 18765;
+the weights download took ~25 min at this link's ~3 MB/s to the HF CDN
+(`HF_HUB_DISABLE_XET=1` — the xet transfer path stalled badly here).
 
 Linux notes from Steelman Labs' client: X11 via XTEST/XInput2; Wayland via
 `xdg-desktop-portal` RemoteDesktop/ScreenCast + PipeWire (GNOME 46
