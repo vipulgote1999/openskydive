@@ -601,5 +601,60 @@ class TestLivePortalRealtimeSession(unittest.TestCase):
                 foot2.terminate()
 
 
+@unittest.skipUnless(
+    os.environ.get("OPENSKYDIVE_LIVE_PORTAL") == "1"
+    and os.environ.get("WAYLAND_DISPLAY")
+    and shutil.which("foot"),
+    "needs portal live wrapper (dbus+sway+pipewire+wireplumber+portal-wlr backend)")
+class TestLivePortalVoiceStreamEarlyAction(unittest.TestCase):
+    def test_early_action_on_partial_before_final_transcript(self):
+        import sys
+        import tempfile
+        from openskydive.input_backends import WaylandInputBackend
+        from openskydive.portal import PortalFrameSource
+        from openskydive.providers import MockProvider
+        from openskydive.safety import SafetyGuard
+        from openskydive.session import AgentSession, SessionConfig
+        from openskydive.voice import StreamingSpeechInput
+
+        foot = subprocess.Popen(["foot"])
+        src = None
+        source = None
+        try:
+            with tempfile.TemporaryDirectory() as d:
+                proof = os.path.join(d, "proof.txt")
+                script = ("import sys,time; "
+                          f"print('type echo voice-live > {proof}', flush=True); "
+                          "time.sleep(30); "
+                          f"print('type echo voice-live > {proof}', flush=True)")
+                source = StreamingSpeechInput([sys.executable, "-c", script])
+                self.assertTrue(source.start())
+                partial = source.next_partial(timeout=10)
+                self.assertEqual(partial, f"type echo voice-live > {proof}")
+                src = PortalFrameSource(capture_timeout=45)
+                session = AgentSession(
+                    src, WaylandInputBackend(), MockProvider(),
+                    guard=SafetyGuard(), overlay=None,
+                    config=SessionConfig(fps=1, frame_wait_timeout=25.0,
+                                         first_frame_timeout=60.0))
+                time.sleep(3.0)
+                # Act on the partial now; the final line (30s later) is
+                # never consumed by this test.
+                result = session.run_instruction(partial)
+                self.assertTrue(result.executed, result.events)
+                deadline = time.time() + 8
+                while time.time() < deadline and not os.path.exists(proof):
+                    time.sleep(0.25)
+                self.assertTrue(os.path.exists(proof),
+                                "no typed command from early partial action")
+                self.assertEqual(open(proof).read().strip(), "voice-live")
+        finally:
+            if source is not None:
+                source.close()
+            if src is not None:
+                src.close()
+            foot.terminate()
+
+
 if __name__ == "__main__":
     unittest.main()
