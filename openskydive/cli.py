@@ -540,8 +540,9 @@ def main(argv=None) -> int:
 
     if getattr(args, "gui", False):
         from .gui import run_gui
+        listen_mode = "ptt" if getattr(args, "listen_ptt", False) else "toggle"
         try:
-            run_gui(session)
+            run_gui(session, listen_mode=listen_mode)
         except (BackendUnavailable, ProviderError, ValueError) as exc:
             print(f"openskydive: {exc}", file=sys.stderr)
             return 2
