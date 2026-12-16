@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "openskydive"
-version = "0.1.0"
+version = "0.2.0"
 description = "OpenSkydive — a clean-room, Linux-first digital twin of OpenAI Skydive (computer-use interface). Not affiliated with OpenAI."
 readme = "README.md"
 requires-python = ">=3.10"

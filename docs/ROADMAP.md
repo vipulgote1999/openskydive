@@ -597,6 +597,13 @@ per class (40/class total), and `--fallback-session` measures a
 full AgentSession loop through FallbackProvider with a failing
 primary and mock last-resort.
 
+## Loop 69 — release 0.2.0 (done, ongoing cycle)
+
+Version bumped to 0.2.0 with a grouped CHANGELOG.md; clean-clone
+verification (full suite, demo, pip entrypoint, secrets grep)
+before tagging v0.2.0. The improvement loop itself continues
+unchanged after the release.
+
 ## Permanently out of scope (unchanged)
 
 macOS/Windows, proprietary OpenAI code/models/benchmark claims,
