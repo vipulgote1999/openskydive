@@ -73,6 +73,17 @@ class _CairoDraw:
     def __init__(self, cairo_lib, cr):
         self._cairo = cairo_lib
         self._cr = cr
+        # ctypes cannot convert bare Python floats without argtypes.
+        import ctypes
+        dp = ctypes.c_double
+        vp = ctypes.c_void_p
+        cairo_lib.cairo_set_source_rgba.argtypes = [vp, dp, dp, dp, dp]
+        cairo_lib.cairo_set_line_width.argtypes = [vp, dp]
+        cairo_lib.cairo_arc.argtypes = [vp, dp, dp, dp, dp, dp]
+        cairo_lib.cairo_stroke.argtypes = [vp]
+        cairo_lib.cairo_set_font_size.argtypes = [vp, dp]
+        cairo_lib.cairo_move_to.argtypes = [vp, dp, dp]
+        cairo_lib.cairo_show_text.argtypes = [vp, ctypes.c_char_p]
 
     def circle(self, cx, cy, r):
         c = self._cairo
@@ -84,7 +95,7 @@ class _CairoDraw:
     def text(self, s, x, y):
         c = self._cairo
         c.cairo_set_source_rgba(self._cr, 0.98, 0.80, 0.08, 1.0)
-        c.cairo_select_font_size(self._cr, 13.0)
+        c.cairo_set_font_size(self._cr, 13.0)
         c.cairo_move_to(self._cr, float(x), float(y))
         c.cairo_show_text(self._cr, str(s).encode())
 
@@ -364,14 +375,17 @@ class LayerShellOverlay:
         transparent = rgba_cls(0.0, 0.0, 0.0, 0.0)
         for w in (win, box, area, label):
             gtk.gtk_widget_override_background_color(w, 0, c.byref(transparent))
-        # cairo draw signal via gobject.
-        self._gobject.g_signal_connect.restype = c.c_ulong
-        self._gobject.g_signal_connect.argtypes = [
-            c.c_void_p, c.c_char_p, c.c_void_p, c.c_void_p]
-        cb_t = c.CFUNCTYPE(c_int, c.c_void_p, c.c_void_p, c.c_void_p)
+        # cairo draw signal via gobject. NB: g_signal_connect is a
+        # macro in C; the exported symbol is g_signal_connect_data
+        # (instance, detailed_signal, handler, data, destroy, flags).
+        self._gobject.g_signal_connect_data.restype = c.c_ulong
+        self._gobject.g_signal_connect_data.argtypes = [
+            c.c_void_p, c.c_char_p, c.c_void_p, c.c_void_p, c.c_void_p,
+            c.c_int]
+        cb_t = c.CFUNCTYPE(c.c_int, c.c_void_p, c.c_void_p, c.c_void_p)
         self._draw_cb = cb_t(self._on_annotation_draw)
-        self._gobject.g_signal_connect(area, b"draw",
-                                       c.cast(self._draw_cb, c.c_void_p), None)
+        self._gobject.g_signal_connect_data(
+            area, b"draw", c.cast(self._draw_cb, c.c_void_p), None, None, 0)
         gtk.gtk_widget_set_size_request(win, 96, 114)
         self._annotate_win = win
         self._annotate_area = area
@@ -465,7 +479,8 @@ class LayerShellOverlay:
                 self._gtk.gtk_label_set_text(
                     self._annotate_label, (label or "here").encode())
                 self._gtk.gtk_widget_queue_draw(self._annotate_area)
-                self._gtk.gtk_widget_show(self._annotate_win)
+                self._gtk.gtk_widget_show_all(self._annotate_win)
+                self._gtk.gtk_widget_queue_resize(self._annotate_win)
                 self.pump()
                 positioned = True
             except Exception:
