@@ -163,7 +163,7 @@ class TestSession(unittest.TestCase):
                 return []
 
         provider = SteeringProvider()
-        s, _ = make_session(provider=provider)
+        s, _ = make_session(provider=provider, instant_commands=False)
         provider.session = s
         r = s.run_instruction("click at 10,10")
         self.assertEqual(r.steered, ["type hello"])
@@ -185,7 +185,7 @@ class TestSession(unittest.TestCase):
                 recorded.append((instruction, list(history)))
                 return []
 
-        s, _ = make_session(provider=RecordingProvider())
+        s, _ = make_session(provider=RecordingProvider(), instant_commands=False)
         s.run_instruction("click at 42,77")
         recorded.clear()
         s.run_instruction("type goodbye")
@@ -219,7 +219,8 @@ class TestSession(unittest.TestCase):
                 return []
 
         provider = PacingProvider()
-        s, _ = make_session(provider=provider, cursor_speed=0.1)
+        s, _ = make_session(provider=provider, cursor_speed=0.1,
+                            instant_commands=False)
         provider.session = s
         t0 = _time.monotonic()
         r = s.run_instruction("open editor")
@@ -634,7 +635,8 @@ class TestSession(unittest.TestCase):
                 _time.sleep(2)
                 return [Action("click", {"x": 1, "y": 1}, "hung")]
 
-        s, _ = make_session(provider=HungProvider(), provider_timeout_s=0.1)
+        s, _ = make_session(provider=HungProvider(), provider_timeout_s=0.1,
+                            instant_commands=False)
         t0 = _time.monotonic()
         r = s.run_instruction("click")
         elapsed = _time.monotonic() - t0
