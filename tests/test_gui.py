@@ -389,6 +389,24 @@ class TestTkOverlayWidgetDrive(unittest.TestCase):
         ov._update_shape = lambda: None
         return ov
 
+    def test_set_listening_skips_canvas_pill_when_widget_present(self):
+        # The floating widget is THE listening indicator now; the
+        # old bottom-right canvas pill only draws as fallback when
+        # no widget exists (dedup, user-reported duplication).
+        ov = self._overlay()
+        rects = []
+        texts = []
+        ov.canvas.create_rectangle = lambda *a, **k: rects.append(1)
+        ov.canvas.create_text = lambda *a, **k: texts.append(1)
+        ov.set_listening(0.7)
+        self.assertEqual(rects, [])   # no canvas pill rectangles
+        self.assertEqual(texts, [])   # no canvas pill text
+        # Fallback path preserved when widget creation failed.
+        ov._widget = None
+        ov.set_listening(0.7)
+        self.assertEqual(len(rects), 6)  # pill rect + 5 bars
+        self.assertEqual(len(texts), 1)  # "Listening"
+
     def test_set_listening_drives_widget_level_and_text(self):
         ov = self._overlay()
         ov.set_listening(0.7)
