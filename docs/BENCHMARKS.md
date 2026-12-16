@@ -1573,7 +1573,11 @@ Implemented in OpenSkydive in this pass:
   `confirm_resolved` SSE + `POST /api/confirm`, `pendingConfirm` in
   snapshots); 30s auto-deny default, and Stop denies any pending approval.
   `tests/test_webui.py` covers approve, wrong id, timeout auto-deny and
-  stop-cancels-pending.
+  stop-cancels-pending. Live browser QA on Xvfb `:96` confirmed the card
+  renders above the composer with ticking countdown/progress bar, Allow once
+  executes exactly one send_message, Deny records denied-risky with no
+  backend execution, and 30s timeout auto-denies (screenshots under
+  `/tmp/opencode/webui-approval/`).
 - **Secret redaction** (`openskydive/redact.py`): scrubs configured env
   secrets (≥8 chars, longest-first), `Authorization: Bearer/Basic`, URL
   credentials, signed/query key params, and common token shapes from
