@@ -112,10 +112,13 @@ def _result_summary(result) -> str:
     parts = [f"{len(executed)} executed"]
     denied = getattr(result, "denied", None) or []
     blocked = getattr(result, "blocked", None) or []
+    would = getattr(result, "would_execute", None) or []
     if denied:
         parts.append(f"{len(denied)} denied")
     if blocked:
         parts.append(f"{len(blocked)} blocked")
+    if would:
+        parts.append(f"{len(would)} dry-run")
     stopped = getattr(result, "stopped_by", None)
     if stopped:
         parts.append(f"stopped: {stopped}")
