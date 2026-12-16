@@ -356,6 +356,45 @@ class TestGlyphOutlineRects(unittest.TestCase):
         self.assertEqual(_ft_glyph_row_intervals(" "), [])
 
 
+class TestDialogDetection(unittest.TestCase):
+    def _frame(self, w=100, h=80, center=False):
+        from openskydive.frames import Frame
+        px = bytearray(w * h * 3)
+        if center:
+            for y in range(h // 4, 3 * h // 4):
+                for x in range(w // 4, 3 * w // 4):
+                    i = (y * w + x) * 3
+                    px[i:i + 3] = b"\xff\xff\xff"
+        return Frame(seq=0, timestamp=0.0, width=w, height=h,
+                     source="test", pixels=bytes(px))
+
+    def test_center_diff_detects_dialog(self):
+        from openskydive.dialogs import center_diff_ratio, dialog_appeared
+        a = self._frame()
+        b = self._frame(center=True)
+        self.assertGreater(center_diff_ratio(a, b), 0.2)
+        self.assertTrue(dialog_appeared(a, b))
+
+    def test_identical_frames_no_dialog(self):
+        from openskydive.dialogs import center_diff_ratio, dialog_appeared
+        a = self._frame(center=True)
+        self.assertEqual(center_diff_ratio(a, a), 0.0)
+        self.assertFalse(dialog_appeared(a, a))
+
+    def test_corner_only_change_is_not_dialog(self):
+        from openskydive.frames import Frame
+        from openskydive.dialogs import dialog_appeared
+        w, h = 100, 80
+        px = bytearray(w * h * 3)
+        for y in range(0, 10):
+            for x in range(0, 10):
+                i = (y * w + x) * 3
+                px[i:i + 3] = b"\xff\xff\xff"
+        a = Frame(0, 0.0, w, h, "test", pixels=bytes(w * h * 3))
+        b = Frame(0, 0.0, w, h, "test", pixels=bytes(px))
+        self.assertFalse(dialog_appeared(a, b))
+
+
 class TestVoice(unittest.TestCase):
     def test_null_backends_degrade_safely(self):
         self.assertIsNone(NullSpeechInput().transcribe())
