@@ -118,6 +118,38 @@ class TestOpenAICompatibleProvider(unittest.TestCase):
         with self.assertRaises(ProviderError):
             provider.plan_stream("click", [], [])
 
+    def test_http_sends_session_and_user_agent_headers(self):
+        # Live-endpoint requirements discovered 2026-12-16: Go/Zen
+        # endpoints 403 Python-urllib UA (Cloudflare 1010) and 400
+        # without x-opencode-session routing header.
+        captured = {}
+
+        class FakeResp:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def read(self):
+                return b'{"ok": true}'
+
+        def fake_urlopen(req, timeout=None):
+            captured.setdefault("headers", []).append(
+                {k.lower(): v for k, v in req.header_items()})
+            return FakeResp()
+
+        provider = OpenAICompatibleProvider("k")
+        with patch("openskydive.providers.urllib.request.urlopen",
+                   side_effect=fake_urlopen):
+            provider._http({})
+            provider._http({})
+        h1, h2 = captured["headers"]
+        self.assertTrue(h1.get("x-opencode-session"))
+        self.assertEqual(h1["x-opencode-session"],
+                         h2["x-opencode-session"])  # stable per provider
+        self.assertIn("Mozilla", h1.get("user-agent", ""))
+
     def test_provider_timeout_from_env(self):
         import os
         saved = (os.environ.get("OPENSKYDIVE_PROVIDER_TIMEOUT"),
