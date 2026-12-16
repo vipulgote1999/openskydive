@@ -206,6 +206,25 @@ class TestOvalRingRects(unittest.TestCase):
         self.assertEqual(_oval_ring_rects(10, 10, 5, 5), [])
 
 
+class TestCaptionLayout(unittest.TestCase):
+    def test_caption_layout_skips_spaces_but_advances(self):
+        # Per-glyph shaping (F5): caption text is laid out per
+        # character; spaces advance the cursor but produce no item,
+        # so the shaped region has transparent gaps between words.
+        from openskydive.overlay import _caption_layout
+
+        def measure(ch):
+            return 6 if ch == " " else 10
+
+        items = _caption_layout("AA BB", measure, x0=12)
+        self.assertEqual(items, [("A", 12), ("A", 22), ("B", 38), ("B", 48)])
+
+    def test_caption_layout_empty(self):
+        from openskydive.overlay import _caption_layout
+        self.assertEqual(_caption_layout("", lambda ch: 10), [])
+        self.assertEqual(_caption_layout("   ", lambda ch: 10), [])
+
+
 class TestVoice(unittest.TestCase):
     def test_null_backends_degrade_safely(self):
         self.assertIsNone(NullSpeechInput().transcribe())
