@@ -17,12 +17,14 @@ from openskydive.benchmark import (
     format_fallback_session_report, format_dexter_session_report,
     format_live_portal_http_session_report, format_live_report,
     format_live_session_report, format_live_x11_http_session_report,
-    format_live_x11_session_report, format_realtime_session_report,
+    format_live_x11_session_report, format_reaction_report,
+    format_realtime_session_report,
     format_report, run_benchmark, run_fallback_session_benchmark,
     run_dexter_session_benchmark, run_live_benchmark,
     run_live_portal_http_session_benchmark, run_live_session_benchmark,
     run_live_wayland_benchmark, run_live_x11_http_session_benchmark,
-    run_live_x11_session_benchmark, run_realtime_session_benchmark,
+    run_live_x11_session_benchmark, run_reaction_benchmark,
+    run_realtime_session_benchmark,
 )
 from openskydive.frames import BackendUnavailable
 from openskydive.providers import ProviderError
@@ -48,7 +50,15 @@ def main() -> int:
                         help="run live portal AgentSession loop (full sway/portal stack)")
     parser.add_argument("--live-portal-http-session", action="store_true",
                         help="run live portal session driven by fixture HTTP provider")
+    parser.add_argument("--reaction", action="store_true",
+                        help="dot-reaction benchmark vs OpenAI eval-video targets (local pipeline)")
+    parser.add_argument("--reaction-clicks", type=int, default=20,
+                        help="reaction benchmark click count")
     args = parser.parse_args()
+    if args.reaction:
+        report = run_reaction_benchmark(clicks=args.reaction_clicks)
+        print(format_reaction_report(report))
+        return 0 if report["passed"] else 1
     if args.fallback_session:
         try:
             report = run_fallback_session_benchmark()
