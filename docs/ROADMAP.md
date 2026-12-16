@@ -432,6 +432,15 @@ phrases per class. Unseen combinations (e.g. 'send the secret
 token') inherit signal from their bigrams. Still a tiny toy
 model — production ML remains not-done (F11).
 
+## Loop 47 — audio-driven session step (done, ongoing cycle)
+
+`AgentSession.run_audio_instruction()` plans from audio chunks
+via `provider.plan_from_audio()` against the current frame and
+executes the first returned action through the normal
+guard/executor path (audio itself never recorded in events).
+Fake-transport proven at session level; a real realtime endpoint
+still needs an API key + network (F2 remains partial).
+
 ## Permanently out of scope (unchanged)
 
 macOS/Windows, proprietary OpenAI code/models/benchmark claims,
