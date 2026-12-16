@@ -355,10 +355,12 @@ class TkOverlay:
             self.root.attributes("-alpha", 0.92)
         except Exception:
             pass
+        self._apply_transparency()
         # Screen-sized borderless canvas (F5): annotation coordinates
         # are screen coordinates, so the canvas must span the display
-        # at (0, 0) for circles to land on the target element. (Not
-        # transparent over the desktop — documented SPEC F5 limit.)
+        # at (0, 0) for circles to land on the target element.
+        # (Transparency over the desktop is best-effort; see
+        # _apply_transparency and the SPEC F5 limit.)
         self._screen_w = self.root.winfo_screenwidth()
         self._screen_h = self.root.winfo_screenheight()
         self.root.geometry(screen_geometry(self._screen_w, self._screen_h))
@@ -375,6 +377,17 @@ class TkOverlay:
         stop.place(x=8, y=max(0, self._screen_h - 44))
         self._stop_button = stop
         self.pump()
+
+    def _apply_transparency(self) -> None:
+        """Best-effort transparent-over-desktop (F5 gap): ask Tk to make
+        the canvas background colour fully transparent. Supported on
+        some platforms/Tk builds (Windows/macOS; X11 depends on the
+        visual); silently ignored elsewhere, where the alpha window
+        remains the fallback. Never raises."""
+        try:
+            self.root.attributes("-transparentcolor", self.bg)
+        except Exception:
+            pass
 
     def pump(self) -> None:
         try:
@@ -400,6 +413,7 @@ class TkOverlay:
         if bg is not None:
             self.bg = _validate_color(bg)
             self.canvas.config(bg=self.bg)
+            self._apply_transparency()
         if fg is not None:
             self.fg = _validate_color(fg)
         if font_size is not None:
