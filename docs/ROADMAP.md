@@ -424,6 +424,14 @@ tampering with recorded args alone now fails the replay even if
 describe strings still match. Legacy recordings without
 `action_args` still compare by describe strings.
 
+## Loop 46 — NB scorer v3 bigrams + expanded corpus (done, ongoing cycle)
+
+`ml_risk` features now include word bigrams alongside weighted
+word tokens and char trigrams, and the seed corpora grew by four
+phrases per class. Unseen combinations (e.g. 'send the secret
+token') inherit signal from their bigrams. Still a tiny toy
+model — production ML remains not-done (F11).
+
 ## Permanently out of scope (unchanged)
 
 macOS/Windows, proprietary OpenAI code/models/benchmark claims,
