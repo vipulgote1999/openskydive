@@ -458,3 +458,13 @@ PASS portal-session-loop: elapsed=7.049s step_median=4669.85ms frames=2 executed
 ALL PASS: True
 warn: terminal.c:2034: slave exited with signal 1 (Hangup)
 ```
+
+## Loop 40 live X11 session benchmark (recorded)
+
+Live X11 session benchmark under Xvfb (xlib capture -> xdotool type into xterm -> re-perceive):
+
+```
+OpenSkydive LIVE X11 session benchmark (live-x11-session)
+PASS x11-session-loop: elapsed=2.971s step_median=2757.68ms frames=2 executed=["type text='echo x11-bench > /data/data/com.termux/files/usr/tmp/tmp74k97dm9/proof.txt\\n'"]
+ALL PASS: True
+```

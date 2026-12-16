@@ -377,6 +377,14 @@ maps function-call responses back to Actions, skipping malformed
 arguments. Fake-transport proven; a real endpoint still needs an
 API key + network, so F2 remains partial.
 
+## Loop 40 — live X11 session benchmark (done, ongoing cycle)
+
+`scripts/benchmark.py --live-x11-session` runs a full AgentSession
+loop over the X11 path (xlib capture -> xdotool type into xterm ->
+re-perceive) and records elapsed/step latency; live-verified PASS
+under Xvfb (step median dominated by the 1fps producer cadence).
+Recorded in BENCHMARKS.
+
 ## Permanently out of scope (unchanged)
 
 macOS/Windows, proprietary OpenAI code/models/benchmark claims,
