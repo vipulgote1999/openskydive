@@ -16,7 +16,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from .actions import Action
-from .frames import FrameProducer, LatestFrameBuffer, frame_png
+from .frames import BackendUnavailable, FrameProducer, LatestFrameBuffer, frame_png
 from .safety import ActionBlocked, SafetyGuard
 from .input_backends import ActionExecutor, ActionPreempted
 
@@ -63,6 +63,27 @@ class SessionConfig:
     stream_frames: int = 8               # recent frames sent to plan_stream providers (F1)
     first_frame_timeout: float = 2.0     # initial frame wait (slow sources: portal)
     announce_actions: bool = False           # speak each executed action
+
+
+def _clamp_coords(action: Action, width: int, height: int) -> Action:
+    """Clamp action coordinates into the perceived frame bounds
+    (live models hallucinate off-screen coords, e.g. x=3400 on a
+    1920-wide screen). No-op when frame dims are unknown."""
+    if not width or not height:
+        return action
+    for key in ("x", "x1"):
+        if key in action.args:
+            try:
+                action.args[key] = max(0, min(width - 1, int(action.args[key])))
+            except Exception:
+                pass
+    for key in ("y", "y1"):
+        if key in action.args:
+            try:
+                action.args[key] = max(0, min(height - 1, int(action.args[key])))
+            except Exception:
+                pass
+    return action
 
 
 class EscEscDetector:
@@ -431,6 +452,11 @@ class AgentSession:
                 self.executor.execute(action)
             except ActionPreempted:
                 pass  # pacing cut short by a steer; action happened
+            except BackendUnavailable as exc:
+                result.blocked.append(action.describe())
+                self._event(result, "action-failed", str(exc), action)
+                self.state = "idle"
+                return result
             self._expected_pointer = self._safe_pointer()
             risk, _reasons = self.guard.score(action)
             ev_text = f"risk={risk}"
@@ -548,8 +574,11 @@ class AgentSession:
                                 "planner returned no further actions")
                     break
                 action = actions[0]  # one step, then re-perceive
+                _clamp_coords(action, current.width, current.height)
                 preempted = False
                 repeat_hit = False
+                backend_failed = False
+                fail_reason = ""
                 try:
                     self.guard.authorize(action)
                 except ActionBlocked as exc:
@@ -580,30 +609,43 @@ class AgentSession:
                             # Backend action happened; pacing was cut
                             # short by a queued steer (F3 during-action).
                             preempted = True
-                        self._expected_pointer = self._safe_pointer()
-                        risk, _reasons = self.guard.score(action)
-                        ev_text = f"risk={risk}"
-                        if action.kind in ("type", "key"):
-                            ml = self.guard.ml_risk(
-                                str(action.args.get("text", "")))
-                            ev_text += f" ml={ml:.2f}"
-                        self._event(result, "executed", ev_text, action)
-                    result.executed.append(action.describe())
-                    self.history.append(action.describe())
-                    seen.append(action.describe())
-                    # Repeat backstop: identical consecutive executions
-                    # (a looping live model) stop deterministically
-                    # instead of burning steps until max_steps/deadline.
-                    if action.describe() == last_desc:
-                        repeat_count += 1
+                        except BackendUnavailable as exc:
+                            # e.g. gtk-launch unknown app id: record and
+                            # let the loop continue (model can recover).
+                            backend_failed = True
+                            fail_reason = str(exc)
+                        if backend_failed:
+                            self._event(result, "action-failed",
+                                        fail_reason, action)
+                        else:
+                            self._expected_pointer = self._safe_pointer()
+                            risk, _reasons = self.guard.score(action)
+                            ev_text = f"risk={risk}"
+                            if action.kind in ("type", "key"):
+                                ml = self.guard.ml_risk(
+                                    str(action.args.get("text", "")))
+                                ev_text += f" ml={ml:.2f}"
+                            self._event(result, "executed", ev_text, action)
+                    if backend_failed:
+                        result.blocked.append(action.describe())
+                        seen.append(action.describe())
                     else:
-                        last_desc = action.describe()
-                        repeat_count = 1
-                    if (self.config.max_identical_repeats > 0
-                            and repeat_count >= self.config.max_identical_repeats):
-                        repeat_hit = True
-                    if self.config.announce_actions and action.kind != "speak":
-                        self._speak(result, action.describe())
+                        result.executed.append(action.describe())
+                        self.history.append(action.describe())
+                        seen.append(action.describe())
+                        # Repeat backstop: identical consecutive executions
+                        # (a looping live model) stop deterministically
+                        # instead of burning steps until max_steps/deadline.
+                        if action.describe() == last_desc:
+                            repeat_count += 1
+                        else:
+                            last_desc = action.describe()
+                            repeat_count = 1
+                        if (self.config.max_identical_repeats > 0
+                                and repeat_count >= self.config.max_identical_repeats):
+                            repeat_hit = True
+                        if self.config.announce_actions and action.kind != "speak":
+                            self._speak(result, action.describe())
                 pump = getattr(self.overlay, "pump", None)
                 if pump is not None:
                     try:
