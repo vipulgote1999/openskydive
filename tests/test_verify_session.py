@@ -1052,6 +1052,9 @@ class TestStopAndModes(unittest.TestCase):
 
         cases = [
             ("click", [Action("click", {"x": 5, "y": 6}, "p")], "drive", 1),
+            ("open_url", [Action("open_url",
+                                 {"url": "https://www.youtube.com"}, "p")],
+             "drive", 1),
             ("speak", [Action("speak", {"text": "hi"}, "p")], "drive", 0),
             ("annotate", [Action("annotate", {
                 "x": 10, "y": 10, "radius": 20, "label": "hi"}, "p")],
@@ -1084,7 +1087,7 @@ class TestStopAndModes(unittest.TestCase):
                 self.assertEqual(
                     len(calls), expected,
                     f"{label}: request_frame calls {len(calls)} != {expected}")
-                if label == "click":
+                if label in ("click", "open_url"):
                     self.assertEqual(len(backend.executed), 1)
                     self.assertEqual(len(r.executed), 1)
                 else:
