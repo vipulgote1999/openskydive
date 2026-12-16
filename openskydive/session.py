@@ -126,6 +126,10 @@ class AgentSession:
         self._expected_pointer = None
         self.state = "idle"
         self.listening_level = None  # realtime voice activity (None = not listening)
+        # Persistent listening (explicit start/stop): while True the
+        # listening indicator survives between audio steps — only
+        # stop_listening()/stop() clears it, never a step boundary.
+        self.listening_active = False
         # Cumulative seconds spent inside run_instruction (acting +
         # listening while running). Local analogue of Skydive usage
         # limits drawn from a plan allowance (F13); see usage_report().
@@ -189,9 +193,34 @@ class AgentSession:
 
     # -- control surface (stop button / shortcut / Esc-Esc / REPL) -----
     def stop(self) -> None:
+        # Explicit stop also ends persistent listening (the pill
+        # stays up only until the user stops it, stops the session,
+        # or closes — never merely because a step finished).
+        self.listening_active = False
+        self._set_listening(None)
         self._stop.set()
         self._resume.set()
         self.state = "stopped"
+
+    def start_listening(self, level: float = 0.0) -> None:
+        """Begin persistent listening: the indicator stays up (level
+        floored by the widget/overlay bars) until stop_listening(),
+        stop(), or close — across audio steps and instructions."""
+        self.listening_active = True
+        self._set_listening(0.0 if level is None else level)
+
+    def stop_listening(self) -> None:
+        """End persistent listening and clear the indicator now."""
+        self.listening_active = False
+        self._set_listening(None)
+
+    def toggle_listening(self) -> bool:
+        """Flip persistent listening; returns the new active state."""
+        if self.listening_active:
+            self.stop_listening()
+        else:
+            self.start_listening()
+        return self.listening_active
 
     def toggle(self) -> None:
         if self._stop.is_set():
@@ -348,7 +377,13 @@ class AgentSession:
         self.listening_level = level
         setter = getattr(self.overlay, "set_listening", None)
         if setter is not None:
-            setter(level)
+            try:
+                setter(level)
+            except Exception:
+                # Overlay is best-effort (e.g. a Tk overlay touched
+                # from the global-grab watcher thread): a visual
+                # failure must never kill the session/watcher.
+                pass
 
     def run_audio_instruction(self, chunks, input_mode: str = "voice-audio") -> SessionResult:
         """One audio-driven step: plan from audio chunks against the
@@ -365,7 +400,15 @@ class AgentSession:
         try:
             return self._run_audio_instruction_body(result, chunks, input_mode)
         finally:
-            self._set_listening(None)
+            # Persistent listening survives the step boundary (the
+            # pill stays until explicitly stopped); a plain one-shot
+            # audio step clears the level as before. stop() /
+            # stop_listening() during the step clear `listening_active`
+            # first, so their clear wins here too.
+            if self.listening_active:
+                self._set_listening(0.0)
+            else:
+                self._set_listening(None)
 
     def _run_audio_instruction_body(self, result, chunks, input_mode: str = "voice-audio") -> SessionResult:
         try:
