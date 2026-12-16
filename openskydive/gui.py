@@ -269,8 +269,12 @@ class ControlWindow:
         controller = getattr(self, "controller", None)
         session = getattr(controller, "session", None)
         raw_level = getattr(session, "listening_level", None)
+        persistent = bool(getattr(session, "listening_active", False))
+        if persistent and raw_level is None:
+            raw_level = 0.0  # active flag is the source of truth
         if busy is None:
-            busy = bool(getattr(controller, "running", False))
+            busy = bool(getattr(controller, "running", False)) \
+                or persistent
         text = getattr(self, "_status_text", None)
         if text is None:
             cget = getattr(getattr(self, "_status", None), "cget", None)
@@ -300,7 +304,9 @@ class ControlWindow:
 
     def _poll_status(self) -> None:
         session = getattr(self.controller, "session", None)
-        listening = getattr(session, "listening_level", None) is not None
+        persistent = bool(getattr(session, "listening_active", False))
+        listening = persistent or \
+            getattr(session, "listening_level", None) is not None
         reschedule = False
         if self.controller.running:
             if listening:
@@ -310,9 +316,19 @@ class ControlWindow:
                 self._was_listening = False
                 self._set_status("● Running…", "#FBBF24")
             reschedule = True
+        elif self._was_running and persistent:
+            # Persistent listening outlives the run: keep the
+            # Listening… indicator (and polling) until the user
+            # explicitly stops listening — the Done summary that
+            # normally takes precedence here must not swallow it.
+            self._was_running = False
+            self._was_listening = True
+            self._set_status("● Listening…", "#FBBF24")
+            reschedule = True
         elif self._was_running:
             # A finished run's summary takes precedence over the
-            # listening indicator (and over the idle Ready state).
+            # (non-persistent) listening indicator (and over the
+            # idle Ready state).
             self._was_running = False
             self._was_listening = False
             self._set_status(
