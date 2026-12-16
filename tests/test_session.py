@@ -282,6 +282,75 @@ class TestSession(unittest.TestCase):
         self.assertEqual(r.steered, ["type hello"])
         self.assertEqual([a.split()[0] for a in r.executed], ["type"])
 
+    def test_steer_abandons_slow_plan_without_provider_timeout(self):
+        # During-action steering (4/4): even with NO provider timeout
+        # configured, plan calls run on the chunked-join thread path
+        # when steering is enabled (default), so a steer arriving
+        # mid-plan abandons the slow synchronous plan — its click is
+        # never executed and the steered instruction plans instead.
+        import threading as _threading
+        import time as _time
+
+        class SlowSyncProvider:
+            name = "slow-sync"
+
+            def __init__(self):
+                self.calls = 0
+
+            def plan(self, instruction, frame, history):
+                self.calls += 1
+                if self.calls == 1:
+                    _time.sleep(3.0)
+                    return [Action("click", {"x": 10, "y": 10}, "slow-sync")]
+                if instruction == "type hello" and self.calls == 2:
+                    return [Action("type", {"text": "hello\n"}, "slow-sync")]
+                return []
+
+        s, _ = make_session(provider=SlowSyncProvider())  # no timeout set
+        self.assertIsNone(s.config.provider_timeout_s)
+        self.assertTrue(s.config.interruptible_plans)
+        _threading.Timer(0.3, s.queue_steer, args=("type hello",)).start()
+        t0 = _time.monotonic()
+        r = s.run_instruction("click at 10,10")
+        elapsed = _time.monotonic() - t0
+        self.assertLess(elapsed, 2.0,
+                        f"sync-plan abandon failed: took {elapsed:.2f}s")
+        self.assertEqual(r.steered, ["type hello"])
+        self.assertEqual([a.split()[0] for a in r.executed], ["type"])
+
+    def test_no_interruptible_plans_runs_plan_synchronously(self):
+        # Opt-out: interruptible_plans=False keeps the legacy direct
+        # call — the slow plan completes and its click executes; the
+        # steer only applies at the next step boundary.
+        import threading as _threading
+        import time as _time
+
+        class SlowProvider:
+            name = "slow-legacy"
+
+            def __init__(self):
+                self.calls = 0
+
+            def plan(self, instruction, frame, history):
+                self.calls += 1
+                if self.calls == 1:
+                    _time.sleep(1.2)
+                    return [Action("click", {"x": 10, "y": 10}, "slow-legacy")]
+                if instruction == "type hello" and self.calls == 2:
+                    return [Action("type", {"text": "hello\n"}, "slow-legacy")]
+                return []
+
+        s, _ = make_session(provider=SlowProvider(),
+                            interruptible_plans=False)
+        _threading.Timer(0.3, s.queue_steer, args=("type hello",)).start()
+        t0 = _time.monotonic()
+        r = s.run_instruction("click at 10,10")
+        elapsed = _time.monotonic() - t0
+        self.assertGreaterEqual(elapsed, 1.2)  # plan ran to completion
+        self.assertEqual([a.split()[0] for a in r.executed],
+                         ["click", "type"])
+        self.assertEqual(r.steered, ["type hello"])
+
     def test_streaming_reperception_between_steps(self):
         seen_seqs = []
 
