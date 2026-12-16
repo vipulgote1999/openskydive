@@ -458,6 +458,14 @@ invocation, events-json supported. Missing/failing recorders are
 clear exit-2 errors; a real realtime endpoint still needs an
 API key + network (F2 remains partial).
 
+## Loop 50 — NB scorer v4 + Dexter cmd timeout (done, ongoing cycle)
+
+`ml_risk` adds character 4-gram features alongside words/bigrams/
+trigrams, and the Dexter cmd transport now honours
+`OPENSKYDIVE_PROVIDER_TIMEOUT` like the WS transport (timeout
+tested with a sleeping fake bridge). Still a tiny seed-trained
+toy model — production ML remains not-done (F11).
+
 ## Permanently out of scope (unchanged)
 
 macOS/Windows, proprietary OpenAI code/models/benchmark claims,
