@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState, type CSSProperties } from "react";
 import type { SessionState, Turn } from "../types";
 import {
+  CONTROL_MODES,
   formatElapsed,
   modelShort,
   modelTone,
@@ -14,12 +15,13 @@ interface Props {
   state: SessionState;
   turns: Turn[];
   onSpeedChange: (value: number) => void;
+  onModeChange: (mode: string) => void;
   onStop: () => void;
 }
 
 const WAVE_BARS = [0, 1, 2, 3, 4, 5, 6];
 
-export function PresencePanel({ state, turns, onSpeedChange, onStop }: Props) {
+export function PresencePanel({ state, turns, onSpeedChange, onModeChange, onStop }: Props) {
   const orb = useMemo(() => orbMode(state, turns), [state, turns]);
   const active = state.running || state.listening || state.sessionState === "paused-by-user";
   const now = useNow(active);
@@ -47,8 +49,9 @@ export function PresencePanel({ state, turns, onSpeedChange, onStop }: Props) {
 
   const actionCount = focusTurn
     ? focusTurn.status === "running"
-      ? focusTurn.events.filter((e) => ["executed", "overlay", "speak"].includes(e.kind)).length
-      : focusTurn.executed.length
+      ? focusTurn.events.filter((e) =>
+          ["executed", "overlay", "speak", "dry-run"].includes(e.kind)).length
+      : focusTurn.executed.length || focusTurn.wouldExecute.length
     : 0;
 
   const level = state.listeningLevel;
@@ -65,7 +68,27 @@ export function PresencePanel({ state, turns, onSpeedChange, onStop }: Props) {
           <span className="eyebrow__dot" aria-hidden="true" />
           Presence
         </span>
-        <span className="presence__caption">{orb.caption}</span>
+        <div
+          className="modeSwitch"
+          role="group"
+          aria-label="Control mode"
+          title={state.running ? "Stop the task before switching mode" : undefined}
+        >
+          {CONTROL_MODES.map((m) => (
+            <button
+              key={m.id}
+              type="button"
+              className={`modeBtn ${state.mode === m.id ? "modeBtn--active" : ""}`}
+              data-mode={m.id}
+              aria-pressed={state.mode === m.id}
+              disabled={state.running && state.mode !== m.id}
+              title={m.hint}
+              onClick={() => onModeChange(m.id)}
+            >
+              {m.label}
+            </button>
+          ))}
+        </div>
       </div>
 
       <div className="orbStage">
