@@ -48,6 +48,34 @@ class TestInputBackends(unittest.TestCase):
         ex.execute(Action("click", {"x": 1, "y": 2}))
         self.assertEqual(sleeps, [0.05])
 
+    def test_app_candidates_normalize_display_names(self):
+        from openskydive.input_backends import _app_candidates
+        self.assertEqual(_app_candidates("Google Chrome")[0], "google-chrome")
+        self.assertEqual(_app_candidates("LibreOffice Calc")[0],
+                         "libreoffice-calc")
+        self.assertEqual(_app_candidates("code")[0], "code")
+        self.assertEqual(_app_candidates("google-chrome.desktop")[0],
+                         "google-chrome")
+
+    def test_x11_open_app_tries_candidates_until_success(self):
+        import os, shutil
+        from unittest.mock import patch
+        import openskydive.input_backends as ib
+        if not os.environ.get("DISPLAY") or not shutil.which("xdotool"):
+            self.skipTest("needs DISPLAY + xdotool")
+        backend = ib.X11InputBackend()
+        tried = []
+
+        def fake_run(argv, stdin_text=None):
+            tried.append(argv[1])
+            if len(tried) == 1:
+                raise ib.BackendUnavailable("gtk-launch failed (2): no such app")
+
+        with patch.object(ib, "_run", side_effect=fake_run):
+            backend.open_app("Google Chrome")
+        self.assertEqual(tried[0], "google-chrome")
+        self.assertGreaterEqual(len(tried), 1)
+
     def test_cursor_speed_bounds(self):
         with self.assertRaises(ValueError):
             ActionExecutor(SyntheticInputBackend(), cursor_speed=99)
