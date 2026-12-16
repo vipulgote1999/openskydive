@@ -849,14 +849,13 @@ class TestLiveLayerShellStyle(unittest.TestCase):
                     overlay.pump()
                     time.sleep(0.2)
                 subprocess.run(["grim", after], check=True, timeout=30)
+                bw, bh, brows = _decode_png_rgb(before)
+                aw, ah, arows = _decode_png_rgb(after)
             ev = [e for e in overlay.events if e["kind"] == "annotate"]
             self.assertTrue(ev and ev[-1].get("positioned"),
                             f"annotation not positioned: {ev}")
         finally:
             overlay.close()
-
-        bw, bh, brows = _decode_png_rgb(before)
-        aw, ah, arows = _decode_png_rgb(after)
         self.assertEqual((bw, bh), (aw, ah))
 
         def px(rows, x, y):
