@@ -50,6 +50,20 @@ export function postSpeed(value: number): Promise<{ ok: boolean; speed: number }
   });
 }
 
+export function postMode(mode: string): Promise<{ ok: boolean; mode: string }> {
+  return request("/api/mode", {
+    method: "POST",
+    body: JSON.stringify({ mode }),
+  });
+}
+
+export function postConfirm(requestId: string, approve: boolean): Promise<{ ok: boolean }> {
+  return request("/api/confirm", {
+    method: "POST",
+    body: JSON.stringify({ requestId, approve }),
+  });
+}
+
 export function postQuit(): Promise<{ ok: boolean }> {
   return request("/api/quit", { method: "POST", body: "{}" });
 }
