@@ -159,6 +159,14 @@ class TestLiveTkOverlayTransparency(unittest.TestCase):
                 px(before, x, y) != px(drawn, x, y)
                 for x in range(165, 240, 3) for y in range(165, 240, 3))
             self.assertTrue(near_differs, "annotation not visible in capture")
+            # Glyph-perfect shaping: bbox corners and the hollow center
+            # of the ring are NOT shaped — desktop pixels there are
+            # unchanged (bounding-box shaping would paint over them).
+            for (gx, gy) in [(172, 172), (228, 172), (172, 228), (228, 228),
+                             (200, 200)]:
+                self.assertEqual(
+                    px(before, gx, gy), px(drawn, gx, gy),
+                    f"glyph-perfect shape leaked at ({gx},{gy})")
         finally:
             ov.close()
 
