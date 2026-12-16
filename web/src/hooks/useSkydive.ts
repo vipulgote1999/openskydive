@@ -1,5 +1,16 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { ApiError, getSnapshot, postConfirm, postMode, postQuit, postRun, postSpeed, postSteer, postStop } from "../api";
+import {
+  ApiError,
+  getSnapshot,
+  postConfirm,
+  postListen,
+  postMode,
+  postQuit,
+  postRun,
+  postSpeed,
+  postSteer,
+  postStop,
+} from "../api";
 import type { ConfirmRequest, SessionEvent, SessionState, Snapshot, Turn } from "../types";
 
 const EMPTY_STATE: SessionState = {
@@ -9,11 +20,31 @@ const EMPTY_STATE: SessionState = {
   listening: false,
   listeningActive: false,
   listeningLevel: null,
+  listenMode: "off",
+  globalShortcut: "off",
+  globalShortcutAvailable: false,
+  globalShortcutReason: null,
   speed: 1,
   provider: "…",
   backend: "…",
   model: null,
+  modelStatus: null,
   modelKind: "",
+  isMock: false,
+  mockBlocked: false,
+  allowMock: false,
+  hasApiKey: false,
+  verifier: "off",
+  decider: "off",
+  speechInput: "Checking voice…",
+  speechInputAvailable: false,
+  sttBackend: "unavailable",
+  sttMode: "auto",
+  sttState: "idle",
+  sttRecorder: null,
+  speechOutput: "",
+  streamPreferred: true,
+  reasoningEffort: "none",
   usage: null,
   now: Date.now() / 1000,
 };
@@ -31,6 +62,8 @@ export interface SkydiveApi {
   stop: () => Promise<void>;
   setSpeed: (value: number) => Promise<void>;
   setMode: (mode: string) => Promise<void>;
+  setListening: (enabled?: boolean) => Promise<boolean>;
+  applyExternalState: (next: SessionState) => void;
   decideConfirm: (requestId: string, approve: boolean) => Promise<void>;
   quit: () => Promise<void>;
 }
@@ -243,6 +276,28 @@ export function useSkydive(): SkydiveApi {
     return run;
   }, []);
 
+  const applyExternalState = useCallback((next: SessionState) => {
+    if (!next) return;
+    setState((prev) => ({ ...prev, ...next }));
+    if (typeof next.mode === "string") {
+      modeAppliedRef.current = next.mode;
+      if (!modeInFlightRef.current) modeTargetRef.current = next.mode;
+    }
+  }, []);
+
+  const setListening = useCallback(async (enabled?: boolean): Promise<boolean> => {
+    try {
+      setError(null);
+      const res = await postListen(enabled);
+      if (res?.state) applyExternalState(res.state);
+      if (res?.snapshot) applySnapshot(res.snapshot);
+      return true;
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+      return false;
+    }
+  }, [applyExternalState, applySnapshot]);
+
   const decideConfirm = useCallback(async (requestId: string, approve: boolean) => {
     try {
       setError(null);
@@ -287,6 +342,8 @@ export function useSkydive(): SkydiveApi {
     stop,
     setSpeed,
     setMode,
+    setListening,
+    applyExternalState,
     decideConfirm,
     quit,
   };
