@@ -175,6 +175,37 @@ class TestLayerShellAnnotationGeometry(unittest.TestCase):
         self.assertLess(text_calls[0][3], 48 - 40)
 
 
+class TestOvalRingRects(unittest.TestCase):
+    def test_ring_rects_cover_ring_not_corners_or_center(self):
+        # Glyph-perfect shaping (F5): rects must cover the oval stroke
+        # ring, but NOT the bbox corners or the hollow center.
+        from openskydive.overlay import _oval_ring_rects
+        rects = _oval_ring_rects(160, 160, 240, 240, stroke_width=4)
+
+        def inside(x, y):
+            return any(rx <= x < rx + rw and ry <= y < ry + rh
+                       for (rx, ry, rw, rh) in rects)
+
+        # ring points (cardinal extremes + diagonal)
+        self.assertTrue(inside(200, 161))
+        self.assertTrue(inside(200, 239))
+        self.assertTrue(inside(161, 200))
+        self.assertTrue(inside(239, 200))
+        # hollow center and bbox corners stay outside the shape
+        self.assertFalse(inside(200, 200))
+        self.assertFalse(inside(162, 162))
+        self.assertFalse(inside(238, 162))
+        # ring area is far smaller than the full bbox
+        bbox_area = 80 * 80
+        ring_area = sum(rw * rh for _, _, rw, rh in rects)
+        self.assertLess(ring_area, bbox_area * 0.35)
+
+    def test_ring_rects_degenerate_sizes(self):
+        from openskydive.overlay import _oval_ring_rects
+        self.assertEqual(_oval_ring_rects(0, 0, 0, 0), [])
+        self.assertEqual(_oval_ring_rects(10, 10, 5, 5), [])
+
+
 class TestVoice(unittest.TestCase):
     def test_null_backends_degrade_safely(self):
         self.assertIsNone(NullSpeechInput().transcribe())
