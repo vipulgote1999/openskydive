@@ -1,5 +1,7 @@
 import http.client
 import json
+import os
+import re
 import socket
 import tempfile
 import threading
@@ -39,7 +41,9 @@ class FakeSession:
         self.listening_level = None
         self.listening_active = False
         self.event_listener = None
-        self.provider = type("P", (), {"name": "mock"})()
+        self.provider = type("P", (), {
+            "name": "openai-compatible", "model": "test-model",
+            "api_key": "sk-test-fixture-key"})()
         self.input_backend = type("B", (), {"name": "synthetic"})()
         self.config = type("C", (), {"cursor_speed": 1.0})()
 
@@ -313,7 +317,9 @@ class TestWebUiController(unittest.TestCase):
         while ctl2.running and time.time() < deadline:
             time.sleep(0.01)
         self.assertEqual(s2.confirmed, [False])
-        self.assertEqual(ctl2.snapshot()["turns"][0]["status"], "done")
+        self.assertEqual(ctl2.snapshot()["turns"][0]["status"], "blocked")
+        self.assertNotIn("Done",
+                         ctl2.snapshot()["turns"][0]["summary"])
         self.assertEqual(ctl2.snapshot()["turns"][0]["denied"],
                          ["send_message text='hi'"])
 
@@ -371,6 +377,141 @@ class TestWebUiController(unittest.TestCase):
         while ctl.running and time.time() < deadline:
             time.sleep(0.01)
         self.assertEqual(s.confirmed, [True])
+
+    def test_confirmation_ids_are_unpredictable_unique_and_fields_structured(self):
+        s = ConfirmSession(timeout=5.0)
+        ctl = WebUiController(s)
+        q = ctl.subscribe()
+        ids = []
+        try:
+            for _ in range(2):
+                self.assertTrue(ctl.submit("send hi")[0])
+                deadline = time.time() + 2
+                pending = None
+                while time.time() < deadline:
+                    pending = ctl.snapshot()["pendingConfirm"]
+                    if pending is not None:
+                        break
+                    time.sleep(0.01)
+                self.assertIsNotNone(pending)
+                self.assertEqual(pending["confirm_id"], pending["id"])
+                self.assertRegex(pending["id"], r"^confirm-[A-Za-z0-9_-]{8,}$")
+                self.assertFalse(re.fullmatch(r"confirm-\d+", pending["id"]))
+                self.assertEqual(pending["kind"], "send_message")
+                self.assertIn("send_message", pending["action"])
+                self.assertTrue(pending["reason"])
+                self.assertEqual(pending["source"], "webui")
+                self.assertEqual(pending["timeout_s"], 5.0)
+                self.assertEqual(pending["timeoutSeconds"], 5.0)
+                self.assertGreater(pending["requestedAt"], 1_000_000_000)
+                ids.append(pending["id"])
+                ok, err = ctl.confirm(pending["id"], False)
+                self.assertTrue(ok, err)
+                deadline = time.time() + 2
+                while ctl.running and time.time() < deadline:
+                    time.sleep(0.01)
+            self.assertNotEqual(ids[0], ids[1])
+            messages = []
+            while not q.empty():
+                messages.append(q.get_nowait())
+            requests = [m for m in messages
+                        if m.get("type") == "confirm_request"]
+            resolved = [m for m in messages
+                        if m.get("type") == "confirm_resolved"]
+            self.assertEqual(len(requests), 2)
+            self.assertEqual(len(resolved), 2)
+            for msg, req_id in zip(resolved, ids):
+                self.assertEqual(msg["requestId"], req_id)
+                self.assertEqual(msg["confirm_id"], req_id)
+                self.assertFalse(msg["approved"])
+                self.assertEqual(msg["reason"], "denied by user")
+                self.assertEqual(msg["source"], "webui")
+                self.assertFalse(msg["timed_out"])
+                self.assertFalse(msg["timedOut"])
+            for msg, req_id in zip(requests, ids):
+                self.assertEqual(msg["request"]["confirm_id"], req_id)
+                self.assertEqual(msg["request"]["source"], "webui")
+                self.assertEqual(msg["request"]["timeout_s"], 5.0)
+        finally:
+            ctl.close()
+
+    def test_timeout_resolved_event_has_reason_and_structured_fields(self):
+        s = ConfirmSession(timeout=0.1)
+        ctl = WebUiController(s)
+        q = ctl.subscribe()
+        try:
+            self.assertTrue(ctl.submit("send hi")[0])
+            deadline = time.time() + 2
+            while ctl.running and time.time() < deadline:
+                time.sleep(0.01)
+            messages = []
+            while not q.empty():
+                messages.append(q.get_nowait())
+            reqs = [m for m in messages
+                    if m.get("type") == "confirm_request"]
+            resolved = [m for m in messages
+                        if m.get("type") == "confirm_resolved"]
+            self.assertEqual(len(reqs), 1)
+            self.assertEqual(len(resolved), 1)
+            msg = resolved[0]
+            req_id = reqs[0]["request"]["confirm_id"]
+            self.assertEqual(req_id, reqs[0]["request"]["id"])
+            self.assertEqual(msg["requestId"], req_id)
+            self.assertEqual(msg["confirm_id"], req_id)
+            self.assertFalse(msg["approved"])
+            self.assertTrue(msg["timed_out"])
+            self.assertTrue(msg["timedOut"])
+            self.assertEqual(msg["reason"], "approval timed out")
+            self.assertEqual(msg["source"], "timeout")
+            self.assertIsNone(ctl.snapshot()["pendingConfirm"])
+        finally:
+            ctl.close()
+
+    def test_close_while_pending_denies_and_rejects_late_confirm(self):
+        s = ConfirmSession(timeout=5.0)
+        ctl = WebUiController(s)
+        q = ctl.subscribe()
+        self.assertTrue(ctl.submit("send hi")[0])
+        deadline = time.time() + 2
+        pending = None
+        while time.time() < deadline:
+            pending = ctl.snapshot()["pendingConfirm"]
+            if pending is not None:
+                break
+            time.sleep(0.01)
+        self.assertIsNotNone(pending)
+        ctl.close()
+        self.assertIsNone(ctl.snapshot()["pendingConfirm"])
+        ok, err = ctl.confirm(pending["id"], True)
+        self.assertFalse(ok)
+        self.assertIn("No approval", err)
+        deadline = time.time() + 2
+        while not s.confirmed and time.time() < deadline:
+            time.sleep(0.01)
+        self.assertEqual(s.confirmed, [False])
+        messages = []
+        while not q.empty():
+            messages.append(q.get_nowait())
+        resolved = [m for m in messages
+                    if isinstance(m, dict)
+                    and m.get("type") == "confirm_resolved"]
+        self.assertEqual(len(resolved), 1)
+        self.assertFalse(resolved[0]["approved"])
+        self.assertEqual(resolved[0]["reason"], "approval denied by close")
+        self.assertEqual(resolved[0]["source"], "close")
+        self.assertFalse(resolved[0]["timed_out"])
+        self.assertEqual(resolved[0]["confirm_id"], pending["id"])
+
+    def test_closed_controller_confirmation_denies_without_pending(self):
+        ctl = WebUiController(ConfirmSession(timeout=5.0))
+        ctl.close()
+        decision = ctl._ask_confirmation(
+            Action("send_message", {"text": "hi"}, "test"))
+        self.assertFalse(decision)
+        self.assertEqual(decision.source, "close")
+        self.assertFalse(decision.timed_out)
+        self.assertIn("close", decision.reason)
+        self.assertIsNone(ctl.snapshot()["pendingConfirm"])
 
     def test_confirm_timeout_zero_and_nan_sanitized(self):
         s = ConfirmSession(timeout=0)
@@ -586,7 +727,7 @@ class TestWebUiController(unittest.TestCase):
         s.listening_level = 0.4
         ctl = WebUiController(s)
         state = ctl.snapshot()["state"]
-        self.assertEqual(state["provider"], "mock")
+        self.assertEqual(state["provider"], "openai-compatible")
         self.assertEqual(state["backend"], "synthetic")
         self.assertTrue(state["listening"])
         self.assertTrue(state["listeningActive"])
@@ -639,7 +780,7 @@ class TestWebUiServer(unittest.TestCase):
             self.assertIn("javascript", resp.headers["Content-Type"])
         snap = json.loads(urllib.request.urlopen(self.url + "/api/snapshot").read().decode())
         self.assertEqual(snap["turns"], [])
-        self.assertEqual(snap["state"]["provider"], "mock")
+        self.assertEqual(snap["state"]["provider"], "openai-compatible")
         try:
             urllib.request.urlopen(self.url + "/../../etc/passwd")
         except urllib.error.HTTPError as exc:
@@ -923,6 +1064,10 @@ class TestWebUiConfirmEndpoint(unittest.TestCase):
         status, _ = _post(self.url + "/api/run", {"instruction": "send hi"})
         self.assertEqual(status, 200)
         req = self._wait_pending()
+        self.assertEqual(req["confirm_id"], req["id"])
+        self.assertFalse(re.fullmatch(r"confirm-\d+", req["id"]))
+        self.assertEqual(req["source"], "webui")
+        self.assertEqual(req["timeout_s"], 5.0)
 
         for payload in (
             {"approve": True},
@@ -957,6 +1102,84 @@ class TestWebUiConfirmEndpoint(unittest.TestCase):
         while self.ctl.running and time.time() < deadline:
             time.sleep(0.01)
         self.assertEqual(self.session.confirmed, [False])
+
+    @staticmethod
+    def _read_sse(resp):
+        event = None
+        data_lines = []
+        while True:
+            raw = resp.readline()
+            if not raw:
+                raise AssertionError("SSE stream closed unexpectedly")
+            line = raw.decode().rstrip("\r\n")
+            if line == "":
+                if data_lines:
+                    return event, json.loads("\n".join(data_lines))
+                continue
+            if line.startswith(":"):
+                continue
+            if line.startswith("event:"):
+                event = line.split(":", 1)[1].strip()
+            elif line.startswith("data:"):
+                data_lines.append(line.split(":", 1)[1].strip())
+
+    def test_sse_confirm_request_snapshot_and_resolved_fields(self):
+        resp = urllib.request.urlopen(self.url + "/api/events", timeout=5)
+        try:
+            event, data = self._read_sse(resp)
+            self.assertEqual(event, "snapshot")
+            self.assertIsNone(data["pendingConfirm"])
+            status, _ = _post(self.url + "/api/run",
+                              {"instruction": "send hi"})
+            self.assertEqual(status, 200)
+            deadline = time.time() + 4
+            request_frame = None
+            while time.time() < deadline:
+                name, payload = self._read_sse(resp)
+                if name == "confirm_request":
+                    request_frame = payload["request"]
+                    break
+            self.assertIsNotNone(request_frame)
+            req_id = request_frame["confirm_id"]
+            self.assertEqual(req_id, request_frame["id"])
+            self.assertFalse(re.fullmatch(r"confirm-\d+", req_id))
+            self.assertEqual(request_frame["kind"], "send_message")
+            self.assertIn("send_message", request_frame["action"])
+            self.assertTrue(request_frame["reason"])
+            self.assertEqual(request_frame["source"], "webui")
+            self.assertEqual(request_frame["timeout_s"], 5.0)
+            self.assertEqual(request_frame["timeoutSeconds"], 5.0)
+
+            with urllib.request.urlopen(
+                    self.url + "/api/snapshot", timeout=3) as snap_resp:
+                snap = json.loads(snap_resp.read().decode())
+            pending = snap["pendingConfirm"]
+            self.assertEqual(pending["confirm_id"], req_id)
+            self.assertEqual(pending["source"], "webui")
+
+            status, _ = _post(self.url + "/api/confirm",
+                              {"requestId": req_id, "approve": False})
+            self.assertEqual(status, 200)
+            resolved_frame = None
+            while time.time() < deadline:
+                name, payload = self._read_sse(resp)
+                if name == "confirm_resolved":
+                    resolved_frame = payload
+                    break
+            self.assertIsNotNone(resolved_frame)
+            self.assertEqual(resolved_frame["requestId"], req_id)
+            self.assertEqual(resolved_frame["confirm_id"], req_id)
+            self.assertFalse(resolved_frame["approved"])
+            self.assertEqual(resolved_frame["reason"], "denied by user")
+            self.assertEqual(resolved_frame["source"], "webui")
+            self.assertFalse(resolved_frame["timed_out"])
+            self.assertFalse(resolved_frame["timedOut"])
+            deadline = time.time() + 2
+            while self.ctl.running and time.time() < deadline:
+                time.sleep(0.01)
+            self.assertEqual(self.session.confirmed, [False])
+        finally:
+            resp.close()
 
 
 class VerifySession(FakeSession):
@@ -1112,6 +1335,444 @@ class TestWebUiVerification(unittest.TestCase):
         self.assertEqual(turn["summary"], "Done (0 executed · verified: frame matches)")
 
 
+class MockSession(FakeSession):
+    def __init__(self, allow_mock=False):
+        super().__init__()
+        self.allow_mock = allow_mock
+        self.provider = type("P", (), {"name": "mock"})()
+
+
+class BlockedResultSession(FakeSession):
+    def run_instruction(self, text, input_mode="text"):
+        self.runs.append((text, input_mode))
+        events = [
+            Event("action-failed",
+                  "gtk-launch: no such application 'chrome navigate to youtube'",
+                  "open_app chrome navigate to youtube"),
+            Event("planner-done", "No further actions needed."),
+        ]
+        if callable(self.event_listener):
+            for ev in events:
+                self.event_listener(ev)
+        return SessionResult(instruction=text, executed=[],
+                             blocked=["open_app chrome navigate to youtube"],
+                             events=events)
+
+
+def _clean_config_env(tmpdir):
+    return mock.patch.dict(os.environ, {
+        "OPENSKYDIVE_CONFIG": str(Path(tmpdir) / "config.json"),
+        "OPENSKYDIVE_NO_OPENCODE_AUTH": "1",
+    }, clear=False)
+
+
+class TestWebUiListenAndStatus(unittest.TestCase):
+    def test_listen_toggle_controller_and_snapshot_fields(self):
+        s = FakeSession()
+        ctl = WebUiController(s)
+        snap = ctl.snapshot()["state"]
+        for key in ("listening", "listeningActive", "listenMode",
+                    "speechInput", "speechOutput", "sttBackend",
+                    "sttState", "speechInputAvailable", "verifier",
+                    "decider", "globalShortcut", "streamPreferred",
+                    "reasoningEffort", "isMock", "mockBlocked", "hasApiKey"):
+            self.assertIn(key, snap)
+        self.assertEqual(snap["listenMode"], "off")
+        self.assertTrue(ctl.set_listening(True))
+        self.assertTrue(s.listening_active)
+        self.assertEqual(s.listening_level, 0.0)
+        state = ctl.snapshot()["state"]
+        self.assertTrue(state["listening"])
+        self.assertTrue(state["listeningActive"])
+        self.assertFalse(ctl.set_listening(True) is False)
+        self.assertFalse(ctl.set_listening(False))
+        self.assertFalse(s.listening_active)
+        self.assertIsNone(s.listening_level)
+        ctl.close()
+
+    def test_listen_http_toggle_and_strict_validation(self):
+        with tempfile.TemporaryDirectory() as d:
+            static = Path(d)
+            (static / "index.html").write_text("ok")
+            s = FakeSession()
+            ctl = WebUiController(s)
+            srv = WebUiServer(ctl, static_dir=static, port=0,
+                              start_poller=False).start()
+            try:
+                status, body = _post(srv.url + "/api/listen", {})
+                self.assertEqual(status, 200)
+                self.assertTrue(body["ok"])
+                self.assertTrue(body["listening"])
+                self.assertTrue(body["state"]["listeningActive"])
+                status, body = _post(srv.url + "/api/listen", {"enabled": False})
+                self.assertEqual(status, 200)
+                self.assertFalse(body["listening"])
+                self.assertFalse(body["state"]["listeningActive"])
+                status, body = _post(srv.url + "/api/listen", {"enabled": True})
+                self.assertEqual(status, 200)
+                self.assertTrue(body["listening"])
+                for bad in ({"enabled": "yes"}, {"enabled": 1},
+                            {"enabled": None}, {"other": True}):
+                    status, body = _post(srv.url + "/api/listen", bad)
+                    self.assertEqual(status, 400, bad)
+                    self.assertFalse(body["ok"])
+                status, body = _post_headers(
+                    srv.url + "/api/listen", {},
+                    {"Content-Type": "text/plain"})
+                self.assertEqual(status, 415)
+                port = srv.httpd.server_address[1]
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=3)
+                try:
+                    conn.request("POST", "/api/listen", body=b"{}", headers={
+                        "Content-Type": "application/json",
+                        "Origin": "http://evil.example",
+                    })
+                    resp = conn.getresponse()
+                    resp.read()
+                    self.assertEqual(resp.status, 403)
+                finally:
+                    conn.close()
+            finally:
+                srv.stop()
+
+    def test_listen_unavailable_voice_status_does_not_crash(self):
+        with tempfile.TemporaryDirectory() as d, \
+                mock.patch.dict(os.environ, {
+                    "PATH": "",
+                    "OPENSKYDIVE_RECORD_STREAM_CMD": "",
+                    "OPENSKYDIVE_GUI_STT": "auto",
+                    "HEX_BIN": "",
+                    "OPENSKYDIVE_NO_OPENCODE_AUTH": "1",
+                }, clear=False):
+            s = FakeSession()
+            ctl = WebUiController(s)
+            state = ctl.snapshot()["state"]
+            self.assertFalse(state["speechInputAvailable"])
+            self.assertIn("unavailable", state["speechInput"].lower())
+            self.assertEqual(state["sttState"], "unavailable")
+            self.assertTrue(ctl.set_listening(True))
+            self.assertTrue(ctl.snapshot()["state"]["listeningActive"])
+            ctl.set_listening(False)
+            ctl.close()
+
+    def test_snapshot_planner_model_verifier_decider_fields(self):
+        s = FakeSession()
+        s.provider = SimpleNamespace(
+            name="planned-hybrid",
+            llm=SimpleNamespace(name="openai-compatible",
+                                model="deepseek-v4.1-flash"),
+            realtime=SimpleNamespace(name="dexter",
+                                     server_model="Dexter-1"))
+        s.config = SimpleNamespace(
+            cursor_speed=1.0, mode="drive",
+            verifier=SimpleNamespace(name="heuristic"),
+            decider=SimpleNamespace(backend="ollaya:laya:multilingual"))
+        with mock.patch.dict(os.environ, {
+                "OPENSKYDIVE_NO_OPENCODE_AUTH": "1"}, clear=False):
+            ctl = WebUiController(s)
+            state = ctl.snapshot()["state"]
+        self.assertEqual(state["provider"], "planned-hybrid")
+        self.assertIn("deepseek-v4.1-flash", state["model"])
+        self.assertIn("Dexter-1", state["model"])
+        self.assertEqual(state["verifier"], "heuristic")
+        self.assertEqual(state["decider"], "ollaya:laya:multilingual")
+        self.assertFalse(state["isMock"])
+        self.assertFalse(state["mockBlocked"])
+        self.assertTrue(state["speechOutput"])
+        ctl.close()
+
+    def test_sse_state_after_listen_toggle_has_listening_fields(self):
+        with tempfile.TemporaryDirectory() as d:
+            static = Path(d)
+            (static / "index.html").write_text("ok")
+            ctl = WebUiController(FakeSession())
+            srv = WebUiServer(ctl, static_dir=static, port=0,
+                              start_poller=False).start()
+            try:
+                q = ctl.subscribe()
+                self.assertTrue(ctl.set_listening(True))
+                msgs = []
+                while not q.empty():
+                    msgs.append(q.get_nowait())
+                state_msgs = [m for m in msgs if m.get("type") == "state"]
+                self.assertTrue(state_msgs)
+                payload = state_msgs[-1]["state"]
+                self.assertTrue(payload["listeningActive"])
+                self.assertIn("listenMode", payload)
+                self.assertIn("speechInput", payload)
+                ctl.unsubscribe(q)
+            finally:
+                srv.stop()
+
+
+class TestWebUiMockBlockingAndTurns(unittest.TestCase):
+    def test_mock_submit_blocked_no_turn_and_http_409(self):
+        with tempfile.TemporaryDirectory() as d:
+            static = Path(d)
+            (static / "index.html").write_text("ok")
+            with _clean_config_env(d):
+                s = MockSession(allow_mock=False)
+                ctl = WebUiController(s)
+                self.assertTrue(ctl.snapshot()["state"]["isMock"])
+                self.assertTrue(ctl.snapshot()["state"]["mockBlocked"])
+                ok, err = ctl.submit("Open Chrome and play a video")
+                self.assertFalse(ok)
+                self.assertIn("Open Settings", err)
+                self.assertIn("OpenCode Go", err)
+                self.assertEqual(ctl.snapshot()["turns"], [])
+                self.assertEqual(s.runs, [])
+                self.assertFalse(ctl.running)
+                srv = WebUiServer(ctl, static_dir=static, port=0,
+                                  start_poller=False).start()
+                try:
+                    status, body = _post(
+                        srv.url + "/api/run",
+                        {"instruction": "Open Chrome and play a video"})
+                    self.assertEqual(status, 409)
+                    self.assertFalse(body["ok"])
+                    self.assertIn("Open Settings", body["error"])
+                    self.assertEqual(ctl.snapshot()["turns"], [])
+                finally:
+                    srv.stop()
+
+    def test_mock_explicit_allow_runs_marked_demo_not_verified(self):
+        with _clean_config_env(tempfile.gettempdir()):
+            s = MockSession(allow_mock=True)
+            ctl = WebUiController(s)
+            self.assertFalse(ctl.snapshot()["state"]["mockBlocked"])
+            ok, err = ctl.submit("click at 10,20")
+            self.assertTrue(ok, err)
+            deadline = time.time() + 2
+            while ctl.running and time.time() < deadline:
+                time.sleep(0.01)
+            turn = ctl.snapshot()["turns"][0]
+            self.assertEqual(turn["status"], "blocked")
+            self.assertTrue(turn["demo"])
+            self.assertIn("Demo/mock planner — not verified", turn["summary"])
+            self.assertNotIn("Done", turn["summary"])
+            self.assertIn("Simulated", turn["summary"])
+            ctl.close()
+        with _clean_config_env(tempfile.gettempdir()):
+            with mock.patch.dict(os.environ, {"OPENSKYDIVE_ALLOW_MOCK": "1"}):
+                s2 = MockSession(allow_mock=False)
+                ctl2 = WebUiController(s2)
+                self.assertFalse(ctl2.snapshot()["state"]["mockBlocked"])
+                self.assertTrue(ctl2.submit("click at 10,20")[0])
+                deadline = time.time() + 2
+                while ctl2.running and time.time() < deadline:
+                    time.sleep(0.01)
+                ctl2.close()
+
+    def test_failed_action_with_zero_executed_is_not_done(self):
+        with tempfile.TemporaryDirectory() as d:
+            with _clean_config_env(d):
+                s = BlockedResultSession()
+                ctl = WebUiController(s)
+                ok, err = ctl.submit("Open Chrome, play a YouTube video")
+                self.assertTrue(ok, err)
+                deadline = time.time() + 2
+                while ctl.running and time.time() < deadline:
+                    time.sleep(0.01)
+                turn = ctl.snapshot()["turns"][0]
+                self.assertEqual(turn["status"], "blocked")
+                self.assertFalse(turn["demo"])
+                self.assertTrue(turn["summary"].startswith("Blocked ("))
+                self.assertNotIn("Done", turn["summary"])
+                self.assertIn("1 blocked", turn["summary"])
+                self.assertIn("action-failed", turn["summary"])
+                kinds = [e["kind"] for e in turn["events"]]
+                self.assertIn("action-failed", kinds)
+                ctl.close()
+
+
+class TestWebUiSettingsApi(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.static = Path(self.tmp.name) / "static"
+        self.static.mkdir()
+        (self.static / "index.html").write_text("ok")
+        self.env_patch = _clean_config_env(self.tmp.name)
+        self.env_patch.start()
+        self.addCleanup(self.env_patch.stop)
+        self.session = FakeSession()
+        self.ctl = WebUiController(self.session)
+        self.server = WebUiServer(self.ctl, static_dir=self.static,
+                                  port=0, start_poller=False).start()
+        self.url = self.server.url
+
+    def tearDown(self):
+        self.server.stop()
+        self.tmp.cleanup()
+
+    def test_get_settings_safe_defaults(self):
+        status, _ = 200, None
+        with urllib.request.urlopen(self.url + "/api/settings",
+                                    timeout=3) as resp:
+            self.assertEqual(resp.status, 200)
+            data = json.loads(resp.read().decode())
+        self.assertEqual(data["backend"], "auto")
+        self.assertEqual(data["provider_preset"], "opencode-go")
+        self.assertEqual(data["base_url"], "https://opencode.ai/zen/go/v1")
+        self.assertEqual(data["model"], "deepseek-v4.1-flash")
+        self.assertEqual(data["reasoning_effort"], "none")
+        self.assertIs(data["stream"], True)
+        self.assertFalse(data["hasApiKey"])
+        self.assertNotIn("api_key", data)
+        self.assertIn("opencode-go", data["options"]["providerPresets"])
+
+    def test_post_settings_validation_and_live_apply_without_key_leak(self):
+        secret = "sk-live-settings-secret-123456789"
+        status, body = _post(self.url + "/api/settings",
+                             {"unknown": "x"})
+        self.assertEqual(status, 400)
+        status, body = _post(self.url + "/api/settings",
+                             {"stream": "yes"})
+        self.assertEqual(status, 400)
+        status, body = _post(self.url + "/api/settings",
+                             {"base_url": "ftp://bad"})
+        self.assertEqual(status, 400)
+        status, body = _post_headers(
+            self.url + "/api/settings",
+            {"backend": "mock"}, {"Content-Type": "text/plain"})
+        self.assertEqual(status, 415)
+
+        status, body = _post(self.url + "/api/settings", {
+            "backend": "openai-compatible",
+            "provider_preset": "opencode-go",
+            "base_url": "https://api.example.com/v1",
+            "api_key": secret,
+            "model": "deepseek-v4.1-flash",
+            "reasoning_effort": "none",
+            "stream": True,
+            "verifier": "heuristic",
+            "decider": "local",
+        })
+        self.assertEqual(status, 200, body)
+        self.assertTrue(body["ok"])
+        dumped = json.dumps(body)
+        self.assertNotIn(secret, dumped)
+        self.assertNotIn("sk-live", dumped)
+        self.assertTrue(body["settings"]["hasApiKey"])
+        self.assertEqual(body["settings"]["apiKeySource"], "saved")
+        self.assertEqual(body["state"]["provider"], "openai-compatible")
+        self.assertEqual(body["state"]["model"], "deepseek-v4.1-flash")
+        self.assertEqual(body["state"]["verifier"], "heuristic")
+        self.assertEqual(body["state"]["decider"], "local")
+        self.assertEqual(body["state"]["reasoningEffort"], "none")
+        self.assertTrue(body["state"]["streamPreferred"])
+        self.assertEqual(self.session.provider.name, "openai-compatible")
+        self.assertEqual(self.session.provider.model, "deepseek-v4.1-flash")
+        self.assertEqual(self.session.config.verifier.name, "heuristic")
+        self.assertEqual(self.session.config.decider.name, "local")
+
+        with urllib.request.urlopen(self.url + "/api/settings",
+                                    timeout=3) as resp:
+            raw = resp.read().decode()
+        self.assertNotIn(secret, raw)
+        data = json.loads(raw)
+        self.assertTrue(data["hasApiKey"])
+        self.assertNotIn("api_key", data)
+
+        with urllib.request.urlopen(self.url + "/api/snapshot",
+                                    timeout=3) as resp:
+            snap_raw = resp.read().decode()
+        self.assertNotIn(secret, snap_raw)
+        snap = json.loads(snap_raw)
+        self.assertEqual(snap["state"]["provider"], "openai-compatible")
+        self.assertEqual(snap["state"]["model"], "deepseek-v4.1-flash")
+        self.assertTrue(snap["state"]["hasApiKey"])
+
+        cfg_path = Path(os.environ["OPENSKYDIVE_CONFIG"])
+        self.assertTrue(cfg_path.is_file())
+        self.assertEqual(cfg_path.stat().st_mode & 0o077, 0)
+        stored = json.loads(cfg_path.read_text())
+        self.assertEqual(stored["api_key"], secret)
+
+        # After applying a real provider, submit works.
+        status, body = _post(self.url + "/api/run",
+                             {"instruction": "click at 1,2"})
+        self.assertEqual(status, 200, body)
+        deadline = time.time() + 2
+        while self.ctl.running and time.time() < deadline:
+            time.sleep(0.01)
+        self.assertEqual(self.ctl.snapshot()["turns"][0]["status"], "done")
+
+    def test_post_settings_rejected_while_running(self):
+        slow = FakeSession(delay=0.3)
+        ctl = WebUiController(slow)
+        srv = WebUiServer(ctl, static_dir=self.static, port=0,
+                          start_poller=False).start()
+        try:
+            self.assertTrue(ctl.submit("work")[0])
+            status, body = _post(srv.url + "/api/settings",
+                                 {"backend": "mock"})
+            self.assertEqual(status, 409)
+            self.assertIn("running", body["error"].lower())
+            self.assertTrue(ctl.running)
+        finally:
+            srv.stop()
+
+    def test_models_endpoint_uses_server_side_key_and_fallback(self):
+        captured = {}
+
+        def fake_fetch(base_url, api_key="", *, timeout=6.0, transport=None):
+            captured["base"] = base_url
+            captured["key"] = api_key
+            return ["deepseek-v4.1-flash", "gpt-6-luna"]
+
+        with mock.patch("openskydive.settings.fetch_models",
+                        side_effect=fake_fetch):
+            status, body = _post(self.url + "/api/models", {
+                "base_url": "https://opencode.ai/zen/go/v1",
+                "api_key": "sk-entered-secret-123456",
+            })
+        self.assertEqual(status, 200, body)
+        self.assertEqual(body["models"],
+                         ["deepseek-v4.1-flash", "gpt-6-luna"])
+        self.assertFalse(body["fallback"])
+        self.assertEqual(body["defaultModel"], "deepseek-v4.1-flash")
+        self.assertEqual(captured["key"], "sk-entered-secret-123456")
+        self.assertNotIn("sk-entered-secret", json.dumps(body))
+
+        def boom(base_url, api_key="", *, timeout=6.0, transport=None):
+            raise ValueError("upstream 401 for sk-entered-secret-123456")
+
+        with mock.patch("openskydive.settings.fetch_models", side_effect=boom):
+            status, body = _post(self.url + "/api/models", {
+                "base_url": "https://opencode.ai/zen/go/v1",
+                "api_key": "sk-entered-secret-123456",
+            })
+        self.assertEqual(status, 200, body)
+        self.assertTrue(body["fallback"])
+        self.assertIn("deepseek-v4.1-flash", body["models"])
+        self.assertIsNotNone(body["error"])
+        self.assertNotIn("sk-entered-secret", json.dumps(body))
+
+        status, body = _post(self.url + "/api/models",
+                             {"base_url": 5})
+        self.assertEqual(status, 400)
+        status, body = _post_headers(
+            self.url + "/api/models", {"base_url": "https://x.example"},
+            {"Content-Type": "text/plain"})
+        self.assertEqual(status, 415)
+
+    def test_dexter_test_endpoint(self):
+        with mock.patch("openskydive.server_lifecycle.port_ready",
+                        return_value=True):
+            status, body = _post(self.url + "/api/dexter/test",
+                                 {"url": "ws://127.0.0.1:8765/ws"})
+        self.assertEqual(status, 200)
+        self.assertTrue(body["ok"])
+        self.assertTrue(body["reachable"])
+        status, body = _post(self.url + "/api/dexter/test",
+                             {"url": "ws://10.0.0.5:8765/ws"})
+        self.assertEqual(status, 200)
+        self.assertFalse(body["ok"])
+        self.assertFalse(body["reachable"])
+        status, body = _post(self.url + "/api/dexter/test", {"url": 123})
+        self.assertEqual(status, 400)
+
+
 class TestRunWebGui(unittest.TestCase):
     def test_missing_assets_is_clear_error(self):
         from openskydive.frames import BackendUnavailable
@@ -1130,6 +1791,8 @@ class TestRunWebGui(unittest.TestCase):
             try:
                 self.assertTrue(srv.url.startswith("http://127.0.0.1:"))
                 self.assertTrue(web_assets_ready(static))
+                self.assertIsNotNone(srv.controller.voice_listener)
+                self.assertIsNotNone(srv.voice_listener)
                 with urllib.request.urlopen(srv.url + "/api/snapshot", timeout=3) as r:
                     self.assertIn(b"state", r.read())
             finally:
