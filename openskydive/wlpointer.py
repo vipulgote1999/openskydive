@@ -22,12 +22,41 @@ import struct
 import threading
 import time
 
+from . import logging_utils as _logging
 from .frames import BackendUnavailable
 from .wlvirtual import _parse_string, _u32, _wstring
 
 BTN_LEFT = 272
 BTN_RIGHT = 273
 _BTN_MIDDLE = 274
+
+
+def _log(event: str, data: dict | None = None, *, level: str = "DEBUG") -> None:
+    try:
+        if (
+            level in ("WARNING", "ERROR")
+            and _logging.get_logging_state() is None
+        ):
+            return
+        _logging.log_event("wlpointer", event, data or {}, level=level)
+    except Exception:
+        pass
+
+
+def _error_fields(exc: BaseException) -> dict:
+    try:
+        message = f"{type(exc).__name__}: {exc}"
+    except Exception:
+        message = type(exc).__name__
+    return {"error_type": type(exc).__name__, "error": message}
+
+
+def _errors_fields(errors: list[BaseException]) -> list[dict]:
+    return [_error_fields(exc) for exc in errors]
+
+
+def _duration(started: float) -> float:
+    return round((time.monotonic() - started) * 1000, 3)
 
 
 def select_output(outputs: dict, want_name: str | None) -> int | None:
@@ -45,11 +74,18 @@ class WlVirtualPointerClient:
     def __init__(self, start: tuple[int, int] = (640, 360)):
         wd = os.environ.get("WAYLAND_DISPLAY")
         if not wd:
+            _log("connect_rejected", {
+                "reason": "missing_wayland_display",
+            }, level="WARNING")
             raise BackendUnavailable(
                 "wlvirtual pointer requires WAYLAND_DISPLAY (not set).")
         sock_path = wd if "/" in wd else os.path.join(
             os.environ.get("XDG_RUNTIME_DIR", "/run/user/1000"), wd)
         if not os.path.exists(sock_path):
+            _log("connect_rejected", {
+                "reason": "socket_not_found",
+                "socket_path": sock_path,
+            }, level="WARNING")
             raise BackendUnavailable(f"Wayland socket not found: {sock_path}")
         self._sock_path = sock_path
         self._pos = (int(start[0]), int(start[1]))
@@ -69,6 +105,19 @@ class WlVirtualPointerClient:
         self._outputs: dict[int, list] = {}
         self._t0 = 0.0
         self._lock = threading.RLock()
+        self._held_buttons: list[int] = []
+        self.last_cleanup_errors: list[Exception] = []
+
+    def _ensure_held_state(self) -> None:
+        if not hasattr(self, "_held_buttons"):
+            self._held_buttons = []
+        if not hasattr(self, "last_cleanup_errors"):
+            self.last_cleanup_errors = []
+
+    @property
+    def held_buttons(self) -> list[int]:
+        self._ensure_held_state()
+        return list(self._held_buttons)
 
     # -- wire helpers (mirrors wlvirtual client) ---------------------------
     def _alloc(self) -> int:
@@ -107,8 +156,14 @@ class WlVirtualPointerClient:
                 msg = raw[12:12 + ln - 1].decode(errors="replace")
             self._display_error = (
                 f"compositor error on object {err_obj} code {err_code}: {msg}")
+            _log("compositor_error", {
+                "object": err_obj,
+                "code": err_code,
+                "message": msg[:500],
+            }, level="WARNING")
 
     def _pump_until(self, cond, timeout: float = 10.0) -> bool:
+        started = time.monotonic()
         self._sock.settimeout(0.5)
         deadline = time.time() + timeout
         while time.time() < deadline:
@@ -118,9 +173,20 @@ class WlVirtualPointerClient:
                 data = self._sock.recv(4096)
             except socket.timeout:
                 continue
-            except OSError:
+            except OSError as exc:
+                _log("pump_error", {
+                    "reason": "recv_error",
+                    "timeout_s": timeout,
+                    "duration_ms": _duration(started),
+                    **_error_fields(exc),
+                }, level="DEBUG")
                 return False
             if not data:
+                _log("pump_error", {
+                    "reason": "connection_closed",
+                    "timeout_s": timeout,
+                    "duration_ms": _duration(started),
+                }, level="DEBUG")
                 return False
             self._buf += data
             while len(self._buf) >= 8:
@@ -131,27 +197,60 @@ class WlVirtualPointerClient:
                 raw = bytes(self._buf[8:size])
                 del self._buf[:size]
                 self._parse(obj, opcode, raw)
-        return cond()
+        result = cond()
+        if not result and not self._display_error:
+            _log("pump_timeout", {
+                "timeout_s": timeout,
+                "sync_done": bool(getattr(self, "_sync_done", False)),
+                "duration_ms": _duration(started),
+            }, level="WARNING")
+        return result
 
     def _ensure_connected(self) -> None:
         if self._sock is not None:
             return
+        started = time.monotonic()
         try:
             sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
             sock.connect(self._sock_path)
         except OSError as exc:
+            _log("connect_failed", {
+                "reason": "socket_connect_failed",
+                "socket_path": self._sock_path,
+                "duration_ms": _duration(started),
+                **_error_fields(exc),
+            }, level="WARNING")
             raise BackendUnavailable(
                 f"cannot connect to Wayland socket {self._sock_path}: {exc}") from exc
         self._sock = sock
         try:
             self._handshake()
-        except BackendUnavailable:
+        except BackendUnavailable as exc:
+            _log("connect_failed", {
+                "reason": "handshake_failed",
+                "socket_path": self._sock_path,
+                "duration_ms": _duration(started),
+                **_error_fields(exc),
+            }, level="WARNING")
             self.close()
             raise
         except Exception as exc:
+            _log("connect_failed", {
+                "reason": "handshake_error",
+                "socket_path": self._sock_path,
+                "duration_ms": _duration(started),
+                **_error_fields(exc),
+            }, level="WARNING")
             self.close()
             raise BackendUnavailable(
                 f"wlvirtual pointer handshake failed: {exc}") from exc
+        _log("connected", {
+            "socket_path": self._sock_path,
+            "duration_ms": _duration(started),
+            "global_count": len(self._globals),
+            "output_count": len(self._outputs),
+            "extent": list(self._extent),
+        }, level="INFO")
 
     def _handshake(self) -> None:
         self._cb_id = self._alloc()
@@ -168,6 +267,11 @@ class WlVirtualPointerClient:
             elif iface == "zwlr_virtual_pointer_manager_v1":
                 mgr = (name, ver)
         if seat is None or mgr is None:
+            _log("handshake_failed", {
+                "reason": "missing_protocol",
+                "has_seat": seat is not None,
+                "has_virtual_pointer_manager": mgr is not None,
+            }, level="WARNING")
             raise BackendUnavailable(
                 "compositor lacks wl_seat or "
                 "zwlr_virtual_pointer_manager_v1 (virtual pointer unsupported)")
@@ -205,6 +309,9 @@ class WlVirtualPointerClient:
         if self._display_error:
             raise BackendUnavailable(self._display_error)
         if not self._sync_done:
+            _log("handshake_failed", {
+                "reason": "pointer_not_acknowledged",
+            }, level="WARNING")
             raise BackendUnavailable(
                 "compositor closed connection after create_virtual_pointer")
         self._t0 = time.monotonic()
@@ -227,65 +334,268 @@ class WlVirtualPointerClient:
         # opcode 2: time, button, state (pressed=1, released=0)
         self._send(self._ptr_id, 2,
                    _u32(self._ms()) + _u32(button) + _u32(1 if pressed else 0))
+        self._ensure_held_state()
+        if pressed:
+            if button not in self._held_buttons:
+                self._held_buttons.append(button)
+        elif button in self._held_buttons:
+            self._held_buttons.remove(button)
+
+    def release_all(self) -> list[tuple[str, object]]:
+        """Idempotently release any mouse buttons still held down."""
+        started = time.monotonic()
+        self._ensure_held_state()
+        buttons = list(self._held_buttons)
+        self._held_buttons.clear()
+        released: list[tuple[str, object]] = []
+        errors: list[Exception] = []
+        for button in reversed(buttons):
+            try:
+                # Direct send avoids changing tracking while iterating.
+                self._send(self._ptr_id, 2,
+                           _u32(self._ms()) + _u32(button) + _u32(0))
+            except Exception as exc:
+                errors.append(exc)
+            released.append(("button", button))
+        self.last_cleanup_errors = errors
+        if errors:
+            _log("cleanup_failed", {
+                "action": "release_all",
+                "released_count": len(released),
+                "released": released,
+                "error_count": len(errors),
+                "errors": _errors_fields(errors),
+                "duration_ms": _duration(started),
+            }, level="WARNING")
+        elif not released:
+            _log("release_all", {
+                "action": "release_all",
+                "noop": True,
+                "released_count": 0,
+                "error_count": 0,
+            }, level="DEBUG")
+        else:
+            _log("release_all", {
+                "action": "release_all",
+                "noop": False,
+                "released_count": len(released),
+                "released": released,
+                "error_count": 0,
+                "duration_ms": _duration(started),
+            }, level="INFO")
+        return released
+
+    def let_go(self) -> list[tuple[str, object]]:
+        released = self.release_all()
+        _log("let_go", {
+            "action": "let_go",
+            "released_count": len(released),
+            "released": released,
+        }, level="DEBUG")
+        return released
 
     def motion_to(self, x: int, y: int) -> None:
-        with self._lock:
-            self._ensure_connected()
-            self._motion_to_locked(x, y)
+        started = time.monotonic()
+        meta = {"action": "motion_to", "x": x, "y": y}
+        try:
+            with self._lock:
+                self._ensure_connected()
+                self._motion_to_locked(x, y)
+        except BaseException as exc:
+            _log("action_failed", {
+                **meta,
+                "duration_ms": _duration(started),
+                **_error_fields(exc),
+            }, level="WARNING")
+            raise
+        _log("action_complete", {
+            **meta,
+            "duration_ms": _duration(started),
+            "pos": list(self._pos),
+        }, level="INFO")
 
     def click_at(self, x: int, y: int, button: int = BTN_LEFT,
                  count: int = 1) -> None:
+        started = time.monotonic()
+        meta = {
+            "action": "click_at",
+            "x": x,
+            "y": y,
+            "button": button,
+            "count": count,
+        }
         with self._lock:
-            self._ensure_connected()
-            self._motion_to_locked(x, y)
-            time.sleep(0.05)
-            for _ in range(max(1, count)):
-                self._button_locked(button, True)
+            try:
+                self._ensure_connected()
+                self._motion_to_locked(x, y)
                 time.sleep(0.05)
-                self._button_locked(button, False)
-                time.sleep(0.05)
+            except BaseException as exc:
+                _log("action_failed", {
+                    **meta,
+                    "duration_ms": _duration(started),
+                    **_error_fields(exc),
+                }, level="WARNING")
+                raise
+            pressed = False
+            failed = False
+            try:
+                for _ in range(max(1, count)):
+                    self._button_locked(button, True)
+                    pressed = True
+                    time.sleep(0.05)
+                    self._button_locked(button, False)
+                    pressed = False
+                    time.sleep(0.05)
+            except BaseException as exc:
+                failed = True
+                _log("action_failed", {
+                    **meta,
+                    "duration_ms": _duration(started),
+                    **_error_fields(exc),
+                }, level="WARNING")
+                raise
+            finally:
+                if pressed:
+                    try:
+                        self._button_locked(button, False)
+                    except Exception as exc:
+                        self.last_cleanup_errors = [exc]
+                        _log("cleanup_failed", {
+                            "action": "click_at",
+                            "phase": "release_button",
+                            "button": button,
+                            "errors": _errors_fields([exc]),
+                        }, level="WARNING")
+                        if not failed:
+                            raise
+        _log("action_complete", {
+            **meta,
+            "duration_ms": _duration(started),
+            "cleanup_error_count": len(self.last_cleanup_errors),
+        }, level="INFO")
 
     def drag(self, x1: int, y1: int, x2: int, y2: int,
              button: int = BTN_LEFT) -> None:
+        started = time.monotonic()
+        meta = {
+            "action": "drag",
+            "x1": x1,
+            "y1": y1,
+            "x2": x2,
+            "y2": y2,
+            "button": button,
+        }
         with self._lock:
-            self._ensure_connected()
+            try:
+                self._ensure_connected()
+            except BaseException as exc:
+                _log("action_failed", {
+                    **meta,
+                    "duration_ms": _duration(started),
+                    **_error_fields(exc),
+                }, level="WARNING")
+                raise
             # Approach the grab point in steps and settle: a direct
             # jump may not generate pointer-enter/focus on the target
             # surface before the press on some compositors.
             cx, cy = self._pos
             approach = max(1, max(abs(x1 - cx), abs(y1 - cy)) // 40)
-            for i in range(1, approach + 1):
-                self._motion_to_locked(cx + (x1 - cx) * i // approach,
-                                       cy + (y1 - cy) * i // approach)
-                time.sleep(0.02)
-            time.sleep(0.2)
-            self._button_locked(button, True)
-            time.sleep(0.05)
-            # Stream intermediate motions: compositors' drag grabs
-            # track motion events while held; a single jump can be
-            # treated as click+release at the destination.
-            steps = max(1, max(abs(x2 - x1), abs(y2 - y1)) // 20)
-            for i in range(1, steps + 1):
-                self._motion_to_locked(x1 + (x2 - x1) * i // steps,
-                                       y1 + (y2 - y1) * i // steps)
-                time.sleep(0.02)
-            time.sleep(0.05)
-            self._button_locked(button, False)
+            pressed = False
+            failed = False
+            try:
+                for i in range(1, approach + 1):
+                    self._motion_to_locked(cx + (x1 - cx) * i // approach,
+                                           cy + (y1 - cy) * i // approach)
+                    time.sleep(0.02)
+                time.sleep(0.2)
+                self._button_locked(button, True)
+                pressed = True
+                time.sleep(0.05)
+                # Stream intermediate motions: compositors' drag grabs
+                # track motion events while held; a single jump can be
+                # treated as click+release at the destination.
+                steps = max(1, max(abs(x2 - x1), abs(y2 - y1)) // 20)
+                for i in range(1, steps + 1):
+                    self._motion_to_locked(x1 + (x2 - x1) * i // steps,
+                                           y1 + (y2 - y1) * i // steps)
+                    time.sleep(0.02)
+                time.sleep(0.05)
+                self._button_locked(button, False)
+                pressed = False
+            except BaseException as exc:
+                failed = True
+                _log("action_failed", {
+                    **meta,
+                    "duration_ms": _duration(started),
+                    **_error_fields(exc),
+                }, level="WARNING")
+                raise
+            finally:
+                if pressed:
+                    try:
+                        self._button_locked(button, False)
+                    except Exception as exc:
+                        self.last_cleanup_errors = [exc]
+                        _log("cleanup_failed", {
+                            "action": "drag",
+                            "phase": "release_button",
+                            "button": button,
+                            "errors": _errors_fields([exc]),
+                        }, level="WARNING")
+                        if not failed:
+                            raise
+        _log("action_complete", {
+            **meta,
+            "duration_ms": _duration(started),
+            "cleanup_error_count": len(self.last_cleanup_errors),
+        }, level="INFO")
 
     def scroll(self, direction: str, amount: int = 3) -> None:
-        with self._lock:
-            self._ensure_connected()
-            # axis opcode 3: time, axis (0=vertical), value fixed 24.8
-            value = int(amount) * 120 * 256
-            if direction == "up":
-                value = -value
-            self._send(self._ptr_id, 3,
-                       _u32(self._ms()) + _u32(0) + struct.pack("<i", value))
+        started = time.monotonic()
+        meta = {
+            "action": "scroll",
+            "direction": direction,
+            "amount": amount,
+        }
+        try:
+            with self._lock:
+                self._ensure_connected()
+                # axis opcode 3: time, axis (0=vertical), value fixed 24.8
+                value = int(amount) * 120 * 256
+                if direction == "up":
+                    value = -value
+                self._send(self._ptr_id, 3,
+                           _u32(self._ms()) + _u32(0) + struct.pack("<i", value))
+        except BaseException as exc:
+            _log("action_failed", {
+                **meta,
+                "duration_ms": _duration(started),
+                **_error_fields(exc),
+            }, level="WARNING")
+            raise
+        _log("action_complete", {
+            **meta,
+            "duration_ms": _duration(started),
+        }, level="INFO")
 
     def close(self) -> None:
-        if self._sock is not None:
+        try:
+            self.release_all()
+        except Exception as exc:
+            _log("cleanup_failed", {
+                "action": "close",
+                "phase": "release_all",
+                **_error_fields(exc),
+            }, level="WARNING")
+        sock = getattr(self, "_sock", None)
+        if sock is not None:
             try:
-                self._sock.close()
-            except Exception:
-                pass
+                sock.close()
+            except Exception as exc:
+                _log("cleanup_failed", {
+                    "action": "close",
+                    "phase": "socket_close",
+                    **_error_fields(exc),
+                }, level="WARNING")
             self._sock = None
+        _log("closed", {"had_socket": sock is not None}, level="DEBUG")
