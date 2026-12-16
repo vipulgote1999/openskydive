@@ -702,5 +702,37 @@ class TestLivePortalFallbackSession(unittest.TestCase):
             foot.terminate()
 
 
+@unittest.skipUnless(
+    os.environ.get("OPENSKYDIVE_LIVE_WLVIRTUAL") == "1"
+    and os.environ.get("WAYLAND_DISPLAY")
+    and shutil.which("grim"),
+    "needs WAYLAND_DISPLAY + grim (headless sway)")
+class TestLiveLayerShellStyle(unittest.TestCase):
+    def test_layer_shell_restyled_visible_in_grim_capture(self):
+        import tempfile
+        from openskydive.overlay import LayerShellOverlay
+
+        overlay = LayerShellOverlay()
+        try:
+            with tempfile.TemporaryDirectory() as d:
+                before = os.path.join(d, "before.png")
+                after = os.path.join(d, "after.png")
+                overlay.show_text("style proof")
+                overlay.pump()
+                time.sleep(0.5)
+                overlay.pump()
+                subprocess.run(["grim", before], check=True, timeout=30)
+                overlay.set_style(bg="#ff0000", fg="#ffffff", font_size=24)
+                overlay.show_text("style proof")
+                for _ in range(5):
+                    overlay.pump()
+                    time.sleep(0.2)
+                subprocess.run(["grim", after], check=True, timeout=30)
+                self.assertNotEqual(open(before, "rb").read(),
+                                    open(after, "rb").read())
+        finally:
+            overlay.close()
+
+
 if __name__ == "__main__":
     unittest.main()
