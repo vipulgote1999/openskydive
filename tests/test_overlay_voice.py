@@ -1,6 +1,11 @@
+import contextlib
+import json
 import os
+import stat
 import sys
+import tempfile
 import unittest
+from pathlib import Path
 
 from openskydive.frames import BackendUnavailable
 from openskydive.overlay import (
@@ -568,6 +573,202 @@ class TestVoice(unittest.TestCase):
                 os.environ.pop("OPENSKYDIVE_STT_CMD", None)
             else:
                 os.environ["OPENSKYDIVE_STT_CMD"] = saved
+
+    def _fake_hex_env(self, tmp, hex_body, with_arecord=True):
+        bin_dir = tmp / "bin"
+        bin_dir.mkdir()
+        hex_path = bin_dir / "hex"
+        self._write_shim(hex_path, hex_body)
+        if with_arecord:
+            self._write_shim(bin_dir / "arecord", """
+import json, os, pathlib, sys
+args = sys.argv[1:]
+pathlib.Path(os.environ["FAKE_ARGS_FILE"]).write_text(json.dumps(args))
+pathlib.Path(args[-1]).write_bytes(b"RIFF-ish-audio")
+""")
+        models = tmp / "models"
+        models.mkdir()
+        (models / "parakeet-unified-en-0.6b-Q8_0.gguf").write_bytes(b"gguf")
+        env = {
+            "PATH": str(bin_dir),
+            "HEX_MODELS_DIR": str(models),
+        }
+        remove = ("OPENSKYDIVE_STT_CMD", "OPENSKYDIVE_RECORD_CMD",
+                  "HEX_BIN", "HEX_STT_MODEL", "OPENSKYDIVE_GUI_STT")
+        return env, remove
+
+    @staticmethod
+    def _write_shim(path, body):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(f"#!{sys.executable}\n{body}\n")
+        path.chmod(path.stat().st_mode | stat.S_IXUSR)
+        return path
+
+    @contextlib.contextmanager
+    def _patched_env(self, updates, remove=()):
+        saved = {k: os.environ.get(k) for k in (*updates, *remove)}
+        try:
+            for key in remove:
+                os.environ.pop(key, None)
+            os.environ.update(updates)
+            yield
+        finally:
+            for key, value in saved.items():
+                if value is None:
+                    os.environ.pop(key, None)
+                else:
+                    os.environ[key] = value
+
+    def test_auto_resolves_hex_parakeet_with_arecord_and_deletes_wav(self):
+        with tempfile.TemporaryDirectory() as d:
+            tmp = Path(d)
+            hex_args = tmp / "hex-args.json"
+            hex_info = tmp / "hex-info.json"
+            arecord_args = tmp / "arecord-args.json"
+            hex_body = f"""
+import json, pathlib, os, sys
+args = sys.argv[1:]
+pathlib.Path({str(hex_args)!r}).write_text(json.dumps(args))
+audio = pathlib.Path(args[-1])
+pathlib.Path({str(hex_info)!r}).write_text(json.dumps(
+    {{"exists": audio.exists(), "size": audio.stat().st_size}}))
+print(json.dumps({{"version": 6, "status": "transcript",
+                    "text": " open the browser "}}))
+"""
+            env, remove = self._fake_hex_env(tmp, hex_body)
+            env["FAKE_ARGS_FILE"] = str(arecord_args)
+            with self._patched_env(env, remove):
+                inp, note = resolve_speech_input()
+                self.assertIsInstance(inp, MicSpeechInput)
+                self.assertIn("Hex", note)
+                self.assertIn("Parakeet Unified English", note)
+                self.assertIn("hex transcribe", note)
+                text = inp.transcribe()
+            self.assertEqual(text, "open the browser")
+            self.assertIn("audio deleted after transcription", note)
+            self.assertIsNotNone(inp.last_audio_path)
+            self.assertFalse(os.path.exists(inp.last_audio_path))
+            self.assertEqual(
+                json.loads(hex_args.read_text()),
+                ["transcribe", "--json", "--", inp.last_audio_path])
+            self.assertEqual(
+                json.loads(arecord_args.read_text()),
+                ["-f", "cd", "-t", "wav", inp.last_audio_path])
+            self.assertEqual(json.loads(hex_info.read_text()),
+                             {"exists": True, "size": 14})
+
+    def test_explicit_stt_cmd_keeps_precedence_over_hex(self):
+        with tempfile.TemporaryDirectory() as d:
+            tmp = Path(d)
+            hex_marker = tmp / "hex-called"
+            hex_body = f"""
+import pathlib
+pathlib.Path({str(hex_marker)!r}).write_text("called")
+print('{{"version": 6, "status": "transcript", "text": "wrong"}}')
+"""
+            env, remove = self._fake_hex_env(tmp, hex_body)
+            env["FAKE_ARGS_FILE"] = str(tmp / "arecord-args.json")
+            env["OPENSKYDIVE_STT_CMD"] = (
+                f'{sys.executable} -c "print(\'heard explicit\')" {{audio}}')
+            with self._patched_env(env, remove):
+                inp, note = resolve_speech_input()
+                self.assertIsInstance(inp, MicSpeechInput)
+                self.assertIn("mic speech input", note)
+                self.assertNotIn("Hex", note)
+                self.assertNotIn("Parakeet", note)
+                text = inp.transcribe()
+            self.assertEqual(text, "heard explicit")
+            self.assertFalse(hex_marker.exists())
+            self.assertFalse(os.path.exists(inp.last_audio_path))
+
+    def test_hex_auto_uses_record_cmd_when_arecord_missing(self):
+        with tempfile.TemporaryDirectory() as d:
+            tmp = Path(d)
+            hex_args = tmp / "hex-args.json"
+            hex_body = f"""
+import json, pathlib, sys
+args = sys.argv[1:]
+pathlib.Path({str(hex_args)!r}).write_text(json.dumps(args))
+print(json.dumps({{"version": 6, "status": "transcript",
+                    "text": "via record cmd"}}))
+"""
+            env, remove = self._fake_hex_env(tmp, hex_body,
+                                             with_arecord=False)
+            env["OPENSKYDIVE_RECORD_CMD"] = (
+                f'{sys.executable} -c "import sys;'
+                f"open(sys.argv[1],'wb').write(b'wav-bytes')\" {{out}}")
+            with self._patched_env(env, remove):
+                inp, note = resolve_speech_input()
+                self.assertIsInstance(inp, MicSpeechInput)
+                self.assertIn("Parakeet Unified English", note)
+                self.assertEqual(inp.transcribe(), "via record cmd")
+            self.assertFalse(os.path.exists(inp.last_audio_path))
+            self.assertEqual(json.loads(hex_args.read_text())[-1],
+                             inp.last_audio_path)
+
+    def test_invalid_record_cmd_falls_back_to_arecord_with_warning(self):
+        with tempfile.TemporaryDirectory() as d:
+            tmp = Path(d)
+            arecord_args = tmp / "arecord-args.json"
+            hex_body = """
+import json
+print(json.dumps({"version": 6, "status": "transcript",
+                  "text": "fallback recorder"}))
+"""
+            env, remove = self._fake_hex_env(tmp, hex_body, with_arecord=True)
+            env["FAKE_ARGS_FILE"] = str(arecord_args)
+            env["OPENSKYDIVE_RECORD_CMD"] = '"unterminated'
+            with self._patched_env(env, remove):
+                inp, note = resolve_speech_input()
+                self.assertIsInstance(inp, MicSpeechInput)
+                self.assertIn("mic speech input", note)
+                self.assertIn("invalid OPENSKYDIVE_RECORD_CMD", note)
+                self.assertIn("falling back to arecord", note)
+                self.assertEqual(inp.transcribe(), "fallback recorder")
+            self.assertEqual(
+                json.loads(arecord_args.read_text()),
+                ["-f", "cd", "-t", "wav", inp.last_audio_path])
+            self.assertFalse(os.path.exists(inp.last_audio_path))
+
+    def test_invalid_record_cmd_without_arecord_is_clear_notice(self):
+        with tempfile.TemporaryDirectory() as d:
+            tmp = Path(d)
+            env, remove = self._fake_hex_env(tmp, "pass\n",
+                                             with_arecord=False)
+            for bad in ('"unterminated', '""', "   "):
+                env["OPENSKYDIVE_RECORD_CMD"] = bad
+                with self._patched_env(env, remove):
+                    inp, note = resolve_speech_input()
+                self.assertIsInstance(inp, NullSpeechInput)
+                self.assertIn("speech input unavailable", note)
+                self.assertIn("invalid OPENSKYDIVE_RECORD_CMD", note)
+            env["OPENSKYDIVE_RECORD_CMD"] = '"unterminated'
+            env["OPENSKYDIVE_STT_CMD"] = (
+                f'{sys.executable} -c "print(\'heard\')" {{audio}}')
+            with self._patched_env(env, remove):
+                inp, note = resolve_speech_input()
+            self.assertIsInstance(inp, NullSpeechInput)
+            self.assertIn("invalid OPENSKYDIVE_RECORD_CMD", note)
+
+    def test_no_recorder_or_no_hex_keeps_unavailable_notice(self):
+        with tempfile.TemporaryDirectory() as d:
+            tmp = Path(d)
+            env, remove = self._fake_hex_env(tmp, "pass\n",
+                                             with_arecord=False)
+            with self._patched_env(env, remove):
+                inp, note = resolve_speech_input()
+            self.assertIsInstance(inp, NullSpeechInput)
+            self.assertIn("speech input unavailable", note)
+            self.assertIn("OPENSKYDIVE_STT_CMD", note)
+            empty_bin = tmp / "empty-bin"
+            empty_bin.mkdir()
+            env2 = {"PATH": str(empty_bin),
+                    "HEX_MODELS_DIR": str(tmp / "models")}
+            with self._patched_env(env2, remove):
+                inp, note = resolve_speech_input()
+            self.assertIsInstance(inp, NullSpeechInput)
+            self.assertIn("speech input unavailable", note)
+            self.assertIn("OPENSKYDIVE_STT_CMD", note)
 
 
 if __name__ == "__main__":
