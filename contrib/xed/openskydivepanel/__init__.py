@@ -216,8 +216,10 @@ class OpenSkydivePanelPlugin(GObject.Object, Xed.WindowActivatable):
         paned = self._find_paned()
         if paned is not None:
             try:
-                self._prev_paned_pos = paned.get_position()
-                if self._prev_paned_pos < self._SIDEBAR_TARGET:
+                _pos = paned.get_position()
+                if _pos > 0:
+                    self._prev_paned_pos = _pos
+                if _pos < self._SIDEBAR_TARGET:
                     paned.set_position(self._SIDEBAR_TARGET)
             except Exception:
                 pass
@@ -231,6 +233,25 @@ class OpenSkydivePanelPlugin(GObject.Object, Xed.WindowActivatable):
         self._log(f"sidebar widened -> {self._SIDEBAR_TARGET} "
                   f"(paned was {self._prev_paned_pos}, "
                   f"dconf was {cur or '?'})")
+
+    def _ensure_wide(self):
+        """Apply the widened paned position once allocated (the
+        activate-time position is 0 pre-allocation and gets
+        overridden by xed's allocation from its startup width).
+        Called from the embed poll until embedded."""
+        paned = self._find_paned()
+        if paned is None:
+            return
+        try:
+            pos = paned.get_position()
+            if pos <= 0:
+                return
+            if getattr(self, "_prev_paned_pos", None) is None:
+                self._prev_paned_pos = pos
+            if pos < self._SIDEBAR_TARGET:
+                paned.set_position(self._SIDEBAR_TARGET)
+        except Exception:
+            pass
 
     def _restore_sidebar(self):
         paned = self._find_paned()
@@ -338,6 +359,7 @@ class OpenSkydivePanelPlugin(GObject.Object, Xed.WindowActivatable):
             # user can switch tabs freely afterwards).
             panel.activate_item(self._box)
             panel.show()
+            self._ensure_wide()
             state = (self._xid, self._socket.get_realized(),
                      self._socket.get_mapped(), self._box.get_visible(),
                      panel.get_n_items())
