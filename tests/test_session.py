@@ -44,6 +44,64 @@ class TestSession(unittest.TestCase):
         self.assertGreater(r.frames_produced, 0)
         self.assertIsNone(r.stopped_by)
 
+    def test_session_dispatches_frame_stream_to_plan_stream_provider(self):
+        # F1 model-facing half: a provider exposing plan_stream must
+        # receive the recent perceived frames (oldest→newest), growing
+        # as the stream advances — not single-PNG plan() calls.
+        stream_calls = []
+
+        class StreamProvider:
+            name = "stream"
+
+            def __init__(self):
+                self.calls = 0
+
+            def plan(self, instruction, frame, history):
+                raise AssertionError("plan() must not be used when plan_stream exists")
+
+            def plan_stream(self, instruction, frames, history):
+                stream_calls.append([f.seq for f in frames])
+                self.calls += 1
+                if self.calls <= 2:
+                    return [Action("click", {"x": 10, "y": 10}, "stream")]
+                return []
+
+        s, _ = make_session(provider=StreamProvider())
+        r = s.run_instruction("click twice")
+        self.assertEqual(len(r.executed), 2)
+        self.assertGreaterEqual(len(stream_calls), 3)
+        for seqs in stream_calls:
+            self.assertEqual(seqs, sorted(seqs))  # chronological
+        # Later calls carry at least as much stream context as earlier ones.
+        self.assertGreaterEqual(len(stream_calls[-1]), len(stream_calls[0]))
+        # Newest frame in the last call is newer than in the first.
+        self.assertGreater(stream_calls[-1][-1], stream_calls[0][-1])
+
+    def test_usage_limit_stops_instruction_and_accumulates(self):
+        # Usage metering (F13 local analogue): session time spent
+        # running instructions accumulates across calls; once the
+        # configured limit is reached mid-run the instruction stops
+        # with reason 'usage-limit' instead of acting further.
+        s, _ = make_session(usage_limit_s=0.05)
+        r = s.run_instruction("open editor, circle the save button and type hello")
+        self.assertEqual(r.stopped_by, "usage-limit")
+        self.assertLess(len(r.executed), 3)  # stopped before finishing all steps
+        report = s.usage_report()
+        self.assertGreaterEqual(report["used_s"], 0.05)
+        self.assertEqual(report["limit_s"], 0.05)
+        self.assertTrue(report["exhausted"])
+        # A later instruction also refuses to act (budget already spent).
+        r2 = s.run_instruction("click at 1,1")
+        self.assertEqual(r2.stopped_by, "usage-limit")
+        self.assertEqual(r2.executed, [])
+
+    def test_no_usage_limit_by_default(self):
+        s, _ = make_session()
+        r = s.run_instruction("click at 42,77")
+        self.assertIsNone(r.stopped_by)
+        self.assertFalse(s.usage_report()["exhausted"])
+        self.assertIsNone(s.usage_report()["limit_s"])
+
     def test_streaming_reperception_between_steps(self):
         seen_seqs = []
 
