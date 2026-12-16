@@ -412,17 +412,32 @@ class FrameProducer(threading.Thread):
         # _stop() method that join() calls internally; an instance
         # attribute of that name would shadow it (TypeError on join()).
         self._stop_event = threading.Event()
+        # Early-capture wake: waking the producer takes the next frame now
+        # instead of waiting out the rest of the 1/fps interval (the session
+        # requests one after an action so the next plan does not sit idle).
+        self._wake = threading.Event()
         self.error: str | None = None
 
     def stop(self) -> None:
         self._stop_event.set()
+        self._wake.set()
+
+    def request_frame(self) -> None:
+        """Ask the producer to capture the next frame immediately."""
+        self._wake.set()
 
     def run(self) -> None:
         seq, delay = 0, 1.0 / self.fps
         while not self._stop_event.is_set():
+            self._wake.clear()
             try:
                 self.buffer.put(self.source.grab(seq))
                 seq += 1
             except Exception as exc:  # keep the stream alive on transient errors
                 self.error = str(exc)
-            self._stop_event.wait(delay)
+            if self._stop_event.is_set():
+                break
+            if self._wake.wait(delay):
+                # Cleared at the top of the loop: capture the requested
+                # frame right away, then resume the normal cadence.
+                self._wake.clear()
