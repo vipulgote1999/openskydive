@@ -58,6 +58,23 @@ class TestMockProvider(unittest.TestCase):
 
 
 class TestOpenAICompatibleProvider(unittest.TestCase):
+    def test_plan_includes_bounded_history_turns(self):
+        captured = []
+
+        def transport(payload):
+            captured.append(payload)
+            return {"choices": [{"message": {"content": '{"actions": []}'}}]}
+
+        provider = OpenAICompatibleProvider("k", transport=transport)
+        history = [f"step{i}" for i in range(15)]
+        provider.plan("click at 5,6", FRAME, history)
+        messages = captured[0]["messages"]
+        self.assertEqual([m["role"] for m in messages],
+                         ["system"] + ["assistant"] * 10 + ["user"])
+        self.assertEqual(messages[1]["content"], "step5")
+        self.assertEqual(messages[-2]["content"], "step14")
+        self.assertEqual(messages[-1]["content"][0],
+                         {"type": "text", "text": "click at 5,6"})
     def test_fake_transport_parses_actions(self):
         seen = {}
 

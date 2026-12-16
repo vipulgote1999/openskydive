@@ -157,16 +157,17 @@ class OpenAICompatibleProvider:
 
     def plan(self, instruction: str, frame: Frame, history: list[str]) -> list[Action]:
         image = base64.b64encode(frame_png(frame)).decode()
+        messages = [{"role": "system", "content": _SYSTEM}]
+        for past in list(history)[-10:]:
+            messages.append({"role": "assistant", "content": str(past)})
+        messages.append({"role": "user", "content": [
+            {"type": "text", "text": instruction},
+            {"type": "image_url",
+             "image_url": {"url": f"data:image/png;base64,{image}"}},
+        ]})
         payload = {
             "model": self.model,
-            "messages": [
-                {"role": "system", "content": _SYSTEM},
-                {"role": "user", "content": [
-                    {"type": "text", "text": instruction},
-                    {"type": "image_url",
-                     "image_url": {"url": f"data:image/png;base64,{image}"}},
-                ]},
-            ],
+            "messages": messages,
             "response_format": {"type": "json_object"},
         }
         try:
