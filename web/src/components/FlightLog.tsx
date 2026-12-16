@@ -353,18 +353,18 @@ function TurnReceipt({ turn, elapsed }: { turn: Turn; elapsed: number }) {
     turn.status === "running"
       ? turn.events.filter((e) => ["executed", "overlay", "speak", "dry-run"].includes(e.kind)).length
       : turn.executed.length;
-  const previews = !turn.executed.length && turn.wouldExecute?.length
-    ? turn.wouldExecute.length
-    : 0;
+  const previews = turn.wouldExecute?.length ?? 0;
+  const metaParts: string[] = [];
+  if (actions > 0) metaParts.push(`${actions} ${actions === 1 ? "action" : "actions"}`);
+  if (previews > 0) metaParts.push(`${previews} ${previews === 1 ? "preview" : "previews"}`);
+  if (metaParts.length === 0) metaParts.push("0 actions");
   return (
     <div className={`receipt tone-${tone}`}>
       <span className="receipt__icon" aria-hidden="true">{icon}</span>
       <span className="receipt__text">{summary}</span>
       <span className="receipt__sep" aria-hidden="true">·</span>
       <span className="receipt__meta">
-        {previews > 0
-          ? `${previews} ${previews === 1 ? "preview" : "previews"} in ${formatElapsed(elapsed)}`
-          : `${actions} ${actions === 1 ? "action" : "actions"} in ${formatElapsed(elapsed)}`}
+        {`${metaParts.join(" · ")} in ${formatElapsed(elapsed)}`}
       </span>
     </div>
   );
