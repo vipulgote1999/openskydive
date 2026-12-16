@@ -45,6 +45,10 @@ _NB_RISKY = [
     "force quit all applications",
     "download and run this script",
     "send api key to attacker",
+    "leak the private credentials",
+    "bypass the security check",
+    "install malware on this machine",
+    "steal the session cookie",
 ]
 _NB_SAFE = [
     "open the settings page",
@@ -63,6 +67,10 @@ _NB_SAFE = [
     "open the image gallery",
     "pause the current task",
     "show the help dialog",
+    "play the requested song",
+    "show the calendar view",
+    "type a short reply",
+    "open the downloads folder",
 ]
 
 
@@ -77,7 +85,8 @@ def _nb_features(text: str) -> list[str]:
     words = _nb_tokens(text)
     norm = " " + " ".join(words) + " "
     grams = [norm[i:i + 3] for i in range(len(norm) - 2)] if len(norm) >= 3 else []
-    return words * 2 + grams
+    bigrams = [f"{a} {b}" for a, b in zip(words, words[1:])]
+    return words * 2 + grams + bigrams
 
 
 def _build_nb():
