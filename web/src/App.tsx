@@ -1,39 +1,17 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { useSkydive } from "./hooks/useSkydive";
 import { TopBar } from "./components/TopBar";
+import { StatusDock } from "./components/StatusDock";
 import { PresencePanel } from "./components/PresencePanel";
 import { FlightLog } from "./components/FlightLog";
 import { Composer } from "./components/Composer";
 import { ApprovalCard } from "./components/ApprovalCard";
+import { SettingsScreen } from "./components/SettingsScreen";
 
 export default function App() {
   const sk = useSkydive();
   const [draft, setDraft] = useState("");
-  const appRef = useRef<HTMLDivElement | null>(null);
-
-  useEffect(() => {
-    const el = appRef.current;
-    if (!el) return;
-    if (window.matchMedia?.("(prefers-reduced-motion: reduce)").matches) return;
-    let raf = 0;
-    let nx = 0.62;
-    let ny = 0.34;
-    const onMove = (e: PointerEvent) => {
-      nx = e.clientX / Math.max(1, window.innerWidth);
-      ny = e.clientY / Math.max(1, window.innerHeight);
-      if (raf) return;
-      raf = window.requestAnimationFrame(() => {
-        raf = 0;
-        el.style.setProperty("--mx", `${(nx * 100).toFixed(2)}%`);
-        el.style.setProperty("--my", `${(ny * 100).toFixed(2)}%`);
-      });
-    };
-    window.addEventListener("pointermove", onMove, { passive: true });
-    return () => {
-      window.removeEventListener("pointermove", onMove);
-      if (raf) window.cancelAnimationFrame(raf);
-    };
-  }, []);
+  const [settingsOpen, setSettingsOpen] = useState(false);
 
   const handlePick = useCallback((text: string) => {
     setDraft(text);
@@ -46,27 +24,71 @@ export default function App() {
     });
   }, []);
 
-  return (
-    <div ref={appRef} className={`app ${sk.loaded ? "app--ready" : ""}`}>
-      <div className="ambient ambient--one" aria-hidden="true" />
-      <div className="ambient ambient--two" aria-hidden="true" />
-      <div className="ambient ambient--three" aria-hidden="true" />
-      <div className="gridVeil" aria-hidden="true" />
-      <div className="spotlight" aria-hidden="true" />
-      <div className="grain" aria-hidden="true" />
+  // Browser-level Ctrl+Space toggles persistent listening. Ignored while the
+  // user is typing in the composer or any other input/textarea/select.
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (!(e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey)) return;
+      if (e.code !== "Space" && e.key !== " ") return;
+      if (e.defaultPrevented || e.isComposing) return;
+      const target = e.target as HTMLElement | null;
+      const tag = target?.tagName?.toLowerCase();
+      if (
+        tag === "input" ||
+        tag === "textarea" ||
+        tag === "select" ||
+        target?.isContentEditable ||
+        document.activeElement?.getAttribute("role") === "textbox"
+      ) {
+        return;
+      }
+      e.preventDefault();
+      if (e.repeat) return;
+      void sk.setListening(!sk.state.listeningActive);
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [sk.setListening, sk.state.listeningActive]);
 
-      <TopBar state={sk.state} connected={sk.connected} />
+  return (
+    <div className={`app ${sk.loaded ? "app--ready" : ""}`}>
+      <div className="backdrop" aria-hidden="true">
+        <span className="backdrop__blob backdrop__blob--coral" />
+        <span className="backdrop__blob backdrop__blob--sky" />
+        <span className="backdrop__blob backdrop__blob--peach" />
+        <span className="backdrop__grid" />
+      </div>
+
+      <TopBar
+        state={sk.state}
+        turns={sk.turns}
+        connected={sk.connected}
+        onOpenSettings={() => setSettingsOpen(true)}
+        onModeChange={(m) => void sk.setMode(m)}
+      />
+
+      <StatusDock
+        state={sk.state}
+        turns={sk.turns}
+        onStop={() => void sk.stop()}
+      />
 
       <div className="deck">
         <PresencePanel
           state={sk.state}
           turns={sk.turns}
           onSpeedChange={(v) => void sk.setSpeed(v)}
-          onModeChange={(m) => void sk.setMode(m)}
           onStop={() => void sk.stop()}
+          onToggleListen={(enabled) => void sk.setListening(enabled)}
+          onOpenSettings={() => setSettingsOpen(true)}
         />
         <main className="flightPanel">
-          <FlightLog turns={sk.turns} state={sk.state} onPickPrompt={handlePick} />
+          <FlightLog
+            turns={sk.turns}
+            state={sk.state}
+            onPickPrompt={handlePick}
+            onOpenSettings={() => setSettingsOpen(true)}
+          />
           {sk.pendingConfirm && (
             <ApprovalCard
               request={sk.pendingConfirm}
@@ -87,6 +109,13 @@ export default function App() {
           />
         </main>
       </div>
+      {settingsOpen && (
+        <SettingsScreen
+          state={sk.state}
+          onClose={() => setSettingsOpen(false)}
+          onApplied={sk.applyExternalState}
+        />
+      )}
     </div>
   );
 }
