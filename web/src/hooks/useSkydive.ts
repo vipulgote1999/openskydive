@@ -82,7 +82,7 @@ export function useSkydive(): SkydiveApi {
   const modeInFlightRef = useRef(false);
   const modePromiseRef = useRef<Promise<void> | null>(null);
 
-  const applySnapshot = useCallback((snap: Snapshot) => {
+  const applySnapshot = useCallback((snap: Snapshot, opts?: { preservePendingConfirm?: boolean }) => {
     if (snap && Array.isArray(snap.turns)) setTurns(snap.turns);
     if (snap?.state) {
       setState(snap.state);
@@ -91,7 +91,9 @@ export function useSkydive(): SkydiveApi {
         if (!modeInFlightRef.current) modeTargetRef.current = snap.state.mode;
       }
     }
-    if ("pendingConfirm" in snap) setPendingConfirm(snap.pendingConfirm ?? null);
+    if ("pendingConfirm" in snap && !opts?.preservePendingConfirm) {
+      setPendingConfirm(snap.pendingConfirm ?? null);
+    }
   }, []);
 
   useEffect(() => {
@@ -191,7 +193,9 @@ export function useSkydive(): SkydiveApi {
     try {
       setError(null);
       const res = await postRun(text);
-      if (res?.snapshot) applySnapshot(res.snapshot);
+      // POST /api/run can race with SSE confirm_request; do not let a stale
+      // null pendingConfirm in this response wipe a live approval card.
+      if (res?.snapshot) applySnapshot(res.snapshot, { preservePendingConfirm: true });
       return true;
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
