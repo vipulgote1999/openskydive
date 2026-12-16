@@ -395,6 +395,13 @@ path), so a CPU device is code-supported but undocumented upstream
 (README shows only mlx/cuda launches); inference still not attempted
 here (4.4GB weights + torch runtime impractical in this env).
 
+## Loop 42 — ML risk scorer v2 (done, ongoing cycle)
+
+The naive-Bayes scorer now uses word tokens (weighted x2) plus
+character trigrams, so unseen variants of seed words (e.g.
+'backups' vs 'backup') inherit risk signal. Still a tiny
+seed-trained toy model — production ML remains not-done (F11).
+
 ## Permanently out of scope (unchanged)
 
 macOS/Windows, proprietary OpenAI code/models/benchmark claims,
