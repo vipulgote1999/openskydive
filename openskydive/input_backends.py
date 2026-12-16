@@ -80,12 +80,15 @@ def _gtk_launch(app) -> None:
     for cand in candidates:
         try:
             # Cold starts (LibreOffice first launch) exceed the usual
-            # 10 s tool timeout; launching is allowed longer and on
-            # timeout the app may still be starting — session treats
-            # BackendUnavailable as a recoverable action failure.
+            # 10 s tool timeout; launching is allowed longer. A launch
+            # timeout means the app process spawned but is still
+            # starting (gtk-launch waits on it) — treat as started and
+            # let the caller's focus poll wait for its window.
             _run(["gtk-launch", cand], timeout=30)
             return
         except BackendUnavailable as exc:
+            if "timed out" in str(exc):
+                return
             errors.append(str(exc))
     raise BackendUnavailable(
         f"gtk-launch: no such application {app!r} (tried {candidates})")
@@ -193,7 +196,7 @@ class X11InputBackend:
             except Exception:
                 pass
 
-    def _focus_new_window(self, before, attempts: int = 16) -> bool:
+    def _focus_new_window(self, before, attempts: int = 40) -> bool:
         """Poll for a window that appeared after launch and activate
         it (new windows can stay behind fullscreen/chrome windows on
         a busy desktop — live Calc flow failed exactly this way)."""
@@ -211,7 +214,7 @@ class X11InputBackend:
         before = set(self._visible_window_ids())
         _gtk_launch(app)
         try:
-            self._focus_new_window(before)
+            self._focus_new_window(before, attempts=60)
         except Exception:
             pass  # focus is best-effort; launch already succeeded
     def send_message(self, text):
