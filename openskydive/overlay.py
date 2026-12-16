@@ -118,6 +118,22 @@ def _load_gtk_lib(ctypes_mod, soname: str):
     return None
 
 
+def _caption_layout(text: str, measure, x0: int = 12
+                    ) -> list[tuple[str, int]]:
+    """Per-glyph caption layout (F5): returns (char, x) for every
+    non-whitespace character; whitespace advances the cursor (via
+    `measure`) but produces no item, leaving transparent gaps in the
+    XShape region between words."""
+    items = []
+    x = x0
+    for ch in text:
+        w = measure(ch)
+        if ch.strip():
+            items.append((ch, x))
+        x += w
+    return items
+
+
 def _oval_ring_rects(x1, y1, x2, y2, stroke_width: float = 4.0
                      ) -> list[tuple[int, int, int, int]]:
     """Glyph-perfect (per-row) rectangles covering an oval's stroke
@@ -799,12 +815,27 @@ class TkOverlay:
             pass
 
     def _draw_caption(self) -> None:
-        # Replace only the caption item — annotations must survive text
+        # Replace only caption items — annotations must survive text
         # updates (previously delete("all") wiped every circle).
+        # Per-glyph items (F5): spaces get no item, so their columns
+        # stay outside the XShape region (transparent gaps).
         self.canvas.delete(CAPTION_TAG)
-        self.canvas.create_text(12, 24, anchor="nw", fill=self.fg,
-                                text=self._last_text, tags=CAPTION_TAG,
-                                font=("TkDefaultFont", self._font_size))
+        try:
+            import tkinter.font as tkfont
+            font = tkfont.Font(root=self.root, family="TkDefaultFont",
+                               size=self._font_size)
+            layout = _caption_layout(self._last_text, font.measure, x0=12)
+        except Exception:
+            layout = None
+        if layout is None:
+            self.canvas.create_text(12, 24, anchor="nw", fill=self.fg,
+                                    text=self._last_text, tags=CAPTION_TAG,
+                                    font=("TkDefaultFont", self._font_size))
+            return
+        for ch, x in layout:
+            self.canvas.create_text(x, 24, anchor="nw", fill=self.fg,
+                                    text=ch, tags=CAPTION_TAG,
+                                    font=("TkDefaultFont", self._font_size))
 
     def show_text(self, text: str) -> None:
         self._last_text = text[:120]
