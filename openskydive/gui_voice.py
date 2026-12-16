@@ -3,11 +3,15 @@
 Ctrl+Space (the same global watcher used by the CLI) flips the
 session's persistent listening state; a background listener thread
 captures 16 kHz mono s16le PCM from the microphone in fixed segments
-(``segment_s``, default 3 s), transcribes each segment in-process
-with faster-whisper (cached small.en model, CPU int8 — ~1 s per
-segment on the audit host), and hands the transcript to the GUI as a
-normal instruction. Audio chunks are analysed in memory only and
-never retained (F12).
+(``segment_s``, default 3 s), transcribes each segment locally and
+hands the transcript to the GUI as a normal instruction. The default
+``auto`` backend prefers the local Hex CLI (Parakeet Unified English,
+``hex transcribe``, via ``openskydive.hex_stt``) when installed and
+falls back to in-process faster-whisper (cached small.en model, CPU
+int8). Select with ``OPENSKYDIVE_GUI_STT=hex|whisper|auto``. Unknown
+values log a warning and use ``auto``. Audio is written to a temp WAV
+only for the Hex call, deleted on completion/failure/timeout, and chunks
+are analysed in memory only — audio is never retained (F12).
 """
 from __future__ import annotations
 
@@ -19,23 +23,49 @@ import time
 
 _RECORD_RATE = 16000
 _BYTES_PER_SAMPLE = 2
+_GUI_HEX_TIMEOUT = 15.0
 
 
 class VoiceTranscriber:
-    """In-process speech-to-text over raw s16le 16 kHz mono PCM.
+    """Local speech-to-text over raw s16le 16 kHz mono PCM.
 
-    Model loading is lazy and cached; the encoder/decoder runs on CPU
-    (int8) using the local Hugging Face cache only, so it works
-    offline. Any failure degrades to an empty transcript (the listener
-    simply keeps listening)."""
+    In ``auto`` mode (default) uses the local Hex CLI when available
+    and falls back to in-process faster-whisper. Faster-whisper model
+    loading is lazy and cached; the encoder/decoder runs on CPU (int8)
+    using the local Hugging Face cache only, so it works offline. Any
+    failure degrades to an empty transcript (the listener simply keeps
+    listening)."""
 
     def __init__(self, model: str = "small.en", model_factory=None,
-                 log=None):
+                 log=None, backend: str | None = None):
         self.model_name = model
         self._model_factory = model_factory
         self._model = None
+        self._backend = backend
         self._lock = threading.Lock()
         self._log = log or (lambda _m: None)
+        self.last_audio_path: str | None = None
+
+    def _set_last_audio_path(self, path: str) -> None:
+        self.last_audio_path = path
+
+    def _resolve_backend(self) -> tuple[str, bool]:
+        """Return (backend, allow_whisper_fallback)."""
+        raw = self._backend
+        if raw is None:
+            raw = os.environ.get("OPENSKYDIVE_GUI_STT", "auto")
+        raw_display = raw
+        choice = (raw or "auto").strip().lower()
+        if choice not in ("auto", "hex", "whisper"):
+            self._log(
+                f"unknown OPENSKYDIVE_GUI_STT={raw_display!r}; using auto")
+            choice = "auto"
+        if choice == "whisper":
+            return "whisper", False
+        if choice == "hex":
+            return "hex", False
+        from . import hex_stt
+        return ("hex" if hex_stt.is_available() else "whisper"), True
 
     def _get_model(self):
         with self._lock:
@@ -83,6 +113,19 @@ class VoiceTranscriber:
                        / len(samples)) ** 0.5
             if rms < 1e-4:
                 return ""
+            backend, fallback = self._resolve_backend()
+            if backend == "hex":
+                from . import hex_stt
+                try:
+                    timeout = hex_stt.resolve_timeout(
+                        default=_GUI_HEX_TIMEOUT)
+                    return hex_stt.transcribe_pcm(
+                        pcm, timeout=timeout,
+                        on_temp_path=self._set_last_audio_path).strip()
+                except Exception as exc:
+                    self._log(f"hex stt error: {exc}")
+                    if not fallback:
+                        return ""
             segments, _info = self._get_model().transcribe(
                 samples, language="en")
             return " ".join(s.text.strip() for s in segments).strip()

@@ -1,11 +1,56 @@
+import contextlib
+import json
+import os
+import stat
 import struct
+import sys
+import tempfile
 import threading
 import time
 import unittest
+from pathlib import Path
 
 
 def _pcm(n=3200, value=1000):
     return b"".join(struct.pack("<h", value) for _ in range(n))
+
+
+def _write_shim(path: Path, body: str) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(f"#!{sys.executable}\n{body}\n")
+    path.chmod(path.stat().st_mode | stat.S_IXUSR)
+    return path
+
+
+@contextlib.contextmanager
+def _patched_env(updates: dict, remove: tuple = ()):
+    saved = {k: os.environ.get(k) for k in (*updates, *remove)}
+    try:
+        for key in remove:
+            os.environ.pop(key, None)
+        os.environ.update(updates)
+        yield
+    finally:
+        for key, value in saved.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+
+
+class _FakeWhisperModel:
+    def __init__(self, text="from whisper"):
+        self.text = text
+        self.calls = []
+
+    def transcribe(self, samples, language=None):
+        self.calls.append((len(samples), language))
+
+        class Seg:
+            def __init__(self, t):
+                self.text = t
+
+        return iter([Seg(self.text)]), None
 
 
 class TestVoiceTranscriber(unittest.TestCase):
@@ -27,7 +72,7 @@ class TestVoiceTranscriber(unittest.TestCase):
                 return iter([FakeSeg(" open the browser "),
                              FakeSeg("and click save")]), None
 
-        t = VoiceTranscriber(model_factory=lambda: FakeModel())
+        t = VoiceTranscriber(model_factory=lambda: FakeModel(), backend="whisper")
         text = t.transcribe(_pcm(1600))
         self.assertEqual(text, "open the browser and click save")
         self.assertEqual(seen["n"], 1600)
@@ -49,7 +94,7 @@ class TestVoiceTranscriber(unittest.TestCase):
             calls.append(1)
             raise AssertionError("model must not be loaded for silence")
 
-        t = VoiceTranscriber(model_factory=factory)
+        t = VoiceTranscriber(model_factory=factory, backend="whisper")
         self.assertEqual(t.transcribe(b""), "")
         self.assertEqual(t.transcribe(_pcm(800, 0)), "")
         self.assertEqual(calls, [])
@@ -60,7 +105,7 @@ class TestVoiceTranscriber(unittest.TestCase):
         def factory():
             raise RuntimeError("no model")
 
-        t = VoiceTranscriber(model_factory=factory)
+        t = VoiceTranscriber(model_factory=factory, backend="whisper")
         self.assertEqual(t.transcribe(_pcm(800, 2000)), "")
 
     def test_transcribe_caches_model(self):
@@ -76,10 +121,164 @@ class TestVoiceTranscriber(unittest.TestCase):
             loaded.append(1)
             return FakeModel()
 
-        t = VoiceTranscriber(model_factory=factory)
+        t = VoiceTranscriber(model_factory=factory, backend="whisper")
         t.transcribe(_pcm(800, 2000))
         t.transcribe(_pcm(800, 2000))
         self.assertEqual(len(loaded), 1)
+
+
+class TestVoiceTranscriberHex(unittest.TestCase):
+    def _fake_env(self, tmp: Path, body: str, extra_hex_model=True):
+        bin_dir = tmp / "bin"
+        hex_path = bin_dir / "hex"
+        _write_shim(hex_path, body)
+        models = tmp / "models"
+        models.mkdir(exist_ok=True)
+        if extra_hex_model:
+            (models / "parakeet-unified-en-0.6b-Q8_0.gguf").write_bytes(
+                b"gguf")
+        updates = {
+            "PATH": str(bin_dir),
+            "HEX_MODELS_DIR": str(models),
+        }
+        remove = ("HEX_BIN", "HEX_STT_MODEL", "OPENSKYDIVE_GUI_STT")
+        return hex_path, updates, remove
+
+    def test_auto_uses_fake_hex_on_pcm_and_deletes_temp_wav(self):
+        from openskydive.gui_voice import VoiceTranscriber
+        with tempfile.TemporaryDirectory() as d:
+            tmp = Path(d)
+            args_file = tmp / "args.json"
+            info_file = tmp / "wav.json"
+            body = f"""
+import json, sys, wave
+args = sys.argv[1:]
+open({str(args_file)!r}, "w").write(json.dumps(args))
+with wave.open(args[-1], "rb") as w:
+    info = [w.getnchannels(), w.getsampwidth(), w.getframerate(),
+            w.getnframes()]
+open({str(info_file)!r}, "w").write(json.dumps(info))
+print(json.dumps({{"version": 6, "status": "transcript",
+                    "text": " open the browser "}}))
+"""
+            _, updates, remove = self._fake_env(tmp, body)
+            with _patched_env(updates, remove):
+                t = VoiceTranscriber()
+                text = t.transcribe(_pcm(1600, 1000))
+            self.assertEqual(text, "open the browser")
+            argv = json.loads(args_file.read_text())
+            self.assertEqual(argv[:3], ["transcribe", "--json", "--"])
+            self.assertEqual(argv[3], t.last_audio_path)
+            self.assertTrue(argv[3].endswith(".wav"))
+            self.assertIsNotNone(t.last_audio_path)
+            self.assertFalse(os.path.exists(t.last_audio_path))
+            self.assertEqual(json.loads(info_file.read_text()),
+                             [1, 2, 16000, 1600])
+
+    def test_env_whisper_selects_whisper_and_skips_hex(self):
+        from openskydive.gui_voice import VoiceTranscriber
+        with tempfile.TemporaryDirectory() as d:
+            tmp = Path(d)
+            marker = tmp / "hex-called"
+            body = f"""
+import pathlib
+pathlib.Path({str(marker)!r}).write_text("called")
+print('{{"version": 6, "status": "transcript", "text": "bad"}}')
+"""
+            _, updates, remove = self._fake_env(tmp, body)
+            updates["OPENSKYDIVE_GUI_STT"] = "whisper"
+            fake_model = _FakeWhisperModel("from whisper")
+            with _patched_env(updates, remove):
+                t = VoiceTranscriber(model_factory=lambda: fake_model)
+                text = t.transcribe(_pcm(800, 2000))
+            self.assertEqual(text, "from whisper")
+            self.assertEqual(fake_model.calls, [(800, "en")])
+            self.assertFalse(marker.exists())
+
+    def test_invalid_gui_stt_env_warns_and_uses_auto(self):
+        from openskydive.gui_voice import VoiceTranscriber
+        with tempfile.TemporaryDirectory() as d:
+            tmp = Path(d)
+            body = """
+import json
+print(json.dumps({"version": 6, "status": "transcript",
+                  "text": "hex wins auto"}))
+"""
+            _, updates, remove = self._fake_env(tmp, body)
+            updates["OPENSKYDIVE_GUI_STT"] = "hexx"
+            logs = []
+            with _patched_env(updates, remove):
+                t = VoiceTranscriber(log=logs.append)
+                text = t.transcribe(_pcm(800, 2000))
+            self.assertEqual(text, "hex wins auto")
+            self.assertTrue(any("unknown OPENSKYDIVE_GUI_STT" in line
+                                and "hexx" in line and "auto" in line
+                                for line in logs), logs)
+
+    def test_auto_falls_back_to_whisper_when_hex_unavailable(self):
+        from openskydive.gui_voice import VoiceTranscriber
+        with tempfile.TemporaryDirectory() as d:
+            tmp = Path(d)
+            fake_model = _FakeWhisperModel("no hex here")
+            updates = {"PATH": "", "HEX_MODELS_DIR": str(tmp / "models")}
+            remove = ("HEX_BIN", "HEX_STT_MODEL", "OPENSKYDIVE_GUI_STT")
+            with _patched_env(updates, remove):
+                t = VoiceTranscriber(model_factory=lambda: fake_model)
+                text = t.transcribe(_pcm(800, 2000))
+            self.assertEqual(text, "no hex here")
+            self.assertEqual(len(fake_model.calls), 1)
+            self.assertIsNone(t.last_audio_path)
+
+    def test_auto_falls_back_when_hex_fails_and_cleans_temp_wav(self):
+        from openskydive.gui_voice import VoiceTranscriber
+        with tempfile.TemporaryDirectory() as d:
+            tmp = Path(d)
+            args_file = tmp / "args.json"
+            body = f"""
+import json, sys
+open({str(args_file)!r}, "w").write(json.dumps(sys.argv[1:]))
+print(json.dumps({{"version": 6, "status": "error",
+                    "code": "model-unavailable", "message": "boom"}}))
+sys.exit(1)
+"""
+            _, updates, remove = self._fake_env(tmp, body)
+            fake_model = _FakeWhisperModel("fallback text")
+            logs = []
+            with _patched_env(updates, remove):
+                t = VoiceTranscriber(model_factory=lambda: fake_model,
+                                     log=logs.append)
+                text = t.transcribe(_pcm(800, 2000))
+            self.assertEqual(text, "fallback text")
+            self.assertEqual(len(fake_model.calls), 1)
+            self.assertTrue(args_file.exists())
+            self.assertTrue(any("hex stt error" in line for line in logs))
+            self.assertIsNotNone(t.last_audio_path)
+            self.assertFalse(os.path.exists(t.last_audio_path))
+
+    def test_explicit_hex_failure_does_not_load_whisper(self):
+        from openskydive.gui_voice import VoiceTranscriber
+        with tempfile.TemporaryDirectory() as d:
+            tmp = Path(d)
+            body = """
+import json
+print(json.dumps({"version": 6, "status": "error",
+                  "code": "model-unavailable", "message": "gone"}))
+raise SystemExit(1)
+"""
+            _, updates, remove = self._fake_env(tmp, body)
+
+            def factory():
+                raise AssertionError("whisper must not be loaded")
+
+            logs = []
+            with _patched_env(updates, remove):
+                t = VoiceTranscriber(model_factory=factory, backend="hex",
+                                     log=logs.append)
+                text = t.transcribe(_pcm(800, 2000))
+            self.assertEqual(text, "")
+            self.assertTrue(any("hex stt error" in line for line in logs))
+            self.assertIsNotNone(t.last_audio_path)
+            self.assertFalse(os.path.exists(t.last_audio_path))
 
 
 class FakeSession:
