@@ -118,6 +118,43 @@ class TestOpenAICompatibleProvider(unittest.TestCase):
         with self.assertRaises(ProviderError):
             provider.plan_stream("click", [], [])
 
+    def test_plan_prompt_teaches_termination_and_lists_done_actions(self):
+        # Live-loop fix (deepseek repeated clicks until deadline):
+        # the system prompt must say when to return empty actions,
+        # and the payload must list already-executed actions.
+        captured = []
+
+        def transport(payload):
+            captured.append(payload)
+            return {"choices": [{"message": {"content": '{"actions": []}'}}]}
+
+        provider = OpenAICompatibleProvider("k", transport=transport)
+        provider.plan("click at 42,77", FRAME, ["click x=42 y=77"])
+        messages = captured[0]["messages"]
+        system = messages[0]["content"].lower()
+        self.assertIn("already", system)
+        self.assertIn("empty", system)
+        user_text = " ".join(c.get("text", "") for c in messages[-1]["content"]
+                             if c["type"] == "text")
+        self.assertIn("click x=42 y=77", user_text)
+
+    def test_done_context_excludes_conversation_turns(self):
+        # History mixes conversation renderings ("user: ...") with
+        # executed actions; only executed actions count as done —
+        # otherwise the model finishes before doing anything (live bug).
+        captured = []
+
+        def transport(payload):
+            captured.append(payload)
+            return {"choices": [{"message": {"content": '{"actions": []}'}}]}
+
+        provider = OpenAICompatibleProvider("k", transport=transport)
+        provider.plan("click at 42,77", FRAME, ["user: click at 42,77"])
+        user_text = " ".join(c.get("text", "")
+                             for c in captured[0]["messages"][-1]["content"]
+                             if c["type"] == "text")
+        self.assertNotIn("Already executed", user_text)
+
     def test_http_sends_session_and_user_agent_headers(self):
         # Live-endpoint requirements discovered 2026-12-16: Go/Zen
         # endpoints 403 Python-urllib UA (Cloudflare 1010) and 400
