@@ -409,3 +409,22 @@ Ran 1 test in 9.914s
 OK
 warn: terminal.c:2034: slave exited with signal 1 (Hangup)
 ```
+
+## Loop 36 X11 drag (recorded)
+
+Gated live test under Xvfb+openbox (incremental xdotool drag moves xterm):
+
+```
+test_xdotool_drag_moves_xterm_under_openbox (tests.test_live_x11.TestLiveX11Drag.test_xdotool_drag_moves_xterm_under_openbox) ... /data/data/com.termux/files/usr/lib/python3.13/subprocess.py:1140: ResourceWarning: subprocess 13733 is still running
+  _warn("subprocess %s is still running" % self.pid,
+ResourceWarning: Enable tracemalloc to get the object allocation traceback
+/data/data/com.termux/files/usr/lib/python3.13/subprocess.py:1140: ResourceWarning: subprocess 13825 is still running
+  _warn("subprocess %s is still running" % self.pid,
+ResourceWarning: Enable tracemalloc to get the object allocation traceback
+ok
+
+----------------------------------------------------------------------
+Ran 1 test in 7.947s
+
+OK
+```

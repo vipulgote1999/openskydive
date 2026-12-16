@@ -341,6 +341,16 @@ executed type/key events record `ml=<probability>` alongside the
 deterministic risk score. Honest scope: seed-trained toy model,
 not production ML (F11 remains partial).
 
+## Loop 36 — X11 incremental drag live-verified (done, ongoing cycle)
+
+Control experiment isolating the Wayland drag failure: under
+Xvfb+openbox, xdotool drag with streamed incremental motions
+(+settle before/after) moves an xterm window exactly (+120,+80),
+while the backend's previous single-jump drag did not engage the
+WM grab. `X11InputBackend.drag()` now streams <=20px steps with
+sleeps. Wayland virtual-pointer drag remains gated/evidence-blocked
+(six strategies); X11 drag is proven. Recorded in BENCHMARKS.
+
 ## Permanently out of scope (unchanged)
 
 macOS/Windows, proprietary OpenAI code/models/benchmark claims,
