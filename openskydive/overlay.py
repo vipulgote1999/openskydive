@@ -39,6 +39,67 @@ def screen_geometry(width: int, height: int) -> str:
     return f"{int(width)}x{int(height)}+0+0"
 
 
+ANNOTATION_PAD = 8
+ANNOTATION_LABEL_H = 18
+
+
+def annotation_geometry(x: int, y: int, radius: int,
+                        pad: int = ANNOTATION_PAD,
+                        label_h: int = ANNOTATION_LABEL_H
+                        ) -> tuple[int, int, int, int]:
+    """Layer-shell margins + size for a positioned annotation window
+    (F5): the window sits so its circle is centered on (x, y); margins
+    clamp at the screen edge. Returns (margin_left, margin_top,
+    width, height) — height includes a label strip below the circle."""
+    r = max(1, int(radius))
+    ml = max(0, int(x) - r - pad)
+    mt = max(0, int(y) - r - pad)
+    return ml, mt, 2 * r + 2 * pad, 2 * r + 2 * pad + label_h
+
+
+def _paint_annotation(draw, cx: float, cy: float, r: float,
+                      label: str = "") -> None:
+    """Draw one annotation through a `draw` adapter (circle + optional
+    label above it). The cairo adapter is _CairoDraw; unit tests use a
+    recording fake with the same two methods."""
+    draw.circle(cx, cy, r)
+    if label:
+        draw.text(label, cx, cy - r - 6)
+
+
+class _CairoDraw:
+    """ctypes cairo adapter for GtkDrawingArea draw callbacks."""
+
+    def __init__(self, cairo_lib, cr):
+        self._cairo = cairo_lib
+        self._cr = cr
+
+    def circle(self, cx, cy, r):
+        c = self._cairo
+        c.cairo_set_source_rgba(self._cr, 0.98, 0.80, 0.08, 1.0)
+        c.cairo_set_line_width(self._cr, 3.0)
+        c.cairo_arc(self._cr, float(cx), float(cy), float(r), 0.0, 6.283185307179586)
+        c.cairo_stroke(self._cr)
+
+    def text(self, s, x, y):
+        c = self._cairo
+        c.cairo_set_source_rgba(self._cr, 0.98, 0.80, 0.08, 1.0)
+        c.cairo_select_font_size(self._cr, 13.0)
+        c.cairo_move_to(self._cr, float(x), float(y))
+        c.cairo_show_text(self._cr, str(s).encode())
+
+
+def _load_gtk_lib(ctypes_mod, soname: str):
+    """Load a GTK-adjacent library by runtime soname, falling back to
+    the unversioned name; returns None when unavailable."""
+    for name in (soname, soname.rsplit(".so.", 1)[0] + ".so"):
+        try:
+            return ctypes_mod.CDLL(name)
+        except OSError:
+            continue
+    return None
+
+
 _XRECT_CACHE = None
 
 
@@ -205,6 +266,18 @@ class LayerShellOverlay:
         self.style: dict = {"bg": "#111827", "fg": "#f9fafb", "font_size": 13}
         self._last_text = ""
         self._provider_added = False
+        self._annotation = None
+        self._annotate_win = None
+        self._annotate_ok = False
+        # Optional cairo/gobject for positioned circle annotations;
+        # absent libraries degrade annotate() to the label-text path.
+        self._gobject = self._cairo = None
+        try:
+            self._gobject = _load_gtk_lib(ctypes, "libgobject-2.0.so.0")
+            self._cairo = _load_gtk_lib(ctypes, "libcairo.so.2")
+            self._annotate_ok = self._gobject is not None and self._cairo is not None
+        except Exception:
+            self._annotate_ok = False
         self._setup()
 
     def _setup(self):
@@ -252,6 +325,63 @@ class LayerShellOverlay:
         self._apply_css()
         gtk.gtk_widget_show_all(win)
         self.pump()
+        if self._annotate_ok:
+            try:
+                self._setup_annotation_window()
+            except Exception:
+                self._annotate_ok = False
+                self._annotate_win = None
+
+    def _setup_annotation_window(self) -> None:
+        """Second top-layer window anchored LEFT+TOP, positioned by
+        margins at the annotation point; a GtkDrawingArea paints the
+        circle via cairo. Hidden until the first annotate()."""
+        c = self._ctypes
+        gtk, ls = self._gtk, self._ls
+        gtk.gtk_drawing_area_new.restype = c.c_void_p
+        gtk.gtk_box_new.restype = c.c_void_p
+        gtk.gtk_box_new.argtypes = [c.c_int, c.c_int]
+        gtk.gtk_box_pack_start.argtypes = [c.c_void_p, c.c_void_p,
+                                           c.c_int, c.c_int, c.c_uint]
+        gtk.gtk_widget_set_size_request.argtypes = [c.c_void_p, c.c_int, c.c_int]
+        gtk.gtk_widget_set_name.argtypes = [c.c_void_p, c.c_char_p]
+        gtk.gtk_widget_show.argtypes = [c.c_void_p]
+        gtk.gtk_widget_hide.argtypes = [c.c_void_p]
+        ls.gtk_layer_set_margin.argtypes = [c.c_void_p, c.c_int, c.c_int]
+        win = gtk.gtk_window_new(0)
+        ls.gtk_layer_init_for_window(win, 2)  # TOP layer
+        ls.gtk_layer_set_anchor(win, 0, 1)    # LEFT
+        ls.gtk_layer_set_anchor(win, 2, 1)    # TOP
+        gtk.gtk_widget_set_name(win, b"os-annotate")
+        box = gtk.gtk_box_new(1, 0)           # VERTICAL
+        gtk.gtk_container_add(win, box)
+        area = gtk.gtk_drawing_area_new()
+        gtk.gtk_box_pack_start(box, area, 1, 1, 0)
+        label = gtk.gtk_label_new(b"")
+        gtk.gtk_box_pack_start(box, label, 0, 0, 0)
+        # Transparent backgrounds (CSS rule + per-widget override).
+        rgba_cls = self._GdkRGBA
+        transparent = rgba_cls(0.0, 0.0, 0.0, 0.0)
+        for w in (win, box, area, label):
+            gtk.gtk_widget_override_background_color(w, 0, c.byref(transparent))
+        # cairo draw signal via gobject.
+        self._gobject.g_signal_connect.restype = c.c_ulong
+        self._gobject.g_signal_connect.argtypes = [
+            c.c_void_p, c.c_char_p, c.c_void_p, c.c_void_p]
+        cb_t = c.CFUNCTYPE(c_int, c.c_void_p, c.c_void_p, c.c_void_p)
+        self._draw_cb = cb_t(self._on_annotation_draw)
+        self._gobject.g_signal_connect(area, b"draw",
+                                       c.cast(self._draw_cb, c.c_void_p), None)
+        gtk.gtk_widget_set_size_request(win, 96, 114)
+        self._annotate_win = win
+        self._annotate_area = area
+        self._annotate_label = label
+
+    def _on_annotation_draw(self, _widget, cr, _data) -> int:
+        if self._annotation is not None:
+            cx, cy, r, label = self._annotation
+            _paint_annotation(_CairoDraw(self._cairo, cr), cx, cy, r, label)
+        return 1  # TRUE: handled
 
     def _apply_overrides(self) -> None:
         """Per-widget color/font overrides (effective even where CSS
@@ -283,6 +413,7 @@ class LayerShellOverlay:
 
     def _apply_css(self):
         css = (f"window {{ background-color: {self.style['bg']}; }} "
+               f"window#os-annotate {{ background-color: rgba(0,0,0,0); }} "
                f"label {{ color: {self.style['fg']}; "
                f"font-size: {self.style['font_size']}px; }}").encode()
         self._gtk.gtk_css_provider_load_from_data(self._provider, css, -1)
@@ -318,11 +449,41 @@ class LayerShellOverlay:
                             "delivered": True})
 
     def annotate(self, x: int, y: int, radius: int = 28, label: str = "") -> None:
-        text = f"◎ {label or 'here'} ({x}, {y}) r={radius}"
-        self._set_label(text)
+        """Positioned annotation (F5): move the annotation window so
+        its cairo-drawn circle centers on (x, y). Falls back to the
+        caption-bar text when cairo/gobject are unavailable."""
+        positioned = False
+        if self._annotate_ok and self._annotate_win:
+            try:
+                r = max(1, int(radius))
+                ml, mt, w, h = annotation_geometry(x, y, r)
+                self._ls.gtk_layer_set_margin(self._annotate_win, 0, ml)  # LEFT
+                self._ls.gtk_layer_set_margin(self._annotate_win, 2, mt)  # TOP
+                self._gtk.gtk_widget_set_size_request(self._annotate_win, w, h)
+                self._annotation = (ANNOTATION_PAD + r, ANNOTATION_PAD + r,
+                                    r, label)
+                self._gtk.gtk_label_set_text(
+                    self._annotate_label, (label or "here").encode())
+                self._gtk.gtk_widget_queue_draw(self._annotate_area)
+                self._gtk.gtk_widget_show(self._annotate_win)
+                self.pump()
+                positioned = True
+            except Exception:
+                positioned = False
+        if not positioned:
+            self._set_label(f"◎ {label or 'here'} ({x}, {y}) r={radius}")
         self.events.append({"kind": "annotate", "x": x, "y": y,
                             "radius": radius, "label": label,
-                            "delivered": True})
+                            "delivered": True, "positioned": positioned})
+
+    def clear_annotations(self) -> None:
+        self._annotation = None
+        if self._annotate_win:
+            try:
+                self._gtk.gtk_widget_hide(self._annotate_win)
+            except Exception:
+                pass
+        self.pump()
 
     def set_style(self, bg=None, fg=None, font_size=None) -> None:
         if bg is not None:
@@ -337,6 +498,9 @@ class LayerShellOverlay:
 
     def close(self) -> None:
         try:
+            if self._annotate_win:
+                self._gtk.gtk_widget_destroy(self._annotate_win)
+                self._annotate_win = None
             self._gtk.gtk_widget_destroy(self._win)
             self.pump()
         except Exception:
