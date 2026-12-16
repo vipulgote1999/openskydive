@@ -26,8 +26,8 @@ from .safety import (
 )
 from .session import AgentSession, EscEscDetector, SessionConfig
 from .voice import (
-    is_actionable_partial, resolve_speech_input, resolve_speech_output,
-    resolve_speech_stream,
+    is_actionable_partial, resolve_audio_chunk_source, resolve_speech_input,
+    resolve_speech_output, resolve_speech_stream,
 )
 
 
@@ -313,6 +313,9 @@ def main(argv=None) -> int:
     p.add_argument("--voice-stream", action="store_true",
                    help="streaming STT (OPENSKYDIVE_STT_STREAM_CMD): "
                         "act on the first actionable partial, then continue on the final")
+    p.add_argument("--voice-audio-stream", action="store_true",
+                   help="streaming audio chunks (OPENSKYDIVE_RECORD_STREAM_CMD) "
+                        "via realtime-audio provider: one guarded audio step")
     p.add_argument("--voice", action="store_true",
                    help="take the instruction from speech input (OPENSKYDIVE_STT_CMD)")
     p.add_argument("--auto-confirm-risky", action="store_true",
@@ -343,6 +346,23 @@ def main(argv=None) -> int:
     for n in notices:
         print(f"({n})")
 
+    if args.voice_audio_stream:
+        source, note = resolve_audio_chunk_source()
+        print(f"(audio stream: {note})")
+        if source is None:
+            return 2
+        if not source.start():
+            print(f"openskydive: audio chunk source failed to start: "
+                  f"{source.error}", file=sys.stderr)
+            return 2
+        try:
+            result = session.run_audio_instruction(source.chunks())
+        finally:
+            source.close()
+        _print_result(result)
+        if args.events_json:
+            _write_events_json(args.events_json, [result])
+        return 0 if result.executed else 1
     if args.voice_stream:
         stream, note = resolve_speech_stream()
         print(f"(voice stream: {note})")

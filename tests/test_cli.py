@@ -1,5 +1,6 @@
 import io
 import unittest
+from unittest.mock import patch
 from contextlib import redirect_stderr, redirect_stdout
 
 from openskydive.cli import main
@@ -117,6 +118,27 @@ class TestCli(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertIn("executed click", out)
         self.assertIn("speak", out)
+
+    def test_voice_audio_stream_requires_source(self):
+        import os
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("OPENSKYDIVE_RECORD_STREAM_CMD", None)
+            code, out, _err = run(["--voice-audio-stream",
+                                   "--backend", "realtime-audio",
+                                   "--display-backend", "synthetic"])
+        self.assertEqual(code, 2)
+        self.assertIn("audio stream:", out)
+        self.assertIn("unavailable", out)
+
+    def test_voice_audio_stream_bad_recorder_is_clear_error(self):
+        import os
+        with patch.dict(os.environ,
+                        {"OPENSKYDIVE_RECORD_STREAM_CMD": "/nonexistent/recorder-xyz"}):
+            code, _out, err = run(["--voice-audio-stream",
+                                   "--backend", "realtime-audio",
+                                   "--display-backend", "synthetic"])
+        self.assertEqual(code, 2)
+        self.assertIn("failed to start", err)
 
     def test_openai_backend_without_key_is_clear_error(self):
         import os
