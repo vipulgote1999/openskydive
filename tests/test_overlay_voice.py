@@ -323,6 +323,16 @@ class TestFreeTypeInkFractions(unittest.TestCase):
         self.assertGreater(fi["left"], 0.0)
 
 
+class TestCharCells(unittest.TestCase):
+    def test_char_cells_split_bbox_by_measure_widths(self):
+        # Multi-char label shaping: item bbox (pen-1 .. pen+total+1)
+        # splits into per-char cells; spaces advance but yield none.
+        from openskydive.overlay import _char_cells
+        cells = _char_cells((99, 24, 130, 54), "a b", [10, 6, 12])
+        self.assertEqual(cells, [("a", (100, 24, 110, 54)),
+                                 ("b", (116, 24, 128, 54))])
+
+
 class TestVoice(unittest.TestCase):
     def test_null_backends_degrade_safely(self):
         self.assertIsNone(NullSpeechInput().transcribe())
