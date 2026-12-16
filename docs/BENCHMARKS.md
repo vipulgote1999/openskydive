@@ -1012,3 +1012,17 @@ declared the task impossible, stopped in 9.4 s. Deepseek-only retry
 clicked (1532,1079) then repeated clamped (1919,1079) clicks to the
 repeat-limit in 72.9 s. Save button is at ~(1458,955); neither model
 clicked it. scores.ods still not created; dialog left open.
+
+Calc save retries (same session state, dialog open with scores.ods typed):
+- Alt+S attempt: Ctrl+S had not opened the dialog (absorbed by cell
+  edit), so Alt+S opened Calc's Sheet menu instead; path text landed
+  in cell A1. scores.ods not created.
+- Dexter-only "Click the Save button": grounded to (941,122) then
+  repeated clicks (958,141) at the dialog title area, declared
+  impossible previously at (1330,855); repeat-limit stop, 4.0 s.
+- Deepseek-only explicit-coords attempt ("click at 1458,955"):
+  emitted clicks beyond the right edge, clamped to (1919,356),
+  repeat-limit stop in 14.8 s.
+Neither model clicks the Save button at ~(1458,955) reliably;
+scores.ods still not created after three save attempts. Data entry
+itself was verified correct in retry 1's screenshot.
