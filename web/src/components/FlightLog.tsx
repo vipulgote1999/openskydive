@@ -1,0 +1,366 @@
+import {
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type CSSProperties,
+} from "react";
+import type { SessionEvent, SessionState, Turn } from "../types";
+import {
+  formatElapsed,
+  formatTime,
+  presentEvent,
+  turnStatusLabel,
+  type Tone,
+} from "../format";
+import { ActionGlyph, AlertIcon, CheckIcon, PauseIcon } from "../icons";
+import { useNow } from "../hooks/useNow";
+import cursorArt from "../assets/cursor.png";
+import bloom from "../assets/bloom.png";
+
+const STARTERS = [
+  {
+    label: "Open Calculator and add 123 + 456",
+    hint: "desktop app",
+  },
+  {
+    label: "Click the Inbox and open the ski trip email",
+    hint: "browser flow",
+  },
+  {
+    label: "Circle the Save button on screen",
+    hint: "overlay",
+  },
+  {
+    label: "Type “hello from OpenSkydive” in a new document",
+    hint: "typing",
+  },
+];
+
+const THINK_PHRASES = [
+  "Reading the screen",
+  "Planning the next move",
+  "Checking what changed",
+  "Choosing where to act",
+];
+
+interface FlightLogProps {
+  turns: Turn[];
+  state: SessionState;
+  onPickPrompt: (text: string) => void;
+}
+
+export function FlightLog({ turns, state, onPickPrompt }: FlightLogProps) {
+  const scrollRef = useRef<HTMLDivElement | null>(null);
+  const stickRef = useRef(true);
+  const prevKeyRef = useRef("");
+  const [atBottom, setAtBottom] = useState(true);
+  const [unread, setUnread] = useState(0);
+
+  const contentKey = useMemo(
+    () =>
+      turns
+        .map((t) => `${t.id}:${t.status}:${t.events.length}`)
+        .join("|"),
+    [turns],
+  );
+
+  const scrollToLive = (smooth = true) => {
+    const el = scrollRef.current;
+    if (!el) return;
+    const reduce = window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
+    el.scrollTo({ top: el.scrollHeight, behavior: smooth && !reduce ? "smooth" : "auto" });
+    stickRef.current = true;
+    setAtBottom(true);
+    setUnread(0);
+  };
+
+  useLayoutEffect(() => {
+    const el = scrollRef.current;
+    if (!el) return;
+    if (!prevKeyRef.current) {
+      prevKeyRef.current = contentKey;
+      if (turns.length) {
+        el.scrollTop = el.scrollHeight;
+      }
+      return;
+    }
+    if (contentKey === prevKeyRef.current) return;
+    prevKeyRef.current = contentKey;
+    if (stickRef.current) {
+      el.scrollTop = el.scrollHeight;
+    } else {
+      setUnread((n) => n + 1);
+    }
+  }, [contentKey, turns.length]);
+
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (!el) return;
+    const onScroll = () => {
+      const near = el.scrollHeight - el.scrollTop - el.clientHeight < 72;
+      setAtBottom(near);
+      if (near) {
+        stickRef.current = true;
+        setUnread(0);
+      } else {
+        stickRef.current = false;
+      }
+    };
+    el.addEventListener("scroll", onScroll, { passive: true });
+    return () => el.removeEventListener("scroll", onScroll);
+  }, []);
+
+  const isEmpty = turns.length === 0;
+
+  return (
+    <div className="flight">
+      <div className="flight__head">
+        <div>
+          <h2 className="flight__title">Flight log</h2>
+          <p className="flight__sub">
+            {state.running ? "Every move appears here as it happens." : "Conversation and actions, in order."}
+          </p>
+        </div>
+        <div className="flight__meta">
+          {turns.length > 0 && (
+            <span className="flight__count">
+              {turns.length} {turns.length === 1 ? "turn" : "turns"}
+            </span>
+          )}
+          <span className={`liveBadge ${state.running ? "liveBadge--on" : ""}`}>
+            <span className="liveBadge__dot" aria-hidden="true" />
+            {state.running ? "Streaming" : "Live ready"}
+          </span>
+        </div>
+      </div>
+
+      <div
+        className="flight__scroll"
+        ref={scrollRef}
+        tabIndex={0}
+        aria-label="Conversation and action log"
+        role="log"
+        aria-live="polite"
+        aria-relevant="additions"
+        aria-busy={state.running}
+      >
+        {isEmpty ? (
+          <EmptyState onPickPrompt={onPickPrompt} />
+        ) : (
+          <div className="turns">
+            {turns.map((turn, i) => (
+              <TurnBlock key={turn.id} turn={turn} index={i} />
+            ))}
+          </div>
+        )}
+      </div>
+
+      {!atBottom && !isEmpty && (
+        <button type="button" className="followPill" onClick={() => scrollToLive(true)}>
+          <span className="followPill__dot" aria-hidden="true" />
+          Jump to live
+          {unread > 0 && <span className="followPill__count">{unread}</span>}
+        </button>
+      )}
+    </div>
+  );
+}
+
+function EmptyState({ onPickPrompt }: { onPickPrompt: (text: string) => void }) {
+  return (
+    <div className="empty">
+      <div className="empty__art" aria-hidden="true">
+        <span className="empty__halo" />
+        <img src={cursorArt} alt="" className="empty__cursor" draggable={false} />
+        <span className="empty__orbit empty__orbit--one" />
+        <span className="empty__orbit empty__orbit--two" />
+        <span className="empty__spark empty__spark--a" />
+        <span className="empty__spark empty__spark--b" />
+      </div>
+      <div className="empty__copy">
+        <h2>What should we get done?</h2>
+        <p>
+          OpenSkydive watches your desktop, plans the steps, and shows you every move as it happens.
+          You keep the wheel — interrupt any time.
+        </p>
+      </div>
+      <div className="starters" role="group" aria-label="Starter instructions">
+        {STARTERS.map((s, i) => (
+          <button
+            key={s.label}
+            type="button"
+            className="starter"
+            style={{ "--i": i } as CSSProperties}
+            onClick={() => onPickPrompt(s.label)}
+          >
+            <span className="starter__hint">{s.hint}</span>
+            <span className="starter__label">{s.label}</span>
+            <span className="starter__arrow" aria-hidden="true">↗</span>
+          </button>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+function TurnBlock({ turn, index }: { turn: Turn; index: number }) {
+  const active = turn.status === "running";
+  const now = useNow(active, 150);
+  const displayEvents = turn.events;
+  const elapsed =
+    turn.status === "running"
+      ? (now - turn.startedAt * 1000) / 1000
+      : turn.finishedAt
+        ? turn.finishedAt - turn.startedAt
+        : 0;
+
+  return (
+    <article
+      className={`turn turn--${turn.status}`}
+      style={{ "--turn-i": Math.min(index, 5) } as CSSProperties}
+      aria-label={`Turn ${index + 1}`}
+    >
+      <div className="promptRow">
+        <div className="promptBubble">
+          {turn.inputMode === "voice" && <span className="promptBubble__voice" aria-label="voice instruction">◉</span>}
+          <span>{turn.instruction}</span>
+        </div>
+        <div className="promptMeta">
+          <span>{formatTime(turn.startedAt)}</span>
+          {turn.inputMode === "voice" && <span>voice</span>}
+        </div>
+      </div>
+
+      <div className="response">
+        <div className="response__byline">
+          <span className="miniAvatar" aria-hidden="true">
+            <img src={bloom} alt="" draggable={false} />
+          </span>
+          <span className="response__name">OpenSkydive</span>
+          <span className={`turnBadge turnBadge--${turn.status}`}>
+            {turnStatusLabel(turn)}
+            {active && <span className="turnBadge__dots" aria-hidden="true"><i /><i /><i /></span>}
+          </span>
+          {(active || turn.finishedAt) && (
+            <span className="response__timer">{formatElapsed(elapsed)}</span>
+          )}
+        </div>
+
+        {(displayEvents.length > 0 || active) && (
+          <ol className="timeline">
+            {displayEvents.map((ev, i) => (
+              <TimelineItem key={`${ev.kind}-${ev.ts}-${i}`} ev={ev} index={i} />
+            ))}
+            {active && (
+              <li className="timeline__item timeline__item--thinking">
+                <span className="timeline__rail" aria-hidden="true" />
+                <span className="timeline__marker timeline__marker--thinking" aria-hidden="true">
+                  <ThinkingSpinner />
+                </span>
+                <ThinkingLabel elapsed={elapsed} />
+              </li>
+            )}
+          </ol>
+        )}
+
+        {turn.status !== "running" && (
+          <TurnReceipt turn={turn} elapsed={elapsed} />
+        )}
+      </div>
+    </article>
+  );
+}
+
+function TimelineItem({ ev, index }: { ev: SessionEvent; index: number }) {
+  const pres = presentEvent(ev);
+  if (ev.kind === "steer") {
+    return (
+      <li className="timeline__item timeline__item--steer" style={{ "--i": index } as CSSProperties}>
+        <div className="steerRow">
+          <span className="steerRow__tag">You steered</span>
+          <span className="steerRow__text">{ev.text || pres.detail}</span>
+        </div>
+      </li>
+    );
+  }
+  return (
+    <li
+      className={`timeline__item tone-${pres.tone}`}
+      style={{ "--i": Math.min(index, 8) } as CSSProperties}
+    >
+      <span className="timeline__rail" aria-hidden="true" />
+      <span className="timeline__marker" aria-hidden="true">
+        <ActionGlyph name={pres.glyph} size={15} />
+      </span>
+      <div className="timeline__body">
+        <div className="timeline__head">
+          <span className="timeline__label">{pres.label}</span>
+          {pres.meta && <span className="timeline__meta">{pres.meta}</span>}
+          <time className="timeline__time" dateTime={new Date(ev.ts * 1000).toISOString()}>
+            {formatTime(ev.ts)}
+          </time>
+        </div>
+        {pres.detail && <code className="timeline__detail">{pres.detail}</code>}
+      </div>
+    </li>
+  );
+}
+
+function ThinkingSpinner() {
+  return (
+    <span className="thinkSpin">
+      <span />
+      <span />
+    </span>
+  );
+}
+
+function ThinkingLabel({ elapsed }: { elapsed: number }) {
+  const [phase, setPhase] = useState(0);
+  useEffect(() => {
+    const id = window.setInterval(() => {
+      setPhase((p) => (p + 1) % THINK_PHRASES.length);
+    }, 2400);
+    return () => window.clearInterval(id);
+  }, []);
+  return (
+    <div className="thinkingLabel">
+      <span className="shimmer" key={phase}>
+        {THINK_PHRASES[phase]}
+      </span>
+      <span className="thinkingLabel__ellipsis" aria-hidden="true">
+        <i /><i /><i />
+      </span>
+      <span className="thinkingLabel__time">{formatElapsed(elapsed)}</span>
+    </div>
+  );
+}
+
+function TurnReceipt({ turn, elapsed }: { turn: Turn; elapsed: number }) {
+  let tone: Tone = "done";
+  let icon = <CheckIcon size={15} />;
+  if (turn.status === "stopped") {
+    tone = "paused";
+    icon = <PauseIcon size={15} />;
+  } else if (turn.status === "error") {
+    tone = "danger";
+    icon = <AlertIcon size={15} />;
+  }
+  const summary = turn.summary || (turn.status === "error" ? turn.error || "Something went wrong." : "Finished.");
+  const actions =
+    turn.status === "running"
+      ? turn.events.filter((e) => ["executed", "overlay", "speak"].includes(e.kind)).length
+      : turn.executed.length;
+  return (
+    <div className={`receipt tone-${tone}`}>
+      <span className="receipt__icon" aria-hidden="true">{icon}</span>
+      <span className="receipt__text">{summary}</span>
+      <span className="receipt__sep" aria-hidden="true">·</span>
+      <span className="receipt__meta">
+        {actions} {actions === 1 ? "action" : "actions"} in {formatElapsed(elapsed)}
+      </span>
+    </div>
+  );
+}
