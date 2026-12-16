@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { getSnapshot, postConfirm, postMode, postQuit, postRun, postSpeed, postSteer, postStop } from "../api";
+import { ApiError, getSnapshot, postConfirm, postMode, postQuit, postRun, postSpeed, postSteer, postStop } from "../api";
 import type { ConfirmRequest, SessionEvent, SessionState, Snapshot, Turn } from "../types";
 
 const EMPTY_STATE: SessionState = {
@@ -43,11 +43,33 @@ export function useSkydive(): SkydiveApi {
   const [loaded, setLoaded] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const speedTimer = useRef<number | null>(null);
+  const aliveRef = useRef(true);
+  const modeAppliedRef = useRef<string>(EMPTY_STATE.mode);
+  const modeTargetRef = useRef<string>(EMPTY_STATE.mode);
+  const modeInFlightRef = useRef(false);
+  const modePromiseRef = useRef<Promise<void> | null>(null);
 
   const applySnapshot = useCallback((snap: Snapshot) => {
     if (snap && Array.isArray(snap.turns)) setTurns(snap.turns);
-    if (snap?.state) setState(snap.state);
+    if (snap?.state) {
+      setState(snap.state);
+      if (typeof snap.state.mode === "string") {
+        modeAppliedRef.current = snap.state.mode;
+        if (!modeInFlightRef.current) modeTargetRef.current = snap.state.mode;
+      }
+    }
     if ("pendingConfirm" in snap) setPendingConfirm(snap.pendingConfirm ?? null);
+  }, []);
+
+  useEffect(() => {
+    aliveRef.current = true;
+    return () => {
+      aliveRef.current = false;
+      if (speedTimer.current !== null) {
+        window.clearTimeout(speedTimer.current);
+        speedTimer.current = null;
+      }
+    };
   }, []);
 
   useEffect(() => {
@@ -95,7 +117,13 @@ export function useSkydive(): SkydiveApi {
       } else if (kind === "turn_finished") {
         applySnapshot(payload.snapshot);
       } else if (kind === "state") {
-        if (payload.state) setState(payload.state);
+        if (payload.state) {
+          setState(payload.state);
+          if (typeof payload.state.mode === "string") {
+            modeAppliedRef.current = payload.state.mode;
+            if (!modeInFlightRef.current) modeTargetRef.current = payload.state.mode;
+          }
+        }
       } else if (kind === "confirm_request") {
         setPendingConfirm(payload.request ?? null);
       } else if (kind === "confirm_resolved") {
@@ -118,6 +146,8 @@ export function useSkydive(): SkydiveApi {
     return () => {
       cancelled = true;
       for (const [t, fn] of listeners) source.removeEventListener(t, fn as EventListener);
+      source.onopen = null;
+      source.onerror = null;
       source.close();
     };
   }, [applySnapshot]);
@@ -160,24 +190,58 @@ export function useSkydive(): SkydiveApi {
 
   const setSpeed = useCallback(async (value: number) => {
     setState((s) => ({ ...s, speed: value }));
-    if (speedTimer.current) window.clearTimeout(speedTimer.current);
+    if (speedTimer.current !== null) window.clearTimeout(speedTimer.current);
     speedTimer.current = window.setTimeout(() => {
+      speedTimer.current = null;
       postSpeed(value)
-        .then(() => setError(null))
-        .catch((err) => setError(err instanceof Error ? err.message : String(err)));
+        .then(() => {
+          if (aliveRef.current) setError(null);
+        })
+        .catch((err) => {
+          if (aliveRef.current) setError(err instanceof Error ? err.message : String(err));
+        });
     }, 120);
   }, []);
 
-  const setMode = useCallback(async (mode: string) => {
-    if (mode === state.mode) return;
-    try {
-      setError(null);
-      await postMode(mode);
-      setState((s) => ({ ...s, mode }));
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+  const setMode = useCallback((mode: string): Promise<void> => {
+    if (modeInFlightRef.current) {
+      modeTargetRef.current = mode;
+      return modePromiseRef.current ?? Promise.resolve();
     }
-  }, [state.mode]);
+    if (mode === modeAppliedRef.current) return Promise.resolve();
+    modeTargetRef.current = mode;
+    modeInFlightRef.current = true;
+    const run = (async () => {
+      try {
+        while (modeTargetRef.current !== modeAppliedRef.current) {
+          const target = modeTargetRef.current;
+          try {
+            setError(null);
+            const res = await postMode(target);
+            const applied = typeof res?.mode === "string" ? res.mode : target;
+            modeAppliedRef.current = applied;
+            if (target === modeTargetRef.current) {
+              modeTargetRef.current = applied;
+              if (aliveRef.current) setState((s) => ({ ...s, mode: applied }));
+            }
+          } catch (err) {
+            if (aliveRef.current) {
+              setError(err instanceof Error ? err.message : String(err));
+            }
+            if (modeTargetRef.current === target) {
+              modeTargetRef.current = modeAppliedRef.current;
+              break;
+            }
+          }
+        }
+      } finally {
+        modeInFlightRef.current = false;
+        modePromiseRef.current = null;
+      }
+    })();
+    modePromiseRef.current = run;
+    return run;
+  }, []);
 
   const decideConfirm = useCallback(async (requestId: string, approve: boolean) => {
     try {
@@ -185,7 +249,18 @@ export function useSkydive(): SkydiveApi {
       await postConfirm(requestId, approve);
       setPendingConfirm((prev) => (prev && prev.id === requestId ? null : prev));
     } catch (err) {
+      // Server-side timeout can resolve the request just before the browser
+      // countdown hits 0. That 409 is benign: SSE confirm_resolved clears the
+      // card, so don't surface an error banner.
+      if (
+        err instanceof ApiError &&
+        err.status === 409 &&
+        /no approval is pending/i.test(err.message)
+      ) {
+        return;
+      }
       setError(err instanceof Error ? err.message : String(err));
+      throw err;
     }
   }, []);
 
@@ -217,6 +292,26 @@ export function useSkydive(): SkydiveApi {
   };
 }
 
+function stableSerialize(value: unknown): string {
+  if (value === null || typeof value !== "object") {
+    return JSON.stringify(value) ?? String(value);
+  }
+  if (Array.isArray(value)) {
+    return `[${value.map(stableSerialize).join(",")}]`;
+  }
+  const obj = value as Record<string, unknown>;
+  const keys = Object.keys(obj).sort();
+  return `{${keys
+    .map((key) => `${JSON.stringify(key)}:${stableSerialize(obj[key])}`)
+    .join(",")}}`;
+}
+
 function sameEvent(a: SessionEvent, b: SessionEvent): boolean {
-  return a.kind === b.kind && a.ts === b.ts && a.action === b.action && a.text === b.text;
+  return (
+    a.kind === b.kind &&
+    a.ts === b.ts &&
+    a.action === b.action &&
+    a.text === b.text &&
+    stableSerialize(a.args ?? null) === stableSerialize(b.args ?? null)
+  );
 }
