@@ -111,6 +111,15 @@ class TestOverlay(unittest.TestCase):
                 os.environ["DISPLAY"] = saved
 
 
+class TestTkOverlayGeometry(unittest.TestCase):
+    def test_screen_geometry_covers_full_display_at_origin(self):
+        # F5 position parity: the Tk canvas must span the whole screen
+        # at (0,0) so annotate(x, y) lands on the target element.
+        from openskydive.overlay import screen_geometry
+        self.assertEqual(screen_geometry(1920, 1080), "1920x1080+0+0")
+        self.assertEqual(screen_geometry(800, 600), "800x600+0+0")
+
+
 class TestVoice(unittest.TestCase):
     def test_null_backends_degrade_safely(self):
         self.assertIsNone(NullSpeechInput().transcribe())
