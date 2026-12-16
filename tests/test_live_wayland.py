@@ -734,5 +734,30 @@ class TestLiveLayerShellStyle(unittest.TestCase):
             overlay.close()
 
 
+    def test_layer_shell_annotate_visible_in_grim_capture(self):
+        import tempfile
+        from openskydive.overlay import LayerShellOverlay
+
+        overlay = LayerShellOverlay()
+        try:
+            with tempfile.TemporaryDirectory() as d:
+                before = os.path.join(d, "before.png")
+                after = os.path.join(d, "after.png")
+                overlay.show_text("annotate proof")
+                overlay.pump()
+                time.sleep(0.5)
+                overlay.pump()
+                subprocess.run(["grim", before], check=True, timeout=30)
+                overlay.annotate(100, 60, 30, "here")
+                overlay.pump()
+                time.sleep(0.5)
+                overlay.pump()
+                subprocess.run(["grim", after], check=True, timeout=30)
+                self.assertNotEqual(open(before, "rb").read(),
+                                    open(after, "rb").read())
+        finally:
+            overlay.close()
+
+
 if __name__ == "__main__":
     unittest.main()
