@@ -1,0 +1,9 @@
+[Plugin]
+Loader=python3
+Module=openskydivepanel
+IAge=3
+Name=OpenSkydive Panel
+Description=Embed the OpenSkydive Tk control panel in the xed side panel via Gtk.Socket (spawns scripts/xed_panel_tk.py)
+Icon=utilities-terminal
+Authors=OpenSkydive contributors
+Copyright=OpenSkydive contributors
