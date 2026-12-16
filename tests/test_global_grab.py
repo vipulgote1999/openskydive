@@ -293,5 +293,164 @@ class TestListenWatcher(unittest.TestCase):
                 os.environ["DISPLAY"] = saved
 
 
+class TestGlobalGrabStatusAndTags(unittest.TestCase):
+    def test_status_functions_without_display(self):
+        import openskydive.globalkey as gk
+        saved = os.environ.pop("DISPLAY", None)
+        try:
+            self.assertFalse(gk.stop_monitor_available())
+            st = gk.stop_monitor_status()
+            self.assertFalse(st.available)
+            self.assertIn("DISPLAY", st.error)
+            w = gk.GlobalGrabWatcher(StubSession())
+            self.assertFalse(w.start_watching())
+            self.assertIn("DISPLAY", w.error)
+            self.assertEqual(w.last_error, w.error)
+            self.assertFalse(gk.stop_monitor_available())
+        finally:
+            if saved is not None:
+                os.environ["DISPLAY"] = saved
+
+    def test_handle_key_ignores_agent_tag_and_forwards_source(self):
+        from openskydive.stop import EVENT_TAG, STOP_REASON
+
+        class KwSession:
+            def __init__(self):
+                self.calls = []
+                self.stopped = False
+            def handle_key(self, key, source="", tag=0):
+                self.calls.append((key, source, tag))
+                return False
+            def stop(self):
+                self.stopped = True
+
+        s = KwSession()
+        w = GlobalGrabWatcher(s, source="x11-test")
+        self.assertFalse(w.handle_key("Escape", source="xtest",
+                                      tag=EVENT_TAG))
+        self.assertEqual(s.calls, [])
+        self.assertFalse(w.handle_key("Escape"))
+        self.assertEqual(s.calls[-1], ("Escape", "x11-test", 0))
+        self.assertTrue(w.handle_key("Escape", source="x11-test"))
+        self.assertTrue(s.stopped)
+        self.assertEqual(w.reason, STOP_REASON)
+        self.assertEqual(w.stop_source, "x11-test")
+        self.assertEqual(s.stop_reason, STOP_REASON)
+        self.assertEqual(s.stop_source, "x11-test")
+
+    @staticmethod
+    def _fake_x11(*, fail_masks=(), xinput2=1):
+        import types
+        state = types.SimpleNamespace(grabs=[], closed=False, handler=None)
+
+        def xinitthreads():
+            return 0
+        def xsetErrorHandler(h):
+            state.handler = h
+            return h
+        def xopendisplay(name):
+            return 123
+        def xdefaultrootwindow(dpy):
+            return 1
+        def xkeysymtokeycode(dpy, sym):
+            return 9
+        def xqueryextension(dpy, name, op, ev, err):
+            return xinput2
+        def xgrabkey(dpy, code, mask, root, owner, ptr, kb):
+            state.grabs.append(mask)
+        def xsync(dpy, discard):
+            last = state.grabs[-1] if state.grabs else None
+            if last in fail_masks and state.handler is not None:
+                state.handler(None, None)
+        def xungrabkey(*a):
+            return None
+        def xclosedisplay(dpy):
+            state.closed = True
+
+        fake = types.SimpleNamespace(
+            state=state,
+            XInitThreads=xinitthreads,
+            XSetErrorHandler=xsetErrorHandler,
+            XOpenDisplay=xopendisplay,
+            XDefaultRootWindow=xdefaultrootwindow,
+            XKeysymToKeycode=xkeysymtokeycode,
+            XQueryExtension=xqueryextension,
+            XGrabKey=xgrabkey,
+            XSync=xsync,
+            XUngrabKey=xungrabkey,
+            XCloseDisplay=xclosedisplay,
+        )
+        # expose convenience properties used by tests
+        fake.grabs = state.grabs
+        fake.closed = state.closed
+        return fake
+
+    def test_grab_failure_reported_when_all_masks_fail(self):
+        from unittest.mock import patch
+        import openskydive.globalkey as gk
+        fake = self._fake_x11(fail_masks={0, 2, 16, 18})
+        saved = os.environ.get("DISPLAY")
+        os.environ["DISPLAY"] = ":99"
+        try:
+            with patch.object(gk.ctypes, "CDLL", return_value=fake), \
+                 patch.object(gk.GlobalGrabWatcher, "start", lambda self: None):
+                w = gk.GlobalGrabWatcher(StubSession())
+                self.assertFalse(w.start_watching())
+                self.assertFalse(w.grab_ok)
+                self.assertIn("XGrabKey failed", w.error)
+                self.assertEqual(w.last_error, w.error)
+                self.assertEqual(w.grab_failed_masks, (0, 2, 16, 18))
+                self.assertTrue(fake.state.closed)
+        finally:
+            if saved is None:
+                os.environ.pop("DISPLAY", None)
+            else:
+                os.environ["DISPLAY"] = saved
+
+    def test_partial_grab_failure_warns_and_plain_grab_runs(self):
+        from unittest.mock import patch
+        import openskydive.globalkey as gk
+        fake = self._fake_x11(fail_masks={18})
+        saved = os.environ.get("DISPLAY")
+        os.environ["DISPLAY"] = ":99"
+        try:
+            with patch.object(gk.ctypes, "CDLL", return_value=fake), \
+                 patch.object(gk.GlobalGrabWatcher, "start", lambda self: None):
+                w = gk.GlobalGrabWatcher(StubSession())
+                self.assertTrue(w.start_watching())
+                self.assertTrue(w.grab_ok)
+                self.assertIsNone(w.error)
+                self.assertIn("modifier mask", w.warning)
+                self.assertEqual(w.grab_failed_masks, (18,))
+                self.assertEqual(w._grabbed_masks, (0, 2, 16))
+                self.assertEqual(fake.grabs, [0, 2, 16, 18])
+        finally:
+            if saved is None:
+                os.environ.pop("DISPLAY", None)
+            else:
+                os.environ["DISPLAY"] = saved
+
+    def test_missing_xinput2_surfaces_warning(self):
+        from unittest.mock import patch
+        import openskydive.globalkey as gk
+        fake = self._fake_x11(xinput2=0)
+        saved = os.environ.get("DISPLAY")
+        os.environ["DISPLAY"] = ":99"
+        try:
+            with patch.object(gk.ctypes, "CDLL", return_value=fake), \
+                 patch.object(gk.GlobalGrabWatcher, "start", lambda self: None):
+                w = gk.GlobalGrabWatcher(StubSession())
+                self.assertTrue(w.start_watching())
+                self.assertIs(w.xinput2_available, False)
+                self.assertTrue(w.warning)
+                self.assertIn("XInput2", w.warning)
+                self.assertTrue(w.warnings)
+        finally:
+            if saved is None:
+                os.environ.pop("DISPLAY", None)
+            else:
+                os.environ["DISPLAY"] = saved
+
+
 if __name__ == "__main__":
     unittest.main()
