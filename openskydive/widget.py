@@ -20,7 +20,9 @@ Geometry constants (design):
   advanced by tick() (sinusoidal bounce, phase offset per bar).
   Idle: bars collapse to 2px stubs with a calm green dot.
   Busy/listening: amber dot (pulsing radius) + bouncing bars;
-  listening level scales the bounce amplitude. Error text: red dot.
+  listening level scales the bounce amplitude (floored at
+  LISTEN_LEVEL_FLOOR so a persistent level of 0.0 still animates).
+  Error text: red dot.
 
 Everything is canvas-drawn (no raster assets needed). Tk is imported
 lazily (or injected via `tk=`) so headless imports/tests never
@@ -39,6 +41,10 @@ BAR_WIDTH = 4
 BAR_GAP = 3
 BAR_MAX_H = 16
 CHAR_W_EST = 7
+# Persistent-listening idle floor: with level 0.0 (between audio
+# steps) the bars still bounce at this effective level instead of
+# collapsing, so the pill reads as alive-but-quiet.
+LISTEN_LEVEL_FLOOR = 0.15
 
 _BG = "#111827"
 _EDGE = "#2B3A55"
@@ -89,7 +95,7 @@ def bar_heights(phase: int, *, busy: bool = False, level=None,
     a sinusoidal bounce (per-bar phase offset) while busy, scaled
     down by the listening level when listening."""
     if level is not None:
-        amp = 0.3 + 0.7 * _clamp_level(level)
+        amp = 0.3 + 0.7 * max(_clamp_level(level), LISTEN_LEVEL_FLOOR)
     elif busy:
         amp = 1.0
     else:

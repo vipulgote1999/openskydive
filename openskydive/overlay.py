@@ -1214,15 +1214,26 @@ class TkOverlay:
         (falling back to the caption, then "Ready"); `busy=None`
         derives from the show_text/annotate pulse window
         (_widget_busy_until). The listening level always mirrors
-        self.listening_level."""
+        self.listening_level.
+
+        While a listening level is present the widget is pinned to
+        "Listening"/busy: the ~2s busy-pulse expiry applies only
+        when NOT listening, so show_text/annotate pulses (and pump
+        ticks after they lapse) can never expire or rename the
+        listening pill. Only set_listening(None) releases it (back
+        to the caption/pulse state)."""
         widget = getattr(self, "_widget", None)
         if widget is None:
             return
-        if text is None:
-            text = getattr(widget, "text", "") or self._last_text or "Ready"
-        if busy is None:
-            busy = time.monotonic() < getattr(
-                self, "_widget_busy_until", 0.0)
+        if self.listening_level is not None:
+            text = "Listening"
+            busy = True
+        else:
+            if text is None:
+                text = getattr(widget, "text", "") or self._last_text or "Ready"
+            if busy is None:
+                busy = time.monotonic() < getattr(
+                    self, "_widget_busy_until", 0.0)
         try:
             widget.set_status(text, busy=bool(busy),
                               level=self.listening_level)
@@ -1302,6 +1313,9 @@ class TkOverlay:
         self._update_shape()
 
     def clear_annotations(self) -> None:
+        """Drop annotation circles only — the listening pill and
+        the floating widget's listening state are untouched (pump()
+        re-syncs them while a level is present)."""
         self.canvas.delete(ANNOTATE_TAG)
         self.pump()
         self._update_shape()
@@ -1332,7 +1346,10 @@ class TkOverlay:
                 tags=LISTEN_TAG, font=("TkDefaultFont", self._font_size))
             for i in range(5):
                 variation = 0.85 + 0.07 * ((i * 2 + 1) % 3)
-                bar_h = max(2, int(round(20 * lvl * variation)))
+                # Idle floor (~0.15): a persistent level of 0.0
+                # (between audio steps) still draws visible bars.
+                bar_h = max(2, int(round(
+                    20 * max(lvl, 0.15) * variation)))
                 bar_h = min(bar_h, pill_h - 12)
                 bx = x1 + 100 + i * 12
                 self.canvas.create_rectangle(
