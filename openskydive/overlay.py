@@ -341,6 +341,104 @@ def _ft_glyph_fractions(ch: str):
         return None
 
 
+_FT_OUTLINE_CACHE: dict = {}
+
+
+def _ft_glyph_row_intervals(ch: str):
+    """True glyph outline as horizontal ink intervals per bitmap row,
+    from a FreeType-rendered glyph: list of
+    (top_frac_of_ascent, x0_frac_of_advance, x1_frac, height_frac),
+    topmost row first. [] for inkless glyphs (space), None when
+    FreeType/a font is unavailable."""
+    if ch in _FT_OUTLINE_CACHE:
+        return _FT_OUTLINE_CACHE[ch]
+    result = None
+    ctx = _ft_context()
+    if ctx is not None and ch:
+        ft, face, FTFaceRec, ctypes = ctx
+        try:
+            if ft.FT_Load_Char(face, ord(ch), 0) == 0:
+                frec = ctypes.cast(face, ctypes.POINTER(FTFaceRec)).contents
+                ft.FT_Render_Glyph.argtypes = [ctypes.c_void_p, ctypes.c_int]
+                ft.FT_Render_Glyph.restype = ctypes.c_int
+                if ft.FT_Render_Glyph(frec.glyph, 0) == 0:
+                    slot = frec.glyph.contents
+                    bmp = slot.bitmap
+                    adv = slot.metrics.horiAdvance / 64.0
+                    ascent_px = frec.ascender * 100.0 / frec.units_per_EM
+                    intervals = []
+                    if adv > 0 and ascent_px > 0 and bmp.width and bmp.rows:
+                        stride = abs(bmp.pitch)
+                        for r in range(bmp.rows):
+                            base = ((bmp.rows - 1 - r) * stride
+                                    if bmp.pitch < 0 else r * stride)
+                            top_frac = (slot.bitmap_top - r) / ascent_px
+                            x = 0
+                            while x < bmp.width:
+                                if bmp.buffer[base + x] == 0:
+                                    x += 1
+                                    continue
+                                x0 = x
+                                while x < bmp.width and bmp.buffer[base + x]:
+                                    x += 1
+                                intervals.append((top_frac, x0 / adv,
+                                                  x / adv, 1.0 / ascent_px))
+                    result = intervals
+        except Exception:
+            result = None
+    _FT_OUTLINE_CACHE[ch] = result
+    return result
+
+
+def _row_intervals_to_rects(intervals, pen_x: float, baseline: float,
+                            cell_w: float, ascent: float, pad: int = 1
+                            ) -> list[tuple[int, int, int, int]]:
+    """Map outline row intervals onto a Tk cell and merge vertically
+    contiguous rows with identical x-ranges into single rects."""
+    if not intervals:
+        return []
+    import math
+    # topmost first (largest top fraction), rounded fraction keys;
+    # merged entries are (top, x0, x1, bottom) in fraction space.
+    runs = sorted(intervals, key=lambda t: (-t[0], t[1]))
+    merged = []
+    for (top, fx0, fx1, h) in runs:
+        fx0, fx1 = round(fx0, 4), round(fx1, 4)
+        if (merged and merged[-1][1] == fx0 and merged[-1][2] == fx1
+                and abs(merged[-1][3] - top) < 1e-6):
+            t0, x0, x1, _b = merged[-1]
+            merged[-1] = (t0, x0, x1, top - h)
+        else:
+            merged.append((top, fx0, fx1, top - h))
+    rects = []
+    for (top, fx0, fx1, bottom) in merged:
+        rx0 = int(math.floor(pen_x + fx0 * cell_w)) - pad
+        rx1 = int(math.ceil(pen_x + fx1 * cell_w)) + pad
+        ry0 = int(math.floor(baseline - top * ascent)) - pad
+        ry1 = int(math.ceil(baseline - bottom * ascent)) + pad
+        if rx1 > rx0 and ry1 > ry0:
+            rects.append((rx0, ry0, rx1 - rx0, ry1 - ry0))
+    return rects
+
+
+def _ink_rects_for_char(cell_bb, ch, pen_x, cell_w, ascent, descent):
+    """Best ink rects for one glyph cell: true outline intervals if
+    available, else FreeType fractions, else Tk-metrics heuristic."""
+    intervals = _ft_glyph_row_intervals(ch)
+    if intervals:
+        baseline = cell_bb[1] + ascent
+        return _row_intervals_to_rects(intervals, pen_x, baseline,
+                                       cell_w, ascent)
+    fr = _ft_glyph_fractions(ch)
+    if fr:
+        ink = _ink_rect_from_fractions(cell_bb, fr, ascent, descent)
+        if ink:
+            return [(ink[0], ink[1], ink[2] - ink[0], ink[3] - ink[1])]
+        return []
+    ink = _glyph_ink_rect(cell_bb, ch, ascent, descent)
+    return [(ink[0], ink[1], ink[2] - ink[0], ink[3] - ink[1])] if ink else []
+
+
 def _ink_rect_from_fractions(bb, fr, ascent: int, descent: int, pad: int = 1):
     """Map FreeType ink fractions onto a Tk cell bbox (probed:
     bbox = [pen-1, pen+advance+1] x [top, top+ascent+descent])."""
@@ -967,40 +1065,17 @@ class TkOverlay:
                         if bb:
                             widths = [self._tk_font.measure(ch) for ch in txt]
                             for ch, cell in _char_cells(bb, txt, widths):
-                                ink = None
-                                fr = _ft_glyph_fractions(ch)
-                                if fr:
-                                    ink = _ink_rect_from_fractions(
-                                        cell, fr, self._glyph_ascent,
-                                        self._glyph_descent)
-                                if ink is None:
-                                    ink = _glyph_ink_rect(
-                                        cell, ch, self._glyph_ascent,
-                                        self._glyph_descent)
-                                if ink:
-                                    rects.append((ink[0], ink[1],
-                                                  ink[2] - ink[0],
-                                                  ink[3] - ink[1]))
+                                rects.extend(_ink_rects_for_char(
+                                    cell, ch, cell[0], cell[2] - cell[0],
+                                    self._glyph_ascent, self._glyph_descent))
                             continue
                     if len(txt) == 1:
                         bb = self.canvas.bbox(item)
                         if bb:
-                            # True FreeType ink fractions first; the
-                            # Tk-metrics heuristic is the fallback.
-                            ink = None
-                            fr = _ft_glyph_fractions(txt)
-                            if fr:
-                                ink = _ink_rect_from_fractions(
-                                    bb, fr, self._glyph_ascent,
-                                    self._glyph_descent)
-                            if ink is None:
-                                ink = _glyph_ink_rect(
-                                    bb, txt, self._glyph_ascent,
-                                    self._glyph_descent)
-                            if ink:
-                                rects.append((ink[0], ink[1],
-                                              ink[2] - ink[0], ink[3] - ink[1]))
-                                continue
+                            rects.extend(_ink_rects_for_char(
+                                bb, txt, bb[0] + 1, max(1, bb[2] - bb[0] - 2),
+                                self._glyph_ascent, self._glyph_descent))
+                            continue
             except Exception:
                 pass
             bb = self.canvas.bbox(item)
