@@ -93,32 +93,38 @@ class TestListenToggleStateMachine(unittest.TestCase):
     def test_toggle_press_on_release_noop_press_off(self):
         from openskydive.globalkey import ListenToggleStateMachine
 
+        now = [0.0]
         s = ListenStubSession()
-        m = ListenToggleStateMachine(s, mode="toggle")
+        m = ListenToggleStateMachine(s, mode="toggle",
+                                     clock=lambda: now[0])
         self.assertTrue(m.on_press())
         self.assertTrue(s.listening_active)
         self.assertEqual(s.starts, 1)
         # Release alone must not toggle back off.
         self.assertTrue(m.on_release())
         self.assertTrue(s.listening_active)
+        now[0] += 1.0  # past repeat grace: this press is a real tap
         self.assertFalse(m.on_press())
         self.assertFalse(s.listening_active)
         self.assertEqual(s.stops, 1)
         m.on_release()
+        now[0] += 1.0
         self.assertTrue(m.on_press())
         self.assertTrue(s.listening_active)
 
     def test_toggle_repeat_press_ignored_while_down(self):
         from openskydive.globalkey import ListenToggleStateMachine
 
+        now = [0.0]
         s = ListenStubSession()
-        m = ListenToggleStateMachine(s)  # toggle is the default mode
+        m = ListenToggleStateMachine(s, clock=lambda: now[0])
         m.on_press()
         m.on_press()  # auto-repeat: still held, must not flip off
         m.on_press()
         self.assertTrue(s.listening_active)
         self.assertEqual((s.starts, s.stops), (1, 0))
         m.on_release()
+        now[0] += 1.0
         m.on_press()
         self.assertFalse(s.listening_active)
 
@@ -135,8 +141,10 @@ class TestListenToggleStateMachine(unittest.TestCase):
     def test_ptt_press_on_release_off_repeat_ignored(self):
         from openskydive.globalkey import ListenToggleStateMachine
 
+        now = [0.0]
         s = ListenStubSession()
-        m = ListenToggleStateMachine(s, mode="ptt")
+        m = ListenToggleStateMachine(s, mode="ptt",
+                                     clock=lambda: now[0])
         # Stray release with no press is ignored.
         self.assertFalse(m.on_release())
         self.assertEqual((s.starts, s.stops), (0, 0))
@@ -145,11 +153,63 @@ class TestListenToggleStateMachine(unittest.TestCase):
         m.on_press()
         self.assertTrue(s.listening_active)
         self.assertEqual((s.starts, s.stops), (1, 0))
-        self.assertFalse(m.on_release())
+        m.on_release()  # deferred stop (repeat grace)
+        now[0] += 1.0
+        self.assertFalse(m.tick())
         self.assertFalse(s.listening_active)
         # Second stray release does not stop again.
         self.assertFalse(m.on_release())
         self.assertEqual(s.stops, 1)
+
+    def test_ptt_autorepeat_pair_does_not_flicker(self):
+        # X auto-repeat emits release+press pairs while held (live
+        # :0 bug: listening toggled ~1x/s). A press inside the
+        # repeat grace after a release must be treated as the same
+        # hold; the stop only applies once grace expires via tick().
+        from openskydive.globalkey import ListenToggleStateMachine
+
+        now = [100.0]
+        s = ListenStubSession()
+        m = ListenToggleStateMachine(s, mode="ptt",
+                                     clock=lambda: now[0])
+        self.assertTrue(m.on_press())
+        now[0] += 1.0          # held ~1s, auto-repeat fires
+        m.on_release()         # synthetic release of the repeat pair
+        self.assertTrue(s.listening_active)   # deferred, not stopped
+        now[0] += 0.01
+        m.on_press()           # synthetic repeat press within grace
+        now[0] += 1.0
+        m.tick()               # grace was cancelled by the press
+        self.assertTrue(s.listening_active)
+        self.assertEqual(s.stops, 0)
+        m.on_release()         # real release
+        now[0] += 0.1
+        m.tick()               # still within grace
+        self.assertTrue(s.listening_active)
+        now[0] += 0.3
+        m.tick()               # grace expired -> stop applies
+        self.assertFalse(s.listening_active)
+        self.assertEqual(s.stops, 1)
+
+    def test_toggle_autorepeat_pair_does_not_flip(self):
+        from openskydive.globalkey import ListenToggleStateMachine
+
+        now = [200.0]
+        s = ListenStubSession()
+        m = ListenToggleStateMachine(s, mode="toggle",
+                                     clock=lambda: now[0])
+        m.on_press()
+        now[0] += 1.0
+        m.on_release()         # auto-repeat pair…
+        now[0] += 0.01
+        m.on_press()           # …must not flip toggle back off
+        self.assertTrue(s.listening_active)
+        self.assertEqual((s.starts, s.stops), (1, 0))
+        now[0] += 1.0
+        m.on_release()
+        now[0] += 0.5          # past grace: a real new tap
+        m.on_press()
+        self.assertFalse(s.listening_active)
 
     def test_bad_mode_rejected(self):
         from openskydive.globalkey import ListenToggleStateMachine
@@ -161,11 +221,14 @@ class TestListenToggleStateMachine(unittest.TestCase):
         from openskydive.globalkey import ListenToggleStateMachine
 
         calls = []
+        now = [0.0]
         m = ListenToggleStateMachine(
-            mode="ptt",
+            mode="ptt", clock=lambda: now[0],
             on_start=lambda: calls.append("on"),
             on_stop=lambda: calls.append("off"))
         m.on_press(); m.on_press(); m.on_release()
+        now[0] += 1.0
+        m.tick()
         self.assertEqual(calls, ["on", "off"])
         self.assertFalse(m.active)
 
@@ -183,8 +246,10 @@ class TestListenWatcher(unittest.TestCase):
             GlobalGrabWatcher, ListenToggleStateMachine,
         )
 
+        now = [0.0]
         s = ListenStubSession()
-        m = ListenToggleStateMachine(s, mode="ptt")
+        m = ListenToggleStateMachine(s, mode="ptt",
+                                     clock=lambda: now[0])
         w = GlobalGrabWatcher(
             s, keysym=LISTEN_KEYSYM, modifiers=LISTEN_MODIFIERS,
             on_press=m.on_press, on_release=m.on_release,
@@ -193,6 +258,8 @@ class TestListenWatcher(unittest.TestCase):
         w._on_press()
         self.assertTrue(s.listening_active)
         w._on_release()
+        now[0] += 1.0
+        m.tick()  # deferred PTT stop after repeat grace
         self.assertFalse(s.listening_active)
         # Existing Escape/toggle watchers keep the proven Sync grab.
         self.assertEqual(GlobalGrabWatcher(s).grab_mode, 1)
