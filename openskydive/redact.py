@@ -8,11 +8,12 @@ coordinates readable.
 """
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 import os
 import re
 
 MARK = "[redacted]"
+SECURE_WINDOW = "[secure window]"
 
 # Provider-related env vars that commonly hold credentials.  All of them also
 # match one of the secret suffixes below, but listing them is explicit and
@@ -31,6 +32,27 @@ _MIN_SECRET_LEN = 8  # shorter values are ordinary words, not keys
 MAX_SCAN = 64 * 1024  # only inspect this much text; errors are cut short anyway
 
 _remembered_envs: set[str] = set()
+
+# Conservative whole-word matches for window titles that commonly belong to
+# password prompts / authentication / credential dialogs.  Word boundaries
+# keep ordinary words such as "passenger", "secretary" or "logging" safe.
+_SENSITIVE_TITLE_RE = re.compile(
+    r"(?<![a-z0-9])"
+    r"(?:"
+    r"pass[ -]*(?:word|code|phrase)s?"
+    r"|passwd"
+    r"|sign[ -]+in"
+    r"|signin"
+    r"|log[ -]+in"
+    r"|login"
+    r"|logon"
+    r"|authenticat(?:e|ion|ing)"
+    r"|credentials?"
+    r"|secrets?"
+    r")"
+    r"(?![a-z0-9])",
+    re.I,
+)
 
 # A URL token runs to whitespace.  URLs are handled with linear string ops
 # below instead of a backtracking regex such as ``://\S*@``.
@@ -179,3 +201,49 @@ def redact(text: str, extra: Iterable[str] = ()) -> str:
     for pattern, replacement in _PATTERNS:
         text = pattern.sub(replacement, text)
     return text
+
+
+def is_sensitive_window_title(title: str) -> bool:
+    """Conservatively detect window titles likely showing a secure prompt.
+
+    Matches whole words/phrases such as password, passcode, passphrase,
+    sign in / sign-in, log in / login, authentication, credential and secret.
+    Ordinary words that merely contain those substrings ("passenger",
+    "secretary", "logging") are not matched.
+    """
+    if not isinstance(title, str) or not title.strip():
+        return False
+    return bool(_SENSITIVE_TITLE_RE.search(title))
+
+
+def _redact_window_value(value, extra: Iterable[str] = ()):
+    if isinstance(value, str):
+        if is_sensitive_window_title(value):
+            return SECURE_WINDOW
+        return redact(value, extra=extra)
+    if isinstance(value, Mapping):
+        return {_redact_window_value(k, extra): _redact_window_value(v, extra)
+                for k, v in value.items()}
+    if isinstance(value, list):
+        return [_redact_window_value(item, extra) for item in value]
+    if isinstance(value, tuple):
+        return tuple(_redact_window_value(item, extra) for item in value)
+    if isinstance(value, set):
+        return {_redact_window_value(item, extra) for item in value}
+    return redact(value, extra=extra) if isinstance(value, str) else value
+
+
+def redact_window_context(titles_or_mapping_or_str, extra: Iterable[str] = ()):
+    """Redact secrets in window-title context and mask secure window titles.
+
+    Accepts a single title/string, a mapping of window metadata/titles, or a
+    list/tuple of titles.  Strings are first scrubbed with :func:`redact`;
+    sensitive titles (password prompts, sign-in/login dialogs, credential or
+    secret windows) are replaced with :data:`SECURE_WINDOW`.
+
+    Note: OpenSkydive reads pixels, not an AT-SPI accessibility tree, so it
+    cannot inspect individual password fields' ``secure`` role the way
+    Freefall does.  Masking sensitive window titles is the analogous
+    client-side privacy guard for password/authentication surfaces.
+    """
+    return _redact_window_value(titles_or_mapping_or_str, extra)

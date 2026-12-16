@@ -6,8 +6,11 @@ from unittest.mock import patch
 from openskydive.redact import (
     MARK,
     MAX_SCAN,
+    SECURE_WINDOW,
     configured_secrets,
+    is_sensitive_window_title,
     redact,
+    redact_window_context,
     remember_env,
 )
 
@@ -163,6 +166,86 @@ class TestRedact(unittest.TestCase):
             self.assertEqual(redact([]), [])
             self.assertEqual(redact("long-secret-key", extra=("bad", None, 42)),
                              MARK)
+
+    def test_sensitive_window_title_detection_is_conservative(self):
+        sensitive = [
+            "Password",
+            "Enter password",
+            "passcode prompt",
+            "Passphrase",
+            "Change Password - Settings",
+            "Sign in",
+            "Sign In — Google",
+            "Sign-in",
+            "Log in to Slack",
+            "login",
+            "Log-In",
+            "Authentication Required",
+            "Authenticate",
+            "Credentials",
+            "Credential Manager",
+            "Secret",
+        ]
+        safe = [
+            "",
+            "Untitled Document",
+            "Passenger",
+            "Secretary - Notes",
+            "Logging in production",
+            "Catalog initial",
+            "Word",
+            "Sign",
+            "The passwordless future",
+            "github.com/org/repo",
+            None,
+            42,
+        ]
+        for title in sensitive:
+            self.assertTrue(is_sensitive_window_title(title), title)
+        for title in safe:
+            self.assertFalse(is_sensitive_window_title(title), title)
+
+    def test_window_context_masks_sensitive_and_redacts_secrets(self):
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(redact_window_context("Password"), SECURE_WINDOW)
+            self.assertEqual(redact_window_context("Sign in"), SECURE_WINDOW)
+            self.assertEqual(
+                redact_window_context("Leaked sk-proj-abcdefgh12345678"),
+                f"Leaked {MARK}",
+            )
+            ctx = {
+                "title": "Enter password",
+                "app": "Firefox",
+                "url": "https://user:pass@example.com/?token=abc123",
+                "nested": ["Log in", "Terminal - sk-proj-abcdefgh12345678"],
+                "count": 3,
+            }
+            out = redact_window_context(ctx)
+            self.assertEqual(out["title"], SECURE_WINDOW)
+            self.assertEqual(out["app"], "Firefox")
+            self.assertEqual(out["url"],
+                             f"https://{MARK}@example.com/?token={MARK}")
+            self.assertEqual(out["nested"],
+                             [SECURE_WINDOW, f"Terminal - {MARK}"])
+            self.assertEqual(out["count"], 3)
+            self.assertEqual(
+                redact_window_context(("Password", "Editor")),
+                (SECURE_WINDOW, "Editor"),
+            )
+            self.assertEqual(
+                redact_window_context("secret-value-12345",
+                                      extra=("secret-value-12345",)),
+                SECURE_WINDOW,
+            )
+            # Sensitive title text (even if it looks like a secret) is hidden.
+            self.assertEqual(
+                redact_window_context("Password sk-proj-abcdefgh12345678"),
+                SECURE_WINDOW,
+            )
+            # Existing redact semantics remain intact.
+            self.assertEqual(redact("https://h/?token=abc123"),
+                             f"https://h/?token={MARK}")
+            self.assertEqual(redact("plain text"), "plain text")
 
     def test_truncated_large_input_performance(self):
         with patch.dict(os.environ, {"OPENAI_API_KEY": "long-secret-key"}, clear=True):
