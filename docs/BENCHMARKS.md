@@ -1121,3 +1121,38 @@ words (phrase-dependent, sometimes exact) but spatial grounding
 from TTS audio is noisy at 3x3-grid resolution; real-voice accuracy
 unmeasured (needs the user speaking at the mic). No STT hop; audio
 rides in the same single d1 pass as the frame (~0.2-0.7 s/step).
+
+### Third-party host embedding: xed plugin (2026-12-16)
+
+Real third-party host: xed 3.8.9 (GTK editor) via a Peas Python
+plugin (`contrib/xed/`, installed to ~/.local/share/xed/plugins +
+dconf active-plugins). Plugin adds a Gtk.Socket side-panel item and
+embeds a Tk subprocess (`scripts/xed_panel_tk.py`) hosting
+ControlWindow (Frame mode) via XID handshake. Visible run on :0:
+panel embedded (screenshot xed-panel.png; default 200px sidebar
+clips the 540px panel — usable, Run reachable), Run clicked at its
+blue-button bbox (80,303), real mouse verified at (960,540) via
+xdotool getmouselocation. Gotcha: one-shot idle embed fires before
+socket realization — plugin polls page activation 500ms until the
+socket realizes.
+
+### Listening indicator + floating status widget (2026-12-16)
+
+Voice activity is now visible (previously invisible):
+- `voice.chunk_level`/`tapped_chunks`: per-chunk RMS tap; CLI
+  --voice-audio-stream drives it per chunk, --voice-stream pulses
+  0.6 per partial, --voice 0.3 during transcribe.
+- TkOverlay.set_listening draws a "Listening" pill + 5 level bars
+  bottom-right; session.listening_level lifecycle; GUI panel shows
+  amber "● Listening…" with finished-result precedence.
+- NEW FloatingStatusWidget (Skydive-style): borderless always-on-top
+  pill, top-center with TOP_PAD=14, width 200-380, status dot +
+  text + 5 bouncing bars (busy pulse / level-scaled), DRAGGABLE
+  (first drag stops recentering). Wired into standalone ControlWindow
+  (poll-driven) and TkOverlay (show_text busy pulse ~2s, listening
+  level); not created in embedded Frame mode (host owns placement).
+Visible verification (this turn): screenshot widget-visible.png —
+top-center "● Listening" + bars over maximized Chrome, caption and
+stop button coexisting. Note: the older bottom-right listening pill
+still draws alongside the widget (duplication polish pending).
+Suite: 356 tests OK (41 gated-live skips).
