@@ -645,6 +645,15 @@ the session loop: the sway-IPC backend path moves the foot
 window (sway tree rects change). `ml_risk` gains char 13-gram
 features with eight more seed phrases per class (88/class).
 
+## Loop 76 — NB scorer v14 (done, ongoing cycle)
+
+`ml_risk` gains char 14-gram features with eight more seed phrases
+per class (96/class). Session-level X11 drag was probed this loop:
+streamed titlebar drags do not engage this Termux openbox build
+(no Titlebar Move binding in its defaults; Alt+client drags do
+move windows) — backend drag semantics unchanged, recorded in
+BENCHMARKS.
+
 ## Permanently out of scope (unchanged)
 
 macOS/Windows, proprietary OpenAI code/models/benchmark claims,

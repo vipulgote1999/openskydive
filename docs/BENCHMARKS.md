@@ -868,3 +868,7 @@ Ran 1 test in 8.244s
 
 OK
 ```
+
+## Loop 76 X11 titlebar-drag probe (recorded)
+
+Streamed xdotool titlebar drags do not engage this Termux openbox build (no Titlebar Move binding in defaults; custom rc.xml Move binding also did not engage). Alt+client drags do move windows (52,75)->(172,153) for +120,+78 motion. Backend drag semantics unchanged (plain drag = app/titlebar semantics on standard desktops).
