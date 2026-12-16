@@ -1,4 +1,4 @@
-import type { Snapshot } from "./types";
+import type { SafeSettings, SettingsPayload, Snapshot } from "./types";
 
 /** HTTP error surfaced by the local controller API. */
 export class ApiError extends Error {
@@ -72,6 +72,61 @@ export function postConfirm(requestId: string, approve: boolean): Promise<{ ok: 
   return request("/api/confirm", {
     method: "POST",
     body: JSON.stringify({ requestId, approve }),
+  });
+}
+
+export function postListen(
+  enabled?: boolean,
+): Promise<{ ok: boolean; listening: boolean; state: Snapshot["state"]; snapshot: Snapshot }> {
+  return request("/api/listen", {
+    method: "POST",
+    body: JSON.stringify(enabled === undefined ? {} : { enabled }),
+  });
+}
+
+export function getSettings(): Promise<SafeSettings> {
+  return request<SafeSettings>("/api/settings");
+}
+
+export function postSettings(
+  payload: SettingsPayload,
+): Promise<{ ok: boolean; settings: SafeSettings; state: Snapshot["state"]; snapshot: Snapshot }> {
+  return request("/api/settings", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export function postModels(payload: {
+  base_url?: string;
+  api_key?: string;
+  provider_preset?: string;
+}): Promise<{
+  ok: boolean;
+  models: string[];
+  fallback: boolean;
+  error: string | null;
+  defaultModel?: string;
+  defaultModelLabel?: string;
+  modelMetadata?: Record<string, { label?: string; vision?: boolean; note?: string }>;
+}> {
+  return request("/api/models", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export function postDexterTest(payload: { url?: string }): Promise<{
+  ok: boolean;
+  reachable: boolean;
+  status?: string;
+  error?: string;
+  modelStatus?: string | null;
+  modelKind?: string;
+}> {
+  return request("/api/dexter/test", {
+    method: "POST",
+    body: JSON.stringify(payload),
   });
 }
 
