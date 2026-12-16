@@ -1055,3 +1055,17 @@ Name/Score/Alice/Bob/91/78; copied to
 /tmp/opencode/real-flows/scores.ods. Key-normalization fix:
 model-emitted uppercase TAB/ENTER keysyms silently no-op in
 xdotool, concatenating entries into one cell.
+
+### Excalidraw draw — coordinate-space fix, diagram verified (2026-12-16)
+
+Root cause of earlier doubled coordinates: downscaled (960px) sent
+images + prompt demanding "original coordinates" made deepseek
+scale instructed coords by 2 (800->1600, clamped at right/bottom
+edges, boxes off-canvas). Fix: prompt contract switched to
+sent-image pixel space with explicit sent/original dimensions in
+the payload; _scale_actions converts back. Rerun (planned-hybrid,
+llm-only pointer passthrough, real xdotool input, Ctrl+A/Delete
+clear first): drags landed exactly at instructed coords
+((800,650)->(1100,720) etc.), R/T shortcuts created three labeled
+boxes — Input Embedding (bottom), Multi-Head Attention (middle),
+Output (top) — screenshot-verified, 37.7 s, 1 LLM plan call.
