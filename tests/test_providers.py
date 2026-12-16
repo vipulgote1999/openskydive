@@ -552,11 +552,13 @@ class TestPlannedHybridProvider(unittest.TestCase):
                          [("click", {"x": 100, "y": 100})])
         self.assertEqual(dex.calls, 0)
 
-    def test_move_only_grounding_still_clicks_planned_coords(self):
+    def test_move_only_grounding_clicks_at_grounded_position(self):
         # Live bug: Dexter returned only 'move' for a planned click;
         # the planned click was dropped and the session stopped with
-        # nothing clicked. The planned click must be queued after the
-        # motion as a fallback.
+        # nothing clicked. Live flow also showed the grounded move
+        # (175,528, on the button) is more accurate than the LLM's
+        # planned coords (220,440); turn the grounded move into the
+        # planned press at that position.
         from openskydive.providers import PlannedHybridProvider
 
         class MoveOnlyDexter:
@@ -577,9 +579,8 @@ class TestPlannedHybridProvider(unittest.TestCase):
 
         h = PlannedHybridProvider(MoveOnlyDexter(), FakeLLM())
         instr = "click the Apply button"
-        # Planned click used directly (stray Dexter move skipped).
         self.assertEqual([(a.kind, a.args) for a in h.plan(instr, FRAME, [])],
-                         [("click", {"x": 42, "y": 77})])
+                         [("click", {"x": 100, "y": 200})])
         self.assertEqual([(a.kind, a.args) for a in h.plan(instr, FRAME, [])],
                          [("wait", {"seconds": 1})])
         self.assertEqual(h.plan(instr, FRAME, []), [])
