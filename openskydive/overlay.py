@@ -192,6 +192,17 @@ class LayerShellOverlay:
         ls.gtk_layer_set_anchor.argtypes = [c.c_void_p, c.c_int, c.c_int]
         gtk.gtk_container_add.argtypes = [c.c_void_p, c.c_void_p]
         gtk.gtk_widget_show_all.argtypes = [c.c_void_p]
+        class _GdkRGBA(c.Structure):
+            _fields_ = [("red", c.c_double), ("green", c.c_double),
+                        ("blue", c.c_double), ("alpha", c.c_double)]
+        self._GdkRGBA = _GdkRGBA
+        gtk.gtk_widget_queue_draw.argtypes = [c.c_void_p]
+        gtk.gtk_widget_queue_resize.argtypes = [c.c_void_p]
+        gtk.gtk_widget_override_background_color.argtypes = [
+            c.c_void_p, c.c_int, c.POINTER(_GdkRGBA)]
+        gtk.gtk_widget_override_color.argtypes = [
+            c.c_void_p, c.c_int, c.POINTER(_GdkRGBA)]
+        gtk.gtk_widget_override_font.argtypes = [c.c_void_p, c.c_void_p]
         gtk.gtk_widget_destroy.argtypes = [c.c_void_p]
         gtk.gtk_label_set_text.argtypes = [c.c_void_p, c.c_char_p]
         gtk.gtk_events_pending.restype = c.c_int
@@ -212,6 +223,34 @@ class LayerShellOverlay:
         gtk.gtk_widget_show_all(win)
         self.pump()
 
+    def _apply_overrides(self) -> None:
+        """Per-widget color/font overrides (effective even where CSS
+        provider parsing yields no rules on this GTK build)."""
+        c = self._ctypes
+        rgba_cls = self._GdkRGBA
+
+        def rgba(hexvalue):
+            h = hexvalue.lstrip("#")
+            return rgba_cls(int(h[0:2], 16) / 255.0,
+                            int(h[2:4], 16) / 255.0,
+                            int(h[4:6], 16) / 255.0, 1.0)
+
+        bg = rgba(self.style["bg"])
+        fg = rgba(self.style["fg"])
+        self._gtk.gtk_widget_override_background_color(
+            self._win, 0, c.byref(bg))
+        self._gtk.gtk_widget_override_color(
+            self._label, 0, c.byref(fg))
+        if getattr(self, "_pango", None) is None:
+            self._pango = c.CDLL("libpango-1.0.so.0")
+            self._pango.pango_font_description_from_string.restype = c.c_void_p
+            self._pango.pango_font_description_from_string.argtypes = [c.c_char_p]
+        desc = self._pango.pango_font_description_from_string(
+            f"Sans {self.style['font_size']}".encode())
+        if desc:
+            self._gtk.gtk_widget_override_font(self._label, desc)
+            self._gtk.gtk_widget_override_font(self._win, desc)
+
     def _apply_css(self):
         css = (f"window {{ background-color: {self.style['bg']}; }} "
                f"label {{ color: {self.style['fg']}; "
@@ -221,6 +260,14 @@ class LayerShellOverlay:
             self._gtk.gtk_style_context_add_provider_for_screen(
                 self._gtk.gdk_screen_get_default(), self._provider, 800)
             self._provider_added = True
+        for w in (getattr(self, "_win", None), getattr(self, "_label", None)):
+            if w:
+                self._gtk.gtk_widget_queue_draw(w)
+                self._gtk.gtk_widget_queue_resize(w)
+        try:
+            self._apply_overrides()
+        except Exception:
+            pass
 
     def pump(self) -> None:
         gtk = self._gtk
