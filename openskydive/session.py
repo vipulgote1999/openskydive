@@ -581,6 +581,26 @@ class AgentSession:
         return result
 
     def run_instruction(self, instruction: str, input_mode: str = "text") -> SessionResult:
+        """Run an instruction; marks app activity so the idle unload
+        timer never fires while work is in progress."""
+        try:
+            from .server_lifecycle import begin_activity, end_activity
+        except Exception:
+            return self._run_instruction_impl(instruction, input_mode)
+        try:
+            begin_activity()
+        except Exception:
+            return self._run_instruction_impl(instruction, input_mode)
+        try:
+            return self._run_instruction_impl(instruction, input_mode)
+        finally:
+            try:
+                end_activity()
+            except Exception:
+                pass
+
+    def _run_instruction_impl(self, instruction: str,
+                              input_mode: str = "text") -> SessionResult:
         result = SessionResult(instruction=instruction, input_mode=input_mode)
         start_t = time.monotonic()
         self._steer_applied = 0
