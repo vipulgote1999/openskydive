@@ -1099,3 +1099,25 @@ before: (52, 75)
 after alt-drag: (172, 155)
 ALT-DRAG-MOVED-OK
 ```
+
+### Realtime audio loop + spoken-instruction proof (2026-12-16)
+
+New segmented realtime loop (`--voice-audio-stream
+--voice-audio-segment-s`, default 3 s): recorder PCM is cut into
+segments (`voice.audio_segments`); EACH segment runs one guarded
+audio step against a FRESH frame (speak -> act -> re-perceive),
+until recorder EOF / 30 s idle / --max-seconds. Live mic run
+(plughw:1,7 DMIC16kHz, best of 3 devices; RMS 78.5): 6x2 s segments
+in 12 s, warm step 0.21-0.22 s, silent room audio correctly
+produced no actions. D1 region question now references the spoken
+instruction in the attached audio (was interpolating empty text).
+
+Spoken semantics (libespeak-ng synth -> 16kHz -> real X11 clicks):
+"Click the top left corner" -> click (320,180) EXACT (mouse_after
+verified, 0.67 s); "Click the center of the screen" -> (960,180);
+"Click the top right corner" -> (960,540); "Click the bottom right
+corner" -> abstained (present-gate). Verdict: D1 attends to spoken
+words (phrase-dependent, sometimes exact) but spatial grounding
+from TTS audio is noisy at 3x3-grid resolution; real-voice accuracy
+unmeasured (needs the user speaking at the mic). No STT hop; audio
+rides in the same single d1 pass as the frame (~0.2-0.7 s/step).
