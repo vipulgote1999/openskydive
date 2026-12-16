@@ -125,10 +125,11 @@ class TestX11WindowListing(unittest.TestCase):
         seen = []
         backend.activate_window = lambda title: seen.append(title)
         sleeps = []
+        from openskydive.input_backends import _BASE_DELAY
         ex = ActionExecutor(backend, sleep=sleeps.append)
         ex.execute(Action("activate_window", {"title": "Calc"}))
         self.assertEqual(seen, ["Calc"])
-        self.assertEqual(sleeps, [0.08])
+        self.assertEqual(sleeps, [_BASE_DELAY["activate_window"]])
 
 
 class TestSyntheticWindows(unittest.TestCase):

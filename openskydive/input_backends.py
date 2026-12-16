@@ -579,10 +579,14 @@ def resolve_input_backend(kind: str):
     raise BackendUnavailable(f"unknown input backend: {kind!r}")
 
 
-_BASE_DELAY = {"move": 0.06, "click": 0.05, "double_click": 0.08,
-               "right_click": 0.05, "drag": 0.12, "scroll": 0.04,
-               "type": 0.03, "key": 0.04, "open_app": 0.25,
-               "activate_window": 0.08}
+# Post-action pacing (scaled 1/cursor_speed). Kept small: input backends
+# are synchronous and the session's fresh-frame wait already gives apps a
+# chance to react; long sleeps here stacked up per step in multi-step
+# click/navigation flows. "wait" is a planning no-op and is not paced.
+_BASE_DELAY = {"move": 0.01, "click": 0.02, "double_click": 0.03,
+               "right_click": 0.02, "drag": 0.05, "scroll": 0.015,
+               "type": 0.01, "key": 0.015, "open_app": 0.05,
+               "activate_window": 0.02, "wait": 0.0}
 
 
 class ActionPreempted(Exception):
@@ -639,5 +643,6 @@ class ActionExecutor:
         else:  # pragma: no cover - Action validates kinds
             raise ValueError(f"cannot execute kind {kind!r}")
         delay = _BASE_DELAY.get(kind, 0.02) / self.cursor_speed
-        self._pace(delay)
+        if delay > 0:
+            self._pace(delay)
         return delay

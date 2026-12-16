@@ -11,6 +11,7 @@ from openskydive.input_backends import (
 
 class TestInputBackends(unittest.TestCase):
     def test_synthetic_executor_and_cursor_speed(self):
+        from openskydive.input_backends import _BASE_DELAY
         backend = SyntheticInputBackend()
         sleeps = []
         ex = ActionExecutor(backend, cursor_speed=2.0, sleep=sleeps.append)
@@ -18,7 +19,8 @@ class TestInputBackends(unittest.TestCase):
         ex.execute(Action("type", {"text": "hi"}))
         self.assertEqual([a.kind for a in backend.executed], ["click", "type"])
         self.assertEqual(backend.pointer, (10, 20))
-        self.assertAlmostEqual(sleeps[0], 0.05 / 2.0)
+        self.assertAlmostEqual(sleeps[0], _BASE_DELAY["click"] / 2.0)
+        self.assertAlmostEqual(sleeps[1], _BASE_DELAY["type"] / 2.0)
 
     def test_executor_poll_preempts_pacing_sleep(self):
         # During-action steering (F3): with a poll callback, the pacing
@@ -32,21 +34,43 @@ class TestInputBackends(unittest.TestCase):
 
         def poll():
             polls["n"] += 1
-            return polls["n"] >= 3
+            return polls["n"] >= 1
 
         ex = ActionExecutor(backend, cursor_speed=1.0,
                             sleep=sleeps.append, poll=poll)
         with self.assertRaises(ActionPreempted):
             ex.execute(Action("click", {"x": 10, "y": 20}))
         self.assertEqual([a.kind for a in backend.executed], ["click"])
-        self.assertLess(sum(sleeps), 0.05)  # full click delay is 0.05s
+        self.assertLess(sum(sleeps), 0.02)  # full click delay is 0.02s
 
     def test_executor_without_poll_sleeps_full_delay_once(self):
+        from openskydive.input_backends import _BASE_DELAY
         backend = SyntheticInputBackend()
         sleeps = []
         ex = ActionExecutor(backend, cursor_speed=1.0, sleep=sleeps.append)
         ex.execute(Action("click", {"x": 1, "y": 2}))
-        self.assertEqual(sleeps, [0.05])
+        self.assertEqual(sleeps, [_BASE_DELAY["click"]])
+
+    def test_wait_action_has_no_pacing_sleep(self):
+        sleeps = []
+        ex = ActionExecutor(SyntheticInputBackend(), sleep=sleeps.append)
+        delay = ex.execute(Action("wait", {"seconds": 2}))
+        self.assertEqual(delay, 0.0)
+        self.assertEqual(sleeps, [])
+
+    def test_pacing_scales_with_cursor_speed(self):
+        from openskydive.input_backends import _BASE_DELAY
+        for kind, args in (("move", {"x": 1, "y": 2}),
+                           ("type", {"text": "hi"}),
+                           ("key", {"keys": ["Return"]})):
+            for speed in (1.0, 4.0, 10.0):
+                sleeps = []
+                ex = ActionExecutor(SyntheticInputBackend(),
+                                    cursor_speed=speed,
+                                    sleep=sleeps.append)
+                ex.execute(Action(kind, dict(args)))
+                self.assertEqual(sleeps,
+                                 [_BASE_DELAY[kind] / speed])
 
     def test_app_candidates_normalize_display_names(self):
         from openskydive.input_backends import _app_candidates
