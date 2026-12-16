@@ -84,5 +84,18 @@ class TestBenchmark(unittest.TestCase):
         self.assertGreater(measure_dexter_bridge_latency(reps=3), 0)
 
 
+    def test_format_live_portal_http_session_report(self):
+        from openskydive.benchmark import (
+            format_live_portal_http_session_report)
+        text = format_live_portal_http_session_report({
+            "mode": "live-portal-http-session", "passed": True,
+            "elapsed_s": 12.5, "step_median_ms": 900.0,
+            "frames_consumed": 3,
+            "executed": ["type {text='echo x'}"]})
+        self.assertIn("live-portal-http-session", text)
+        self.assertIn("PASS portal-http-session-loop", text)
+        self.assertIn("elapsed=12.5s", text)
+
+
 if __name__ == "__main__":
     unittest.main()

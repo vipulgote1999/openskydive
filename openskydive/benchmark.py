@@ -348,6 +348,84 @@ def run_live_session_benchmark() -> dict:
             foot.terminate()
 
 
+def run_live_portal_http_session_benchmark() -> dict:
+    """Live AgentSession latency over the portal path driven by a
+    real-socket fixture HTTP provider (portal perceive -> HTTP plan
+    -> wlvirtual type into foot -> portal re-perceive). Needs the
+    full sway+pipewire+wireplumber+portal backend stack."""
+    import os
+    import socket
+    import subprocess
+    import sys
+    import tempfile
+    from pathlib import Path
+
+    from .input_backends import WaylandInputBackend
+    from .portal import PortalFrameSource
+    from .providers import OpenAICompatibleProvider
+    from .safety import SafetyGuard
+    from .session import AgentSession, SessionConfig
+
+    root = Path(__file__).resolve().parent.parent
+    script = root / "scripts" / "mock_openai_server.py"
+    sock = socket.socket()
+    sock.bind(("127.0.0.1", 0))
+    port = sock.getsockname()[1]
+    sock.close()
+    server = subprocess.Popen(
+        [sys.executable, str(script), "--port", str(port)],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        deadline = time.time() + 10
+        while time.time() < deadline:
+            try:
+                with socket.create_connection(("127.0.0.1", port), timeout=0.5):
+                    break
+            except OSError:
+                time.sleep(0.1)
+        else:
+            return {"mode": "live-portal-http-session", "passed": False,
+                    "elapsed_s": 0.0, "step_median_ms": None,
+                    "frames_consumed": 0, "executed": []}
+        with tempfile.TemporaryDirectory() as d:
+            proof = os.path.join(d, "proof.txt")
+            foot = subprocess.Popen(["foot"])
+            src = PortalFrameSource(capture_timeout=45)
+            provider = OpenAICompatibleProvider(
+                "test-key", base_url=f"http://127.0.0.1:{port}/v1")
+            session = AgentSession(
+                src, WaylandInputBackend(), provider,
+                guard=SafetyGuard(), overlay=None,
+                config=SessionConfig(fps=1, frame_wait_timeout=25.0,
+                                     first_frame_timeout=60.0, max_steps=3))
+            try:
+                time.sleep(3.0)
+                t0 = time.perf_counter()
+                result = session.run_instruction(
+                    f"type echo bench-http > {proof}")
+                elapsed = time.perf_counter() - t0
+                deadline = time.time() + 8
+                while time.time() < deadline and not os.path.exists(proof):
+                    time.sleep(0.25)
+                ok = (os.path.exists(proof)
+                      and open(proof).read().strip() == "bench-http")
+                return {"mode": "live-portal-http-session",
+                        "passed": bool(ok and result.executed),
+                        "elapsed_s": round(elapsed, 3),
+                        "step_median_ms": _step_median_ms(result),
+                        "frames_consumed": result.frames_consumed,
+                        "executed": result.executed}
+            finally:
+                src.close()
+                foot.terminate()
+    finally:
+        server.terminate()
+        try:
+            server.wait(timeout=5)
+        except Exception:
+            server.kill()
+
+
 def run_live_x11_session_benchmark() -> dict:
     """Live AgentSession latency over the X11 path (xlib capture ->
     xdotool type into xterm -> re-perceive). Needs DISPLAY with
@@ -408,6 +486,17 @@ def format_live_session_report(report: dict) -> str:
     return "\n".join([
         f"OpenSkydive LIVE session benchmark ({report['mode']})",
         f"{verdict} portal-session-loop: elapsed={report['elapsed_s']}s "
+        f"step_median={report['step_median_ms']}ms "
+        f"frames={report['frames_consumed']} executed={report['executed']}",
+        f"ALL PASS: {report['passed']}",
+    ])
+
+
+def format_live_portal_http_session_report(report: dict) -> str:
+    verdict = "PASS" if report["passed"] else "FAIL"
+    return "\n".join([
+        f"OpenSkydive LIVE portal HTTP-session benchmark ({report['mode']})",
+        f"{verdict} portal-http-session-loop: elapsed={report['elapsed_s']}s "
         f"step_median={report['step_median_ms']}ms "
         f"frames={report['frames_consumed']} executed={report['executed']}",
         f"ALL PASS: {report['passed']}",
