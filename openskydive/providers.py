@@ -332,6 +332,91 @@ def _probe_dexter_ws(url: str, timeout: float = 1.0) -> None:
             "docs/DEXTER.md or use --backend fallback/mock") from exc
 
 
+class RealtimeAudioProvider:
+    """Realtime-audio adapter (experimental): sends audio chunks and/or
+    text instructions as Realtime-style events through an injectable
+    transport and maps function-call responses back to Actions.
+    Default transport is a websockets client (needs `websockets`,
+    OPENAI_API_KEY and OPENSKYDIVE_REALTIME_URL); tests inject fakes.
+    Frame content is ignored (text/audio only) — see SPEC F2."""
+
+    name = "realtime-audio"
+
+    def __init__(self, transport=None, url: str | None = None):
+        self.transport = transport
+        self.url = url or os.environ.get("OPENSKYDIVE_REALTIME_URL", "")
+
+    def _ws_transport(self, events: list[dict]) -> list[dict]:
+        try:
+            import asyncio
+            import websockets.sync.client as ws_client
+        except ImportError as exc:
+            raise ProviderError(
+                "realtime-audio backend needs the 'websockets' package "
+                "(pip install websockets)") from exc
+        key = os.environ.get("OPENAI_API_KEY", "")
+        if not key or not self.url:
+            raise ProviderError(
+                "realtime-audio backend needs OPENAI_API_KEY and "
+                "OPENSKYDIVE_REALTIME_URL set")
+
+        async def _call():
+            out = []
+            with ws_client.connect(
+                    self.url, timeout=10,
+                    additional_headers={"Authorization": f"Bearer {key}"}) as ws:
+                for ev in events:
+                    ws.send(json.dumps(ev))
+                while True:
+                    data = json.loads(ws.recv(timeout=30))
+                    out.append(data)
+                    if data.get("type") == "response.done":
+                        break
+            return out
+
+        return asyncio.run(_call())
+
+    def _actions_from_events(self, events: list[dict]) -> list[Action]:
+        actions = []
+        for ev in events or []:
+            if not isinstance(ev, dict):
+                continue
+            item = ev.get("item")
+            args_text = None
+            if isinstance(item, dict) and item.get("type") == "function_call":
+                args_text = item.get("arguments")
+            elif ev.get("type") == "response.function_call_arguments.done":
+                args_text = ev.get("arguments")
+            if not args_text:
+                continue
+            try:
+                parsed = json.loads(args_text)
+                actions.append(Action.from_dict(parsed, self.name))
+            except Exception:
+                continue  # malformed function arguments: skip, never guess
+        return actions
+
+    def plan_from_audio(self, chunks, frame, history) -> list[Action]:
+        events = [{"type": "input_audio_buffer.append",
+                   "audio": base64.b64encode(bytes(c)).decode()}
+                  for c in chunks]
+        events.append({"type": "input_audio_buffer.commit"})
+        events.append({"type": "response.create",
+                       "response": {"modalities": ["text"]}})
+        responses = (self.transport or self._ws_transport)(events)
+        return self._actions_from_events(responses)
+
+    def plan(self, instruction: str, frame: Frame, history: list[str]) -> list[Action]:
+        events = [{"type": "conversation.item.create",
+                   "item": {"type": "message", "role": "user",
+                            "content": [{"type": "input_text",
+                                           "text": instruction}]}},
+                  {"type": "response.create",
+                   "response": {"modalities": ["text"]}}]
+        responses = (self.transport or self._ws_transport)(events)
+        return self._actions_from_events(responses)
+
+
 def resolve_provider(kind: str):
     """Return (provider, notice). 'auto' prefers a configured API provider."""
     kind = (kind or "auto").lower()
@@ -344,6 +429,9 @@ def resolve_provider(kind: str):
         return provider, f"dexter provider ({provider.url})"
     if kind == "openai-compatible":
         return OpenAICompatibleProvider.from_env(), "OpenAI-compatible provider (user-supplied key)"
+    if kind == "realtime-audio":
+        return (RealtimeAudioProvider(),
+                "realtime-audio provider (experimental; needs API key + websockets)")
     if kind == "fallback":
         chain = []
         if os.environ.get("OPENAI_API_KEY"):

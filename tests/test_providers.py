@@ -143,6 +143,45 @@ class TestRealHttpProvider(unittest.TestCase):
         self.assertEqual(seen["path"], "/v1/chat/completions")
 
 
+class TestRealtimeAudioProvider(unittest.TestCase):
+    def test_plan_text_path_maps_function_calls(self):
+        sent = []
+
+        def transport(events):
+            sent.extend(events)
+            return [{"type": "response.output_item.added",
+                     "item": {"type": "function_call", "name": "click",
+                              "arguments": '{"kind":"click","x":7,"y":8}'}}]
+
+        from openskydive.providers import RealtimeAudioProvider
+        acts = RealtimeAudioProvider(transport=transport).plan(
+            "click at 7,8", FRAME, [])
+        self.assertEqual([(a.kind, a.args) for a in acts],
+                         [("click", {"x": 7, "y": 8})])
+        self.assertEqual(sent[0]["type"], "conversation.item.create")
+
+    def test_plan_from_audio_sends_chunks_and_skips_bad_args(self):
+        sent = []
+
+        def transport(events):
+            sent.extend(events)
+            return [{"type": "response.function_call_arguments.done",
+                     "arguments": "not-json"},
+                    {"type": "response.output_item.added",
+                     "item": {"type": "function_call",
+                              "arguments": '{"kind":"type","text":"hi"}'}}]
+
+        from openskydive.providers import RealtimeAudioProvider
+        acts = RealtimeAudioProvider(transport=transport).plan_from_audio(
+            [b"\x01\x02"], FRAME, [])
+        self.assertEqual([a.kind for a in acts], ["type"])
+        appends = [e for e in sent
+                   if e["type"] == "input_audio_buffer.append"]
+        self.assertEqual(appends[0]["audio"], "AQI=")
+        self.assertTrue(any(e["type"] == "input_audio_buffer.commit"
+                            for e in sent))
+
+
 class TestDexterProvider(unittest.TestCase):
     def test_gesture_mapping(self):
         acts = gestures_to_actions([
