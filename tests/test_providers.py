@@ -12,6 +12,29 @@ from openskydive.providers import (
 FRAME = SyntheticFrameSource(320, 200).grab(0)
 
 
+def _provider_env(**values):
+    """Temporarily clear provider-selection env vars and set *values*."""
+    import os
+    from contextlib import contextmanager
+
+    @contextmanager
+    def cm():
+        keys = ("OPENAI_API_KEY", "OPENSKYDIVE_DEXTER_WS_URL",
+                "OPENSKYDIVE_DEXTER_CMD")
+        saved = {k: os.environ.pop(k, None) for k in keys}
+        try:
+            os.environ.update(values)
+            yield
+        finally:
+            for k in keys:
+                os.environ.pop(k, None)
+            for k, v in saved.items():
+                if v is not None:
+                    os.environ[k] = v
+
+    return cm()
+
+
 def _dexter_deps():
     try:
         import msgpack
@@ -152,6 +175,146 @@ class TestMockProvider(unittest.TestCase):
         self.assertEqual(first[0].kind, "move")
         self.assertEqual(second[0].args, {"x": 42, "y": 77})
 
+    def _mock_script(self, instruction, limit=12):
+        p, hist, acts = MockProvider(), [], []
+        for _ in range(limit):
+            planned = p.plan(instruction, FRAME, hist)
+            if not planned:
+                break
+            acts.append(planned[0])
+            hist.append(planned[0].describe())
+        return acts
+
+    def test_clause_verbs_stop_open_app_capture(self):
+        # Live screenshot bug: MockProvider captured the whole task
+        # sentence as the app id, so gtk-launch failed "no such
+        # application".  Capture must stop at clause delimiters/verbs.
+        instruction = (
+            "Open Chrome navigate to YouTube then search for Sriman "
+            "Legends video and play its GTA video GTA video of Sriman Legend.")
+        acts = self._mock_script(instruction)
+        open_acts = [a for a in acts if a.kind == "open_app"]
+        self.assertEqual(len(open_acts), 1)
+        self.assertIn(open_acts[0].args["app"], ("Chrome", "chrome"))
+        self.assertNotIn("navigate", open_acts[0].args["app"].lower())
+        self.assertNotIn("youtube", open_acts[0].args["app"].lower())
+        for a in open_acts:
+            self.assertLessEqual(len(a.args["app"].split()), 4)
+            self.assertNotIn("search", a.args["app"].lower())
+
+    def test_browser_youtube_search_emits_deterministic_navigation(self):
+        instruction = (
+            "Open Chrome navigate to YouTube then search for Sriman "
+            "Legends video and play its GTA video GTA video of Sriman Legend.")
+        acts = self._mock_script(instruction)
+        self.assertEqual([a.kind for a in acts],
+                         ["open_app", "key", "type", "key"])
+        self.assertEqual(acts[0].args["app"], "Chrome")
+        self.assertEqual(acts[1].args, {"keys": ["ctrl", "l"]})
+        url = acts[2].args["text"]
+        self.assertEqual(
+            url,
+            "https://www.youtube.com/results?search_query=Sriman+Legends")
+        self.assertEqual(acts[3].args, {"keys": ["Return"]})
+        # No fabricated video/result click coordinates.
+        self.assertNotIn("click", [a.kind for a in acts])
+
+    def test_browser_navigation_url_and_domain_cases(self):
+        cases = [
+            ("open browser", ["open_app"], "Chrome"),
+            ("open browser go to example.com", None, "Chrome"),
+            ("open chrome navigate to https://example.com/path?x=1", None,
+             "chrome"),
+            ("open chrome navigate to youtube.com", None, "chrome"),
+            ("open chrome navigate to youtube", None, "chrome"),
+        ]
+        for instruction, kinds, app in cases:
+            with self.subTest(instruction=instruction):
+                acts = self._mock_script(instruction)
+                if kinds is not None:
+                    self.assertEqual([a.kind for a in acts], kinds)
+                    self.assertEqual(acts[0].args["app"], app)
+                    continue
+                self.assertEqual([a.kind for a in acts],
+                                 ["open_app", "key", "type", "key"])
+                self.assertEqual(acts[0].args["app"], app)
+                self.assertEqual(acts[1].args, {"keys": ["ctrl", "l"]})
+                self.assertEqual(acts[3].args, {"keys": ["Return"]})
+        self.assertEqual(
+            self._mock_script(
+                "open browser go to example.com")[2].args["text"],
+            "https://example.com")
+        self.assertEqual(
+            self._mock_script(
+                "open chrome navigate to https://example.com/path?x=1"
+            )[2].args["text"],
+            "https://example.com/path?x=1")
+        self.assertEqual(
+            self._mock_script(
+                "open chrome navigate to youtube.com")[2].args["text"],
+            "https://youtube.com")
+        self.assertEqual(
+            self._mock_script(
+                "open chrome navigate to youtube")[2].args["text"],
+            "https://www.youtube.com/")
+
+    def test_browser_search_query_extraction_and_encoding(self):
+        cases = [
+            ("open chrome search for funny cats",
+             "https://www.google.com/search?q=funny+cats"),
+            ("open chrome navigate to youtube and search for funny cats video",
+             "https://www.youtube.com/results?search_query=funny+cats"),
+            ("open chrome play Sriman Legends GTA video",
+             "https://www.youtube.com/results?search_query="
+             "Sriman+Legends+GTA"),
+            ("open browser and then search for cats & dogs",
+             "https://www.google.com/search?q=cats+%26+dogs"),
+        ]
+        for instruction, expected in cases:
+            with self.subTest(instruction=instruction):
+                acts = self._mock_script(instruction)
+                self.assertEqual([a.kind for a in acts],
+                                 ["open_app", "key", "type", "key"])
+                self.assertEqual(acts[2].args["text"], expected)
+
+    def test_open_app_punctuation_and_clause_edges(self):
+        cases = [
+            ("Open Calculator and add 123 + 456", "Calculator"),
+            ("open calculator, add 1 + 2", "calculator"),
+            ("open chrome; search for cats", "chrome"),
+            ("open chrome. navigate to example.com", "chrome"),
+            ("open chrome then search for cats", "chrome"),
+            ("open chrome\ntype hello", "chrome"),
+            ("open the Chrome browser navigate to example.com", "Chrome"),
+            ("open web browser search for cats", "Chrome"),
+            ("open editor and type hello", "editor"),
+        ]
+        for instruction, expected_app in cases:
+            with self.subTest(instruction=instruction):
+                acts = self._mock_script(instruction)
+                self.assertTrue(acts, instruction)
+                self.assertEqual(acts[0].kind, "open_app")
+                self.assertEqual(acts[0].args["app"], expected_app)
+                self.assertNotIn("\n", acts[0].args["app"])
+                for banned in ("navigate", "search", "then", "type"):
+                    self.assertNotIn(
+                        banned, acts[0].args["app"].lower().split())
+
+    def test_long_or_sentence_like_app_name_is_rejected(self):
+        for instruction in (
+                "open " + "a" * 80,
+                "open " + "verylongappname" * 5,
+                "open this is a very long task sentence without punctuation"):
+            with self.subTest(instruction=instruction):
+                acts = self._mock_script(instruction)
+                self.assertNotIn("open_app", [a.kind for a in acts])
+
+    def test_browser_invalid_scheme_is_not_typed(self):
+        acts = self._mock_script(
+            "open chrome navigate to javascript:alert(1)")
+        self.assertEqual([a.kind for a in acts], ["open_app"])
+        self.assertEqual(acts[0].args["app"], "chrome")
+
 
 class TestOpenAICompatibleProvider(unittest.TestCase):
     def test_plan_includes_bounded_history_turns(self):
@@ -282,6 +445,21 @@ class TestOpenAICompatibleProvider(unittest.TestCase):
         self.assertIn("newest frame", low)
         self.assertIn("not visible", low)
 
+    def test_prompts_require_actual_result_browser_fallback_and_open_url(self):
+        from openskydive.providers import _PLAN_SYSTEM, _SYSTEM
+        for prompt in (_SYSTEM, _PLAN_SYSTEM):
+            low = prompt.lower()
+            self.assertIn("open_url {url}", low)
+            self.assertIn("merely opening", low)
+            self.assertIn("video is playing", low)
+            self.assertIn("google chrome", low)
+            self.assertIn("ctrl+l", low)
+            self.assertIn("re-read", low)
+            self.assertIn("alternative", low)
+            self.assertIn("do not repeat it blindly", low)
+        self.assertIn("one action per reply", _SYSTEM.lower())
+        self.assertIn("complete ordered list", _PLAN_SYSTEM.lower())
+
     def test_prompts_teach_dialog_mnemonic_confirm(self):
         # Dialog-confirm grounding (Calc save flow): Enter alone did
         # not confirm the native save dialog; prompts must teach the
@@ -328,6 +506,9 @@ class TestOpenAICompatibleProvider(unittest.TestCase):
         retry_texts = [c.get("text", "") for c in
                        calls[1]["messages"][-1]["content"]]
         self.assertTrue(any("no actions" in t for t in retry_texts))
+        self.assertTrue(any("actually achieved on screen" in t
+                            for t in retry_texts))
+        self.assertTrue(any("app, site, or" in t for t in retry_texts))
 
     def test_plan_task_accepts_true_empty_after_retry(self):
         calls = []
@@ -375,6 +556,56 @@ class TestOpenAICompatibleProvider(unittest.TestCase):
         user_text = " ".join(c.get("text", "")
                              for c in captured[0]["messages"][-1]["content"]
                              if c["type"] == "text")
+        self.assertNotIn("Already executed", user_text)
+
+    def test_done_context_separates_failed_attempts_from_executed(self):
+        captured = []
+
+        def transport(payload):
+            captured.append(payload)
+            return {"choices": [{"message": {"content": '{"actions": []}'}}]}
+
+        provider = OpenAICompatibleProvider("k", transport=transport)
+        provider.plan("play the video", FRAME, [
+            "open_app app='vlc'",
+            "FAILED: open_app app='vlc' — BackendUnavailable: unknown app",
+            "click x=1 y=2",
+            "action-failed: type text='x'",
+        ])
+        user_text = " ".join(
+            c.get("text", "")
+            for c in captured[0]["messages"][-1]["content"]
+            if c["type"] == "text")
+        before, sep, after = user_text.partition(
+            "Previously failed attempts")
+        self.assertTrue(sep)
+        self.assertIn("Already executed actions", before)
+        self.assertIn("open_app app='vlc'", before)
+        self.assertIn("click x=1 y=2", before)
+        self.assertNotIn("FAILED:", before)
+        self.assertNotIn("action-failed", before)
+        self.assertIn("FAILED: open_app app='vlc'", after)
+        self.assertIn("BackendUnavailable: unknown app", after)
+        self.assertIn("action-failed: type text='x'", after)
+        self.assertIn("do NOT repeat", after)
+
+    def test_done_context_failures_only_has_no_executed_section(self):
+        captured = []
+
+        def transport(payload):
+            captured.append(payload)
+            return {"choices": [{"message": {"content": '{"actions": []}'}}]}
+
+        provider = OpenAICompatibleProvider("k", transport=transport)
+        provider.plan("play the video", FRAME, [
+            "FAILED: open_app app='vlc' — unknown app",
+        ])
+        user_text = " ".join(
+            c.get("text", "")
+            for c in captured[0]["messages"][-1]["content"]
+            if c["type"] == "text")
+        self.assertIn("Previously failed attempts", user_text)
+        self.assertIn("unknown app", user_text)
         self.assertNotIn("Already executed", user_text)
 
     def test_http_sends_session_and_user_agent_headers(self):
@@ -479,6 +710,305 @@ class TestRealHttpProvider(unittest.TestCase):
         self.assertEqual(acts[0].kind, "click")
         self.assertEqual(seen["auth"], "Bearer test-key")
         self.assertEqual(seen["path"], "/v1/chat/completions")
+
+    def test_streaming_sse_with_usage_reasoning_ignored_and_chunk_boundaries(self):
+        import json as _json
+        import threading
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+        seen = {}
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", 0))
+                seen["payload"] = _json.loads(self.rfile.read(length))
+                seen["accept"] = self.headers.get("Accept")
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                self.end_headers()
+                def ev(obj):
+                    return ("data: " + _json.dumps(obj) + "\n\n").encode()
+
+                chunks = [
+                    b": keep-alive\n\n",
+                    ev({"choices": [{"delta": {
+                        "reasoning_content": "skip",
+                        "content": '{"act',
+                    }}]}),
+                    b"data: not-json-malformed\n\n",
+                    ev({"choices": [{"delta": {
+                        "content": 'ions":[{"kind":"click",',
+                    }}]}),
+                    ev({"choices": [{
+                        "delta": {"content": '"x":7,"y":8}]}'},
+                        "finish_reason": "stop",
+                    }]}),
+                    ev({"choices": [], "usage": {
+                        "prompt_tokens": 9,
+                        "completion_tokens": 12,
+                        "total_tokens": 21,
+                    }}),
+                    b"data: [DONE]\n\n",
+                ]
+                # Deliberately split one event across writes to exercise
+                # line/chunk reassembly in the SSE reader.
+                split = chunks[2][:17]
+                self.wfile.write(split)
+                self.wfile.flush()
+                self.wfile.write(chunks[2][17:])
+                self.wfile.flush()
+                for chunk in chunks[:2] + chunks[3:]:
+                    self.wfile.write(chunk)
+                    self.wfile.flush()
+
+            def log_message(self, *a):
+                pass
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        port = server.server_address[1]
+        t = threading.Thread(target=server.serve_forever, daemon=True)
+        t.start()
+        try:
+            p = OpenAICompatibleProvider(
+                "test-key", base_url=f"http://127.0.0.1:{port}/v1")
+            acts = p.plan("click", FRAME, [])
+        finally:
+            server.shutdown()
+            server.server_close()
+        self.assertEqual([(a.kind, a.args) for a in acts],
+                         [("click", {"x": 7, "y": 8})])
+        self.assertIs(seen["payload"].get("stream"), True)
+        self.assertEqual(seen["payload"].get("stream_options"),
+                         {"include_usage": True})
+        self.assertNotIn("reasoning_effort", seen["payload"])
+        self.assertIn("text/event-stream", seen["accept"])
+        self.assertEqual(p.last_usage,
+                         {"prompt_tokens": 9, "completion_tokens": 12,
+                          "total_tokens": 21})
+        self.assertEqual(p.last_finish_reason, "stop")
+        self.assertTrue(p.last_streamed)
+
+    def test_non_stream_request_has_no_stream_fields(self):
+        import json as _json
+        import threading
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+        seen = {}
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", 0))
+                seen["payload"] = _json.loads(self.rfile.read(length))
+                body = _json.dumps({"choices": [{"message": {"content":
+                    '{"actions":[{"kind":"wait","seconds":1}]}'}}]}).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *a):
+                pass
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        port = server.server_address[1]
+        t = threading.Thread(target=server.serve_forever, daemon=True)
+        t.start()
+        try:
+            p = OpenAICompatibleProvider(
+                "test-key", base_url=f"http://127.0.0.1:{port}/v1",
+                stream=False)
+            acts = p.plan("wait", FRAME, [])
+        finally:
+            server.shutdown()
+            server.server_close()
+        self.assertEqual(acts[0].kind, "wait")
+        self.assertNotIn("stream", seen["payload"])
+        self.assertNotIn("stream_options", seen["payload"])
+
+
+class TestOpenAIProviderDefaultsAndOptions(unittest.TestCase):
+    _ENV_KEYS = (
+        "OPENAI_API_KEY", "OPENAI_BASE_URL", "OPENAI_MODEL",
+        "OPENAI_REASONING_EFFORT", "OPENSKYDIVE_REASONING_EFFORT",
+        "OPENAI_STREAM", "OPENSKYDIVE_STREAM",
+        "OPENSKYDIVE_PROVIDER_TIMEOUT", "OPENSKYDIVE_IMAGE_MAX_WIDTH",
+    )
+
+    def _clean_env(self, **values):
+        import os
+        from contextlib import contextmanager
+
+        @contextmanager
+        def cm():
+            saved = {k: os.environ.pop(k, None) for k in self._ENV_KEYS}
+            try:
+                os.environ.update(values)
+                yield
+            finally:
+                for k in self._ENV_KEYS:
+                    os.environ.pop(k, None)
+                for k, v in saved.items():
+                    if v is not None:
+                        os.environ[k] = v
+
+        return cm()
+
+    def _payload(self, provider, response=None):
+        captured = []
+
+        def transport(payload):
+            captured.append(payload)
+            return response or {"choices": [{"message": {"content":
+                '{"actions":[]}'}}]}
+
+        provider.transport = transport
+        provider.plan("click", FRAME, [])
+        return captured[0]
+
+    def test_defaults_are_opencode_go_deepseek_and_streaming(self):
+        with self._clean_env():
+            p = OpenAICompatibleProvider("k")
+            self.assertEqual(p.model, "deepseek-v4.1-flash")
+            self.assertEqual(p.base_url, "https://opencode.ai/zen/go/v1")
+            self.assertEqual(p.reasoning_effort, "none")
+            self.assertIs(p.stream, True)
+            payload = self._payload(p)
+            self.assertEqual(payload["model"], "deepseek-v4.1-flash")
+            self.assertEqual(payload["reasoning_effort"], "none")
+            self.assertIs(payload["stream"], True)
+            self.assertEqual(payload["stream_options"],
+                             {"include_usage": True})
+
+    def test_explicit_base_url_and_model_overrides_preserved(self):
+        with self._clean_env():
+            p = OpenAICompatibleProvider(
+                "k", base_url="https://example.test/v1",
+                model="custom-model", stream=False)
+            self.assertEqual(p.base_url, "https://example.test/v1")
+            self.assertEqual(p.model, "custom-model")
+            self.assertIsNone(p.reasoning_effort)
+            payload = self._payload(p)
+            self.assertEqual(payload["model"], "custom-model")
+            self.assertNotIn("reasoning_effort", payload)
+            self.assertNotIn("stream", payload)
+            self.assertNotIn("stream_options", payload)
+
+    def test_from_env_defaults_and_overrides(self):
+        with self._clean_env(OPENAI_API_KEY="test-key"):
+            p = OpenAICompatibleProvider.from_env()
+            self.assertEqual(p.model, "deepseek-v4.1-flash")
+            self.assertEqual(p.base_url, "https://opencode.ai/zen/go/v1")
+            self.assertEqual(p.reasoning_effort, "none")
+            self.assertIs(p.stream, True)
+        with self._clean_env(
+                OPENAI_API_KEY="test-key",
+                OPENAI_BASE_URL="https://example.test/v1/",
+                OPENAI_MODEL="my-model"):
+            p = OpenAICompatibleProvider.from_env()
+            self.assertEqual(p.base_url, "https://example.test/v1")
+            self.assertEqual(p.model, "my-model")
+            self.assertIsNone(p.reasoning_effort)
+
+    def test_reasoning_effort_env_and_explicit_values(self):
+        with self._clean_env(OPENAI_REASONING_EFFORT="low"):
+            self.assertEqual(OpenAICompatibleProvider("k").reasoning_effort,
+                             "low")
+            payload = self._payload(OpenAICompatibleProvider("k"))
+            self.assertEqual(payload["reasoning_effort"], "low")
+        with self._clean_env(OPENSKYDIVE_REASONING_EFFORT="high",
+                             OPENAI_REASONING_EFFORT="low"):
+            self.assertEqual(OpenAICompatibleProvider("k").reasoning_effort,
+                             "high")
+        with self._clean_env():
+            p = OpenAICompatibleProvider("k", base_url="https://example.test/v1",
+                                         reasoning_effort="minimal")
+            self.assertEqual(self._payload(p)["reasoning_effort"], "minimal")
+            for disabled in ("off", "default", "", None):
+                with self.subTest(disabled=disabled):
+                    q = OpenAICompatibleProvider(
+                        "k", base_url="https://opencode.ai/zen/go/v1",
+                        reasoning_effort=disabled)
+                    self.assertNotIn("reasoning_effort", self._payload(q))
+            # Direct attribute edits by settings/diagnostics apply per call.
+            r = OpenAICompatibleProvider("k")
+            r.reasoning_effort = "off"
+            self.assertNotIn("reasoning_effort", self._payload(r))
+            r.reasoning_effort = None
+            self.assertNotIn("reasoning_effort", self._payload(r))
+            r.reasoning_effort = "none"
+            self.assertEqual(self._payload(r)["reasoning_effort"], "none")
+
+    def test_stream_env_toggles_and_attribute_override(self):
+        with self._clean_env(OPENSKYDIVE_STREAM="0"):
+            p = OpenAICompatibleProvider("k")
+            self.assertIs(p.stream, False)
+            self.assertNotIn("stream", self._payload(p))
+        with self._clean_env(OPENAI_STREAM="false"):
+            self.assertIs(OpenAICompatibleProvider("k").stream, False)
+        with self._clean_env(OPENSKYDIVE_STREAM="0", OPENAI_STREAM="1"):
+            self.assertIs(OpenAICompatibleProvider("k").stream, False)
+        with self._clean_env(OPENAI_STREAM="1"):
+            self.assertIs(OpenAICompatibleProvider("k").stream, True)
+        with self._clean_env(OPENSKYDIVE_STREAM="0"):
+            p = OpenAICompatibleProvider("k", stream=True)
+            self.assertIs(p.stream, True)
+            self.assertIs(self._payload(p)["stream"], True)
+            p.stream = False
+            self.assertNotIn("stream", self._payload(p))
+
+    def test_fake_transport_string_json_and_sse_supported(self):
+        import json as _json
+        with self._clean_env():
+            json_payload = self._payload(
+                OpenAICompatibleProvider("k"),
+                response=_json.dumps({"choices": [{"message": {
+                    "content": _json.dumps({"actions": [
+                        {"kind": "click", "x": 1, "y": 2}]})}}]}))
+            self.assertEqual(json_payload["stream"], True)
+            events = [
+                {"choices": [{"delta": {
+                    "reasoning_content": "x",
+                    "content": '{"actions":['}}]},
+                {"choices": [{"delta": {
+                    "content": '{"kind":"type","text":"hi"}]}'},
+                    "finish_reason": "stop"}]},
+            ]
+            sse = ("data: " + _json.dumps(events[0]) + "\n\n"
+                   "data: malformed\n\n"
+                   "data: " + _json.dumps(events[1]) + "\n\n"
+                   "data: [DONE]\n\n")
+            p = OpenAICompatibleProvider("k", transport=lambda payload: sse)
+            acts = p.plan("type hi", FRAME, [])
+            self.assertEqual([(a.kind, a.args) for a in acts],
+                             [("type", {"text": "hi"})])
+            self.assertTrue(p.last_streamed)
+            self.assertEqual(p.last_finish_reason, "stop")
+
+    def test_http_error_body_is_redacted_and_flat(self):
+        import io
+        import os
+        import urllib.error
+
+        provider = OpenAICompatibleProvider(
+            "sk-testkey123456", base_url="https://example.test/v1")
+        body = (b"invalid\nuser api_key=sk-testkey123456 "
+                b"Authorization: Bearer sk-live-supersecret123456")
+        err = urllib.error.HTTPError(
+            "https://example.test/v1/chat/completions", 400, "Bad Request",
+            {}, io.BytesIO(body))
+        with self._clean_env():
+            with patch("openskydive.providers.urllib.request.urlopen",
+                       side_effect=err):
+                with self.assertRaises(ProviderError) as cm:
+                    provider.plan("click", FRAME, [])
+        text = str(cm.exception)
+        self.assertIn("HTTP 400", text)
+        self.assertIn("[redacted]", text)
+        self.assertNotIn("sk-testkey123456", text)
+        self.assertNotIn("sk-live-supersecret123456", text)
+        self.assertNotIn("\n", text)
+        self.assertNotIn("\r", text)
 
 
 class TestHybridProvider(unittest.TestCase):
@@ -794,8 +1324,7 @@ class TestRealtimeAudioProvider(unittest.TestCase):
         return {
             "OPENAI_API_KEY": "sk-live-abcdefghijklmnop1234",
             "OPENSKYDIVE_REALTIME_URL": (
-                "ws://alice:supersecretpw@127.0.0.1:1/ws"
-                "?token=tok-abcdef123456"),
+                "ws://127.0.0.1:1/ws?token=tok-abcdef123456"),
         }
 
     def test_ws_transport_connect_failure_is_redacted_provider_error(self):
@@ -810,7 +1339,8 @@ class TestRealtimeAudioProvider(unittest.TestCase):
             with patch(
                 "websockets.sync.client.connect",
                 side_effect=OSError(
-                    f"connect failed to {url}\n"
+                    "connect failed to ws://alice:supersecretpw@"
+                    f"127.0.0.1:1/ws?token=tok-abcdef123456 (from {url})\n"
                     "Authorization: Bearer sk-othersecret123456\r\n"
                     "api_key=abcdef123456"),
             ):
@@ -825,6 +1355,66 @@ class TestRealtimeAudioProvider(unittest.TestCase):
             self.assertNotIn(leaked, text)
         self.assertNotIn("\n", text)
         self.assertNotIn("\r", text)
+
+    def test_ws_transport_rejects_credential_url_without_leak(self):
+        import os
+        from openskydive.providers import RealtimeAudioProvider
+        env = self._ws_env()
+        env["OPENSKYDIVE_REALTIME_URL"] = (
+            "ws://alice:supersecretpw@127.0.0.1:1/ws"
+            "?token=tok-abcdef123456")
+        with patch.dict(os.environ, env):
+            with self.assertRaises(ProviderError) as cm:
+                RealtimeAudioProvider().plan("click", FRAME, [])
+        text = str(cm.exception)
+        self.assertIn("realtime-audio endpoint rejected", text)
+        self.assertIn("credentials", text)
+        for leaked in ("alice", "supersecretpw", "tok-abcdef123456",
+                       "sk-live-abcdefghijklmnop1234"):
+            self.assertNotIn(leaked, text)
+        self.assertNotIn("\n", text)
+        self.assertNotIn("\r", text)
+
+    def test_ws_transport_rejects_non_loopback_ws_and_wss_loopback(self):
+        import os
+        from openskydive.providers import RealtimeAudioProvider
+        for url, reason in (
+            ("ws://203.0.113.10/ws?token=tok-secret-abcdef123", "wss://"),
+            ("wss://127.0.0.1:1/ws?token=tok-secret-abcdef123", "ws://"),
+        ):
+            env = self._ws_env()
+            env["OPENSKYDIVE_REALTIME_URL"] = url
+            with self.subTest(url=url), patch.dict(os.environ, env):
+                with self.assertRaises(ProviderError) as cm:
+                    RealtimeAudioProvider().plan("click", FRAME, [])
+                text = str(cm.exception)
+                self.assertIn("realtime-audio endpoint rejected", text)
+                self.assertIn(reason, text)
+                self.assertNotIn("tok-secret-abcdef123", text)
+                self.assertNotIn("203.0.113.10", text)
+
+    def test_ws_transport_allows_remote_wss_cloud_endpoint(self):
+        import os
+        from openskydive.providers import RealtimeAudioProvider
+        try:
+            import websockets.sync.client  # noqa: F401
+        except ImportError:
+            self.skipTest("websockets not installed")
+        env = self._ws_env()
+        env["OPENSKYDIVE_REALTIME_URL"] = (
+            "wss://203.0.113.10/v1/realtime?token=tok-secret-abcdef123")
+        with patch.dict(os.environ, env):
+            with patch(
+                "websockets.sync.client.connect",
+                side_effect=OSError("refused"),
+            ) as connect_call:
+                with self.assertRaises(ProviderError) as cm:
+                    RealtimeAudioProvider().plan("click", FRAME, [])
+        self.assertTrue(connect_call.called)
+        text = str(cm.exception)
+        self.assertIn("realtime-audio server unreachable", text)
+        self.assertIn("[redacted]", text)
+        self.assertNotIn("tok-secret-abcdef123", text)
 
     def test_ws_transport_recv_decode_and_send_failures_classified(self):
         import os
@@ -1332,6 +1922,60 @@ class TestDexterVlaReuse(unittest.TestCase):
             provider.close()
 
 
+class TestWrapperChunkPropagation(unittest.TestCase):
+    @staticmethod
+    def _dex_chunk():
+        return DexterProvider(
+            url="ws://127.0.0.1:1/ws",
+            transport=lambda instruction, png: {
+                "actions": [
+                    {"gesture": "click", "x": 10, "y": 20},
+                    {"gesture": "scroll_down", "x": 30, "y": 40},
+                ]
+            })
+
+    def test_direct_dexter_chunk_executes_click_and_scroll(self):
+        dex = self._dex_chunk()
+        try:
+            self.assertTrue(dex.execute_chunk)
+            acts = dex.plan("click then scroll", FRAME, [])
+        finally:
+            dex.close()
+        self.assertEqual([a.kind for a in acts], ["click", "scroll"])
+
+    def test_fallback_propagates_chunk_and_returns_both_actions(self):
+        fb = FallbackProvider([self._dex_chunk()])
+        try:
+            self.assertTrue(fb.execute_chunk)
+            acts = fb.plan("click then scroll", FRAME, [])
+        finally:
+            fb.close()
+        self.assertEqual([a.kind for a in acts], ["click", "scroll"])
+        self.assertFalse(FallbackProvider([MockProvider()]).execute_chunk)
+
+    def test_hybrid_propagates_chunk_from_either_child(self):
+        from openskydive.providers import HybridProvider, PlannedHybridProvider
+
+        class Chunky:
+            execute_chunk = True
+
+        class Plain:
+            pass
+
+        self.assertTrue(HybridProvider(Chunky(), Plain()).execute_chunk)
+        self.assertTrue(HybridProvider(Plain(), Chunky()).execute_chunk)
+        self.assertFalse(HybridProvider(Plain(), Plain()).execute_chunk)
+        self.assertFalse(PlannedHybridProvider().execute_chunk)
+
+        h = HybridProvider(realtime=self._dex_chunk(), llm=None)
+        try:
+            self.assertTrue(h.execute_chunk)
+            acts = h.plan("click then scroll", FRAME, [])
+        finally:
+            h.close()
+        self.assertEqual([a.kind for a in acts], ["click", "scroll"])
+
+
 class TestFallbackProvider(unittest.TestCase):
     def test_first_success_after_failure(self):
         class Boom:
@@ -1446,12 +2090,147 @@ class TestResolve(unittest.TestCase):
         import os
         saved = {k: os.environ.pop(k, None) for k in ("OPENAI_API_KEY", "OPENSKYDIVE_DEXTER_WS_URL")}
         try:
-            prov, _ = resolve_provider("auto")
+            prov, note = resolve_provider("auto")
             self.assertEqual(prov.name, "mock")
+            self.assertIn("mock provider", note)
         finally:
             for k, v in saved.items():
                 if v is not None:
                     os.environ[k] = v
+
+    def test_auto_llm_and_dexter_prefers_planned_hybrid(self):
+        from openskydive.providers import PlannedHybridProvider
+        url = "ws://127.0.0.1:8766/ws"
+        with _provider_env(OPENAI_API_KEY="k",
+                           OPENSKYDIVE_DEXTER_WS_URL=url):
+            with patch("openskydive.providers._dexter_deps_available",
+                       return_value=True), \
+                 patch("openskydive.providers._probe_dexter_ws",
+                       return_value="dexter-1-0.8b") as probe, \
+                 patch("openskydive.providers._dexter_lifecycle_for",
+                       side_effect=AssertionError(
+                           "auto must not start/load Dexter")):
+                prov, note = resolve_provider("auto")
+        self.assertIsInstance(prov, PlannedHybridProvider)
+        self.assertEqual(prov.name, "planned-hybrid")
+        self.assertEqual(prov.llm.name, "openai-compatible")
+        self.assertEqual(prov.realtime.name, "dexter")
+        self.assertEqual(prov.realtime.server_model, "dexter-1-0.8b")
+        self.assertIn("planned-hybrid", note)
+        self.assertIn("OPENAI_API_KEY", note)
+        self.assertIn("model=dexter-1-0.8b", note)
+        self.assertEqual(probe.call_count, 1)
+        self.assertEqual(probe.call_args.args[0], url)
+        self.assertIsNotNone(probe.call_args.kwargs.get("timeout"))
+
+    def test_auto_llm_only_is_openai_compatible(self):
+        with _provider_env(OPENAI_API_KEY="k"):
+            with patch("openskydive.providers._probe_dexter_ws",
+                       side_effect=AssertionError("must not probe")), \
+                 patch("openskydive.providers._dexter_lifecycle_for",
+                       side_effect=AssertionError("must not start Dexter")):
+                prov, note = resolve_provider("auto")
+        self.assertIsInstance(prov, OpenAICompatibleProvider)
+        self.assertEqual(prov.name, "openai-compatible")
+        self.assertIn("OpenAI-compatible provider", note)
+        self.assertIn("OPENAI_API_KEY", note)
+
+    def test_auto_dexter_only_warns_grounding_only(self):
+        url = "ws://127.0.0.1:8766/ws"
+        with _provider_env(OPENSKYDIVE_DEXTER_WS_URL=url):
+            with patch("openskydive.providers._probe_dexter_ws",
+                       side_effect=AssertionError("must not probe")), \
+                 patch("openskydive.providers._dexter_lifecycle_for",
+                       side_effect=AssertionError("must not start Dexter")):
+                prov, note = resolve_provider("auto")
+        self.assertIsInstance(prov, DexterProvider)
+        self.assertEqual(prov.name, "dexter")
+        self.assertEqual(prov.url, url)
+        self.assertIn("dexter provider", note)
+        self.assertIn("pointer/grounding-only", note)
+        self.assertIn("cannot plan/open apps/type", note)
+        self.assertIn("OPENAI_API_KEY", note)
+
+    def test_auto_invalid_dexter_url_falls_back_to_llm(self):
+        with _provider_env(OPENAI_API_KEY="k",
+                           OPENSKYDIVE_DEXTER_WS_URL=(
+                               "https://127.0.0.1:8766/ws")):
+            with patch("openskydive.providers._dexter_deps_available",
+                       return_value=True), \
+                 patch("openskydive.providers._probe_dexter_ws",
+                       side_effect=AssertionError("invalid URL must not probe")):
+                prov, note = resolve_provider("auto")
+        self.assertIsInstance(prov, OpenAICompatibleProvider)
+        self.assertEqual(prov.name, "openai-compatible")
+        self.assertIn("OpenAI-compatible provider", note)
+        self.assertIn("planned-hybrid unavailable", note)
+        self.assertIn("using LLM-only", note)
+
+    def test_auto_missing_dexter_deps_falls_back_to_llm(self):
+        with _provider_env(OPENAI_API_KEY="k",
+                           OPENSKYDIVE_DEXTER_WS_URL=(
+                               "ws://127.0.0.1:8766/ws")):
+            with patch("openskydive.providers._dexter_deps_available",
+                       return_value=False), \
+                 patch("openskydive.providers._probe_dexter_ws",
+                       side_effect=AssertionError("no probe without deps")):
+                prov, note = resolve_provider("auto")
+        self.assertIsInstance(prov, OpenAICompatibleProvider)
+        self.assertIn("optional dependencies are missing", note)
+        self.assertIn("using LLM-only", note)
+
+    def test_auto_probe_failure_falls_back_to_llm(self):
+        with _provider_env(OPENAI_API_KEY="k",
+                           OPENSKYDIVE_DEXTER_WS_URL=(
+                               "ws://127.0.0.1:8766/ws")):
+            with patch("openskydive.providers._dexter_deps_available",
+                       return_value=True), \
+                 patch("openskydive.providers._probe_dexter_ws",
+                       side_effect=ProviderError("no Dexter-1 server")):
+                prov, note = resolve_provider("auto")
+        self.assertIsInstance(prov, OpenAICompatibleProvider)
+        self.assertIn("planned-hybrid unavailable", note)
+        self.assertIn("no Dexter-1 server", note)
+        self.assertIn("using LLM-only", note)
+
+    def test_explicit_backends_unchanged_when_keys_and_url_set(self):
+        from openskydive.providers import HybridProvider, PlannedHybridProvider
+        url = "ws://127.0.0.1:8766/ws"
+        with _provider_env(OPENAI_API_KEY="k",
+                           OPENSKYDIVE_DEXTER_WS_URL=url):
+            with patch("openskydive.providers._dexter_deps_available",
+                       return_value=True), \
+                 patch("openskydive.providers._probe_dexter_ws",
+                       return_value="dexter-1-0.8b") as probe, \
+                 patch("openskydive.providers._dexter_lifecycle_for",
+                       return_value=None):
+                dex, dex_note = resolve_provider("dexter")
+                self.assertEqual(probe.call_args_list[0].args, (url,))
+                self.assertEqual(probe.call_args_list[0].kwargs, {})
+                llm, _ = resolve_provider("openai-compatible")
+                planned, _ = resolve_provider("planned")
+                hybrid, _ = resolve_provider("hybrid")
+                mock, _ = resolve_provider("mock")
+                self.assertIsInstance(dex, DexterProvider)
+                self.assertIn("model=dexter-1-0.8b", dex_note)
+        self.assertIsInstance(llm, OpenAICompatibleProvider)
+        self.assertIsInstance(planned, PlannedHybridProvider)
+        self.assertEqual(planned.realtime.name, "dexter")
+        self.assertEqual(planned.llm.name, "openai-compatible")
+        self.assertIsInstance(hybrid, HybridProvider)
+        self.assertIsInstance(mock, MockProvider)
+        self.assertEqual(mock.name, "mock")
+
+    def test_explicit_planned_with_bad_dexter_keeps_llm_planned_wrapper(self):
+        from openskydive.providers import PlannedHybridProvider
+        with _provider_env(OPENAI_API_KEY="k",
+                           OPENSKYDIVE_DEXTER_WS_URL=(
+                               "https://127.0.0.1:8766/ws")):
+            prov, note = resolve_provider("planned")
+        self.assertIsInstance(prov, PlannedHybridProvider)
+        self.assertIsNone(prov.realtime)
+        self.assertEqual(prov.llm.name, "openai-compatible")
+        self.assertIn("dexter unavailable", note)
 
     def test_action_validation(self):
         with self.assertRaises(ValueError):
@@ -2379,8 +3158,9 @@ class TestProviderCaches(unittest.TestCase):
 
 
 class TestProviderRedaction(unittest.TestCase):
-    SECRET_URL = ("ws://alice:supersecretpw@127.0.0.1:1/ws"
-                  "?token=tok-abcdef123")
+    SECRET_URL = "ws://127.0.0.1:1/ws?token=tok-abcdef123"
+    CREDENTIAL_URL = ("ws://alice:supersecretpw@127.0.0.1:1/ws"
+                      "?token=tok-abcdef123")
 
     def test_dexter_connect_fresh_expected_config_redacts_url(self):
         msgpack, _ = _dexter_deps()
@@ -2391,7 +3171,6 @@ class TestProviderRedaction(unittest.TestCase):
             with self.assertRaises(ProviderError) as cm:
                 provider.plan("click the box", FRAME, [])
             text = str(cm.exception)
-            self.assertNotIn("supersecretpw", text)
             self.assertNotIn("tok-abcdef123", text)
             self.assertIn("[redacted]", text)
             self.assertTrue(ws.closed)
@@ -2414,7 +3193,6 @@ class TestProviderRedaction(unittest.TestCase):
             with self.assertRaises(ProviderError) as cm:
                 provider.plan("click the box", FRAME, [])
             text = str(cm.exception)
-            self.assertNotIn("supersecretpw", text)
             self.assertNotIn("tok-abcdef123", text)
             self.assertIn("[redacted]", text)
         finally:
@@ -2444,21 +3222,62 @@ class TestProviderRedaction(unittest.TestCase):
             with self.assertRaises(ProviderError) as cm:
                 _probe_dexter_ws(self.SECRET_URL, timeout=0.1)
         text = str(cm.exception)
-        self.assertNotIn("supersecretpw", text)
         self.assertNotIn("tok-abcdef123", text)
         self.assertIn("[redacted]", text)
 
-    def test_d1_omni_unreachable_error_redacts_url(self):
+    def test_dexter_credential_url_rejected_without_leak(self):
+        connected = []
+        provider = DexterProvider(
+            url=self.CREDENTIAL_URL,
+            ws_connect=lambda *a, **k: connected.append(True),
+        )
+        with self.assertRaises(ProviderError) as cm:
+            provider.plan("click the box", FRAME, [])
+        text = str(cm.exception)
+        self.assertEqual(connected, [])
+        self.assertIn("dexter server endpoint rejected", text)
+        self.assertIn("credentials", text)
+        for leaked in ("alice", "supersecretpw", "tok-abcdef123"):
+            self.assertNotIn(leaked, text)
+
+    def test_probe_dexter_credential_url_rejected_without_leak(self):
+        from openskydive.providers import _probe_dexter_ws
+        with patch("openskydive.providers._dexter_ws_connect",
+                   side_effect=AssertionError("must not connect")):
+            with self.assertRaises(ProviderError) as cm:
+                _probe_dexter_ws(self.CREDENTIAL_URL, timeout=0.1)
+        text = str(cm.exception)
+        self.assertIn("dexter server endpoint rejected", text)
+        self.assertIn("credentials", text)
+        for leaked in ("alice", "supersecretpw", "tok-abcdef123"):
+            self.assertNotIn(leaked, text)
+
+    def test_d1_omni_credential_url_rejected_without_leak(self):
         from openskydive.providers import D1OmniProvider
         provider = D1OmniProvider(
             url="http://bob:pwsecret123@127.0.0.1:1/v1/systemone",
+            transport=None, timeout=0.1)
+        with patch("openskydive.providers.urllib.request.urlopen",
+                   side_effect=AssertionError("must not call urlopen")):
+            with self.assertRaises(ProviderError) as cm:
+                provider.plan("click the box", FRAME, [])
+        text = str(cm.exception)
+        self.assertIn("d1-omni endpoint rejected", text)
+        self.assertIn("credentials", text)
+        self.assertNotIn("pwsecret123", text)
+
+    def test_d1_omni_error_formatting_redacts_url_query_token(self):
+        from openskydive.providers import D1OmniProvider
+        provider = D1OmniProvider(
+            url=("http://127.0.0.1:1/v1/systemone"
+                 "?token=querysecret123456"),
             transport=None, timeout=0.1)
         with patch("openskydive.providers.urllib.request.urlopen",
                    side_effect=OSError("connection refused")):
             with self.assertRaises(ProviderError) as cm:
                 provider.plan("click the box", FRAME, [])
         text = str(cm.exception)
-        self.assertNotIn("pwsecret123", text)
+        self.assertNotIn("querysecret123456", text)
         self.assertIn("[redacted]", text)
 
     def _assert_flat_redacted(self, text, leaked):
@@ -2487,12 +3306,14 @@ class TestProviderRedaction(unittest.TestCase):
         from openskydive.providers import D1OmniProvider
         secret = "sk-live-abcdefghijklmnop1234"
         provider = D1OmniProvider(
-            url="http://bob:pwsecret123@127.0.0.1:1/v1/systemone",
+            url=("http://127.0.0.1:1/v1/systemone"
+                 "?token=querysecret123456"),
             transport=None, timeout=0.1)
         with patch("openskydive.providers.urllib.request.urlopen",
                    side_effect=OSError(
                        f"refused\nAuthorization: Bearer {secret}\r\n"
-                       "https://host/path?token=querysecret123456")):
+                       "https://bob:pwsecret123@host/path"
+                       "?token=querysecret123456")):
             with self.assertRaises(ProviderError) as cm:
                 provider.plan("click", FRAME, [])
         self._assert_flat_redacted(
@@ -2513,6 +3334,98 @@ class TestProviderRedaction(unittest.TestCase):
                 with self.assertRaises(ProviderError) as cm:
                     provider._command_transport("click", b"\x89PNG", None)
         self._assert_flat_redacted(str(cm.exception), (secret,))
+
+
+class TestLocalProviderEndpointPolicy(unittest.TestCase):
+    def test_dexter_rejects_non_loopback_wss_and_credential_urls(self):
+        bad_urls = (
+            "wss://127.0.0.1:8765/ws",
+            "ws://203.0.113.10:8765/ws",
+            "ws://10.0.0.5:8765/ws",
+            "ws://[::1]:0/ws",
+            "ws://127.0.0.1:abc/ws",
+            "http://127.0.0.1:8765/ws",
+            "ws://alice:supersecretpw@127.0.0.1:8765/ws",
+            "ws://127.0.0.1:8765/ws\nInjected: yes",
+        )
+        for url in bad_urls:
+            with self.subTest(url=url):
+                connected = []
+                provider = DexterProvider(
+                    url=url,
+                    ws_connect=lambda *a, **k: connected.append(True),
+                )
+                with self.assertRaises(ProviderError) as cm:
+                    provider.plan("click the box", FRAME, [])
+                text = str(cm.exception)
+                self.assertIn("dexter server endpoint rejected", text)
+                self.assertEqual(connected, [])
+                self.assertNotIn("supersecretpw", text)
+                self.assertNotIn(url, text)
+                # Validation also guards the internal fresh-connect entry.
+                with self.assertRaises(ProviderError):
+                    provider._connect_fresh(None, None, [], 1, 1, None)
+
+    def test_dexter_probe_rejects_policy_violations_before_connect(self):
+        from openskydive.providers import _probe_dexter_ws
+        for url in (
+            "wss://127.0.0.1:8765/ws",
+            "ws://203.0.113.10:8765/ws",
+            "http://127.0.0.1:8765/ws",
+            "ws://alice:supersecretpw@127.0.0.1:8765/ws",
+        ):
+            with self.subTest(url=url):
+                with patch("openskydive.providers._dexter_ws_connect",
+                           side_effect=AssertionError("must not connect")):
+                    with self.assertRaises(ProviderError) as cm:
+                        _probe_dexter_ws(url, timeout=0.1)
+                text = str(cm.exception)
+                self.assertIn("dexter server endpoint rejected", text)
+                self.assertNotIn("supersecretpw", text)
+                self.assertNotIn(url, text)
+
+    def test_dexter_lifecycle_rejects_non_policy_urls(self):
+        from openskydive.providers import _dexter_lifecycle_for
+        for url in (
+            "wss://127.0.0.1:18765/ws",
+            "ws://203.0.113.10:18765/ws",
+            "ws://alice:supersecretpw@127.0.0.1:18765/ws",
+        ):
+            with self.subTest(url=url):
+                self.assertIsNone(_dexter_lifecycle_for(url))
+
+    def test_d1_rejects_non_loopback_and_bad_schemes_without_urlopen(self):
+        from openskydive.providers import D1OmniProvider
+        bad_urls = (
+            "http://203.0.113.10/v1/systemone",
+            "https://10.0.0.5/v1/systemone",
+            "ws://127.0.0.1:18080/v1/systemone",
+            "http://127.0.0.1:99999/v1/systemone",
+            "https://127.0.0.1:18080/v1/systemone\nInjected: yes",
+            "http://bob:hunter2secret@127.0.0.1:18080/v1/systemone",
+        )
+        for url in bad_urls:
+            with self.subTest(url=url):
+                provider = D1OmniProvider(url=url, transport=None, timeout=0.1)
+                with patch("openskydive.providers.urllib.request.urlopen",
+                           side_effect=AssertionError("must not call urlopen")):
+                    with self.assertRaises(ProviderError) as cm:
+                        provider._http_transport({})
+                text = str(cm.exception)
+                self.assertIn("d1-omni endpoint rejected", text)
+                self.assertNotIn("hunter2secret", text)
+                self.assertNotIn(url, text)
+
+    def test_d1_allows_local_https_loopback(self):
+        from openskydive.providers import D1OmniProvider
+        provider = D1OmniProvider(
+            url="https://127.0.0.1:1/v1/systemone",
+            transport=None, timeout=0.1)
+        with patch("openskydive.providers.urllib.request.urlopen",
+                   side_effect=OSError("connection refused")):
+            with self.assertRaises(ProviderError) as cm:
+                provider.plan("click", FRAME, [])
+        self.assertIn("d1-omni server unreachable", str(cm.exception))
 
 
 if __name__ == "__main__":

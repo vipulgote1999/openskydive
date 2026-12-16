@@ -41,13 +41,23 @@ import hashlib
 import io
 from collections import OrderedDict, deque
 import json
+import logging
 import os
 import re
 import threading
+import time
+import urllib.error
 import urllib.request
+from urllib.parse import parse_qsl, quote_plus, urlparse, urlsplit
 import uuid
 
+from . import logging_utils as _logging_utils
 from .actions import Action
+from .netpolicy import (
+    URLPolicyError,
+    validate_local_provider_url,
+    validate_realtime_ws_url,
+)
 from .redact import redact
 from .frames import Frame, encode_png, frame_png
 
@@ -138,8 +148,356 @@ def _redact_error(value, extra=()) -> str:
     return _LINE_BREAK_RE.sub(" ", text)
 
 
+def _logging_active() -> bool:
+    try:
+        return _logging_utils.get_logging_state() is not None
+    except Exception:
+        return False
+
+
+def _remember_secret(value) -> None:
+    """Remember a non-trivial credential so logging scrubs it everywhere."""
+    try:
+        if isinstance(value, str) and len(value) >= 8:
+            _logging_utils.remember_secret(value)
+    except Exception:
+        pass
+
+
+def _remember_url_secrets(url) -> None:
+    try:
+        parsed = urlsplit(str(url))
+        for key, value in parse_qsl(parsed.query, keep_blank_values=True):
+            low = str(key).lower()
+            if any(tok in low for tok in ("token", "key", "secret",
+                                          "password", "sig")):
+                _remember_secret(value)
+    except Exception:
+        pass
+
+
+def _safe_log_endpoint(url, *secrets) -> str:
+    """Return a log-safe endpoint string without credentials/query tokens."""
+    try:
+        text = str(url)
+    except Exception:
+        return "<unprintable>"
+    try:
+        text = re.sub(r"(?i)(://)[^/@?#]*@", r"\1[redacted]@", text)
+        if "?" in text:
+            text = text.split("?", 1)[0] + "?[redacted]"
+        if "#" in text:
+            text = text.split("#", 1)[0] + "#[redacted]"
+        extras = tuple(
+            secret for secret in secrets
+            if isinstance(secret, str) and len(secret) >= 8
+        )
+        return _logging_utils.redact(text, extras)
+    except Exception:
+        try:
+            return _logging_utils.redact(str(url))
+        except Exception:
+            return "[redacted]"
+
+
+def _log_provider_event(event: str, data=None, *,
+                        level: int = logging.DEBUG,
+                        component: str = "provider") -> None:
+    if not _logging_active():
+        return
+    try:
+        _logging_utils.log_event(
+            "provider", event, data or {}, level=level, component=component)
+    except Exception:
+        pass
+
+
+def _actions_log(actions) -> list[dict]:
+    out = []
+    for action in list(actions or []):
+        try:
+            out.append({
+                "kind": action.kind,
+                "args": dict(action.args),
+                "source": getattr(action, "source", ""),
+            })
+        except Exception:
+            out.append({"kind": str(action)})
+    return out
+
+
+def _frame_meta(frame) -> dict:
+    return {
+        "seq": getattr(frame, "seq", None),
+        "width": getattr(frame, "width", None),
+        "height": getattr(frame, "height", None),
+        "source": getattr(frame, "source", None),
+    }
+
+
+def _strip_media_fields(obj):
+    """Replace raw base64 audio/image/frame strings with metadata only."""
+    if isinstance(obj, dict):
+        out = {}
+        for key, value in obj.items():
+            low = str(key).lower()
+            media_key = (
+                low in ("audio", "frame", "jpeg", "image", "png")
+                or "b64" in low or "base64" in low
+                or "jpeg" in low or "png" in low
+            )
+            if media_key and isinstance(value, str):
+                out[key] = {
+                    "omitted": True,
+                    "chars": len(value),
+                    "sha256": hashlib.sha256(
+                        value.encode("utf-8", "replace")).hexdigest(),
+                }
+            else:
+                out[key] = _strip_media_fields(value)
+        return out
+    if isinstance(obj, (list, tuple)):
+        return [_strip_media_fields(item) for item in obj]
+    return obj
+
+
+def _validate_dexter_endpoint(url: str) -> None:
+    """Reject non-loopback / credential-bearing Dexter websocket URLs.
+
+    Dexter is a local backend: only ``ws://`` loopback endpoints without
+    userinfo are accepted (never ``wss://`` or remote hosts).  The raised
+    ProviderError carries only a fixed policy reason, never the raw URL.
+    """
+    try:
+        validate_local_provider_url(url, allowed_schemes=("ws",))
+    except URLPolicyError as exc:
+        raise ProviderError(
+            f"dexter server endpoint rejected: {_redact_error(exc)}"
+        ) from exc
+
+
 def _centre(frame: Frame) -> tuple[int, int]:
     return (max(0, frame.width // 2), max(0, frame.height // 2)) if frame.width else (640, 400)
+
+
+# Mock planner instruction parsing.  Word lists keep a single captured app
+# name from swallowing the rest of a multi-clause task sentence (live bug:
+# "open Chrome navigate to YouTube then search ..." became one gtk-launch
+# app name).  Generic browser names are canonicalised to Chrome because
+# backends map Chrome and "browser" is not a launchable desktop id.
+_MOCK_APP_MAX_CHARS = 60
+_MOCK_APP_MAX_WORDS = 4
+_MOCK_APP_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 ._+-]*$")
+_MOCK_APP_STOP_WORDS = frozenset({
+    "and", "then", "navigate", "go", "search", "play", "watch", "find",
+    "look", "type", "write", "say", "click", "press", "open", "in", "on",
+    "to", "into", "at", "for", "with", "using", "from", "by", "via",
+    "activate", "focus", "circle", "highlight", "annotate", "wait",
+})
+_GENERIC_BROWSER_APPS = frozenset({
+    "browser", "web browser", "internet browser", "default browser",
+})
+_BROWSER_APP_NAMES = frozenset({
+    "chrome", "google chrome", "google-chrome", "chromium",
+    "chromium browser", "firefox", "mozilla firefox", "brave",
+    "brave browser", "microsoft edge", "edge", "opera", "vivaldi",
+}) | _GENERIC_BROWSER_APPS
+_SITE_URLS = {
+    "youtube": "https://www.youtube.com/",
+    "google": "https://www.google.com/",
+    "github": "https://github.com/",
+    "gmail": "https://mail.google.com/",
+    "wikipedia": "https://www.wikipedia.org/",
+}
+_MOCK_EXPLICIT_URL_RE = re.compile(r"https?://[^\s<>\"']+", re.I)
+_MOCK_DOMAIN_RE = re.compile(
+    r"(?<![@\w.-])(?:www\.)?"
+    r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,24}"
+    r"(?::\d{1,5})?(?:/[^\s<>\"']*)?", re.I)
+_MOCK_SEARCH_QUERY_RE = re.compile(
+    r"\b(?:search|look\s+up)\s+(?:for\s+)?(.+?)"
+    r"(?=(?:\s+(?:and(?:\s+then)?|then)\b"
+    r"|\s+(?:play|watch|click|open|type|navigate|press|find)\b"
+    r"|[,;!?\n\r]|\.(?=\s|$)|$))", re.I)
+_MOCK_PLAY_QUERY_RE = re.compile(
+    r"\b(?:play|watch)\s+(.+?)"
+    r"(?=(?:\s+(?:and(?:\s+then)?|then)\b"
+    r"|\s+(?:search|click|open|type|navigate|press|find)\b"
+    r"|[,;!?\n\r]|\.(?=\s|$)|$))", re.I)
+
+
+def _parse_mock_open_app(text: str) -> str | None:
+    """Extract a short app name after ``open``, stopping at punctuation,
+    conjunctions/task verbs and clause prepositions.  Returns None rather
+    than emit an overly long or sentence-like app argument."""
+    m = re.search(r"\bopen\b", text, re.I)
+    if not m:
+        return None
+    tail = text[m.end():].lstrip()
+    if not tail:
+        return None
+    tail = re.split(r"[,;.!?\n\r]+", tail, maxsplit=1)[0].strip()
+    if not tail:
+        return None
+    while True:
+        new = re.sub(r"^(?:the|a|an|up)\s+", "", tail, flags=re.I)
+        if new == tail:
+            break
+        tail = new.strip()
+    words: list[str] = []
+    for token in re.finditer(r"\S+", tail):
+        cleaned = token.group(0).strip("\"'`“”‘’()[]{}")
+        if not cleaned:
+            continue
+        low_tok = cleaned.lower().strip("\"'`“”‘’.,:;!?")
+        if not low_tok:
+            continue
+        if low_tok in _MOCK_APP_STOP_WORDS:
+            break
+        if low_tok == "browser" and words:
+            # Allow "web/internet/default browser"; stop "Chrome browser"
+            # at the trailing generic noun.
+            if " ".join(words).lower() not in {
+                    "web", "internet", "default"}:
+                break
+        words.append(cleaned)
+        if len(words) > 12:
+            break
+    while words and words[-1].lower() in {"app", "application", "program"}:
+        words.pop()
+    app = re.sub(r"\s+", " ", " ".join(words)).strip(" .")
+    if (not app or len(app) > _MOCK_APP_MAX_CHARS
+            or len(app.split()) > _MOCK_APP_MAX_WORDS):
+        return None
+    if not _MOCK_APP_RE.fullmatch(app):
+        return None
+    if app.lower() in _MOCK_APP_STOP_WORDS:
+        return None
+    return app
+
+
+def _clean_mock_query(raw: str, kind: str) -> str | None:
+    q = re.sub(r"\s+", " ", str(raw).strip())
+    q = q.strip("\"'`“”‘’")
+    q = re.sub(r"^please\s+", "", q, flags=re.I)
+    if kind == "play":
+        for _ in range(2):
+            new = re.sub(
+                r"^(?:the|a|an|its|this|that|my|our|some)\s+", "", q,
+                flags=re.I)
+            if new == q:
+                break
+            q = new
+    q = re.sub(
+        r"\s+(?:on|in|at)\s+(?:youtube|google|the\s+web|the\s+browser)\s*$",
+        "", q, flags=re.I)
+    for _ in range(2):
+        new = re.sub(r"\s+(?:videos?|clips?|movies?|songs?)\s*$", "", q,
+                     flags=re.I)
+        if new == q:
+            break
+        q = new
+    q = q.strip(" \t\"'`“”‘’.,;:!?-")
+    return q[:200].rstrip() or None
+
+
+def _extract_mock_browser_query(text: str) -> tuple[str | None, str]:
+    """Return (query, kind) from a search/play clause; kind is 'search',
+    'play' or '' when nothing usable was found."""
+    m = _MOCK_SEARCH_QUERY_RE.search(text)
+    if m:
+        q = _clean_mock_query(m.group(1), "search")
+        if q:
+            return q, "search"
+    m = _MOCK_PLAY_QUERY_RE.search(text)
+    if m:
+        q = _clean_mock_query(m.group(1), "play")
+        if q:
+            return q, "play"
+    return None, ""
+
+
+def _normalize_mock_url(raw: str) -> str | None:
+    raw = raw.strip().strip("\"'<>").rstrip(".,;:!?)]}'\"")
+    if not raw:
+        return None
+    if not re.match(r"^[a-z][a-z0-9+.-]*://", raw, re.I):
+        raw = "https://" + raw
+    try:
+        parsed = urlparse(raw)
+    except Exception:
+        return None
+    if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
+        return None
+    return raw
+
+
+def _extract_mock_browser_url(text: str) -> str | None:
+    m = _MOCK_EXPLICIT_URL_RE.search(text)
+    if m:
+        url = _normalize_mock_url(m.group(0))
+        if url:
+            return url
+    m = _MOCK_DOMAIN_RE.search(text)
+    if m:
+        return _normalize_mock_url(m.group(0))
+    return None
+
+
+def _mock_search_url(query: str, youtube: bool) -> str:
+    encoded = quote_plus(query)
+    if youtube:
+        return ("https://www.youtube.com/results?search_query=" + encoded)
+    return "https://www.google.com/search?q=" + encoded
+
+
+def _detect_mock_site(low: str) -> str | None:
+    if re.search(r"\byoutube\b|\byoutu\.be\b", low):
+        return "youtube"
+    for site in _SITE_URLS:
+        if re.search(rf"\b{re.escape(site)}\b", low):
+            return site
+    return None
+
+
+def _mock_browser_actions(text: str, low: str,
+                          app: str) -> list[Action] | None:
+    """Deterministic browser-navigation script for common mock commands.
+
+    Opens the browser, focuses the address bar, types a safe http(s) URL
+    (a deterministic search-results URL for search/play clauses) and
+    presses Return.  Never fabricates click coordinates for a video or
+    search result; later grounding is left to a real planner."""
+    if app.lower() not in _BROWSER_APP_NAMES:
+        return None
+    query, query_kind = _extract_mock_browser_query(text)
+    site = _detect_mock_site(low)
+    url = _extract_mock_browser_url(text)
+    if url is not None:
+        try:
+            parsed = urlparse(url)
+            host = (parsed.hostname or "").lower()
+        except Exception:
+            parsed, host = None, ""
+        is_youtube = (host == "youtube.com"
+                      or host.endswith(".youtube.com")
+                      or host == "youtu.be")
+        if (is_youtube and query and parsed is not None
+                and parsed.path in ("", "/") and not parsed.query):
+            url = _mock_search_url(query, True)
+    elif query:
+        use_youtube = site == "youtube" or query_kind == "play"
+        url = _mock_search_url(query, use_youtube)
+    elif site:
+        url = _SITE_URLS[site]
+    if not url:
+        return None
+    return [
+        Action("open_app", {"app": app}, "mock"),
+        Action("key", {"keys": ["ctrl", "l"]}, "mock"),
+        Action("type", {"text": url}, "mock"),
+        Action("key", {"keys": ["Return"]}, "mock"),
+    ]
 
 
 class MockProvider:
@@ -163,18 +521,57 @@ class MockProvider:
         return self.plan(instruction, frames[-1], history)
 
     def plan(self, instruction: str, frame: Frame, history: list[str]) -> list[Action]:
-        script = self._script(instruction, frame)
-        # History-aware step planner: the session re-asks after every
-        # action with a fresh frame; return only the NEXT unexecuted
-        # action so the loop is closed (perceive -> act -> perceive).
-        from collections import Counter
-        done = Counter(history)
-        for action in script:
-            if done[action.describe()] > 0:
-                done[action.describe()] -= 1
-            else:
-                return [action]
-        return []
+        active = _logging_active()
+        start = time.perf_counter() if active else 0.0
+        call_id = _logging_utils.new_call_id() if active else None
+        selected: list[Action] = []
+        script: list[Action] = []
+        error_for_log = None
+        try:
+            script = self._script(instruction, frame)
+            # History-aware step planner: the session re-asks after every
+            # action with a fresh frame; return only the NEXT unexecuted
+            # action so the loop is closed (perceive -> act -> perceive).
+            from collections import Counter
+            done = Counter(history)
+            for action in script:
+                if done[action.describe()] > 0:
+                    done[action.describe()] -= 1
+                else:
+                    selected = [action]
+                    break
+            return selected
+        except BaseException as exc:
+            error_for_log = _redact_error(exc)
+            raise
+        finally:
+            if active:
+                try:
+                    _logging_utils.log_model_call(
+                        "provider.mock",
+                        model="mock",
+                        backend="mock",
+                        endpoint="local:mock",
+                        request={
+                            "model": "mock",
+                            "instruction": instruction,
+                            "history": list(history)[-10:],
+                            "frame": _frame_meta(frame),
+                        },
+                        response={
+                            "actions": _actions_log(selected),
+                            "script_actions": _actions_log(script),
+                            "action_count": len(selected),
+                        },
+                        duration_ms=(time.perf_counter() - start) * 1000.0,
+                        status="error" if error_for_log is not None else "ok",
+                        error=error_for_log,
+                        extra={"mock": True, "demo": True,
+                               "script_length": len(script)},
+                        call_id=call_id,
+                    )
+                except Exception:
+                    pass
 
     def _script(self, instruction: str, frame: Frame) -> list[Action]:
         text = instruction.strip()
@@ -214,9 +611,14 @@ class MockProvider:
             acts.append(Action("activate_window",
                                {"title": m.group(1).strip()}, self.name))
 
-        m = re.search(r"open ([a-z0-9 ._-]+?)(?:,| and |$)", low)
-        if m:
-            acts.append(Action("open_app", {"app": m.group(1).strip()}, self.name))
+        app = _parse_mock_open_app(text)
+        if app:
+            if app.lower() in _GENERIC_BROWSER_APPS:
+                app = "Chrome"
+            browser_acts = _mock_browser_actions(text, low, app)
+            if browser_acts is not None:
+                return browser_acts
+            acts.append(Action("open_app", {"app": app}, self.name))
 
         m = re.search(r"(?:circle|highlight|annotate).{0,40}?(?:at (\d+)[ ,](\d+)|save button|button)", low)
         if m:
@@ -247,7 +649,8 @@ _SYSTEM = (
     "You are the planner of a desktop computer-use agent. Reply with ONLY "
     "JSON: {\"actions\":[{\"kind\":..., ...args}]}. Allowed kinds: move, "
     "click, double_click, right_click, drag, scroll, type, key, wait, "
-    "open_app, activate_window, annotate, overlay_text. Coordinates are integer pixels "
+    "open_app, open_url, activate_window, annotate, overlay_text, speak. "
+    "Coordinates are integer pixels "
     "in the SENT image's pixel space (dimensions stated in the "
     "user message; images may be downscaled for transport and the "
     "harness converts your coordinates back to screen pixels). "
@@ -259,14 +662,28 @@ _SYSTEM = (
     "Arg schemas: move/click/double_click/right_click {x,y}; "
     "drag {x1,y1,x,y}; scroll {direction:up|down, amount}; "
     "type {text}; key {keys:[...]}; wait {seconds}; "
-    "open_app {app}; activate_window {title}; "
+    "open_url {url}; open_app {app}; activate_window {title}; "
     "annotate {x,y,radius,label}; "
     "overlay_text {text}; speak {text}. "
+    "Continue working until the user's requested result is actually "
+    "achieved on screen (for example, a video is playing or the "
+    "requested content is visible). Never claim the task is done or "
+    "return empty actions after merely opening an app, site, or URL. "
+    "If the requested native app is absent or unavailable, open or "
+    "focus a browser (e.g. Google Chrome), navigate to the website, "
+    "then perform the needed search/click/play steps there; use "
+    "open_url {url} when appropriate. Browser navigation is "
+    "multi-step: open/focus Chrome, press ctrl+L to focus the address "
+    "bar, type the URL, press Return, wait briefly and re-read the next "
+    "frame, then click the target or search box and verify the result. "
+    "If an action fails or has no effect, do not repeat it blindly: "
+    "inspect the next frame and try an alternative route, app, "
+    "website, or tool. "
     "Return at most ONE action per reply: the single next step. "
     "You are re-asked after every action with a fresh frame and a list "
-    "of already executed actions. If the task is already complete — "
-    "the requested action was already executed and the screen "
-    "confirms it — reply with an empty actions list "
+    "of already executed actions and failed attempts. If the task is "
+    "already complete — the requested result is actually achieved and "
+    "the screen confirms it — reply with an empty actions list "
     "({\"actions\": []}) to finish. Do not repeat an already executed "
     "action unless the screen clearly shows it had no effect. "
     "In native dialogs (Save/Open/confirm), if Enter does not "
@@ -286,17 +703,31 @@ _PLAN_SYSTEM = (
     "{\"actions\":[{\"kind\":..., ...args}, ...]} containing the "
     "complete ordered list of steps to finish the task, in order. Allowed "
     "kinds: move, click, double_click, right_click, drag, scroll, "
-    "type, key, wait, open_app, activate_window, annotate, overlay_text, speak. "
+    "type, key, wait, open_app, open_url, activate_window, annotate, "
+    "overlay_text, speak. "
     "Arg schemas: move/click/double_click/right_click {x,y} (plus "
     "optional target description); drag {x1,y1,x,y}; "
     "scroll {direction:up|down, amount}; type {text}; key {keys:[...]}; "
-    "wait {seconds}; open_app {app}; activate_window {title}; annotate {x,y,radius,label}; "
+    "wait {seconds}; open_url {url}; open_app {app}; "
+    "activate_window {title}; annotate {x,y,radius,label}; "
     "overlay_text {text}; speak {text}. Coordinates are integer "
     "pixels in the SENT image's pixel space (dimensions stated in "
     "the user message; the harness converts back). For pointer steps, "
     "include a short target description when you can (args.target) — "
     "a grounding model will localize it live. Keep the plan minimal "
-    "and deliberate. In native dialogs (Save/Open/confirm), if Enter "
+    "and deliberate, but continue working until the user's requested "
+    "result is actually achieved on screen (for example, a video is "
+    "playing or the requested content is visible): never stop after "
+    "merely opening an app, site, or URL. If the requested native app "
+    "is absent or unavailable, open or focus a browser (e.g. Google "
+    "Chrome), navigate to the website, then include the search/click/"
+    "play steps there; use open_url {url} when appropriate. Browser "
+    "navigation is multi-step: open/focus Chrome, press ctrl+L to "
+    "focus the address bar, type the URL, press Return, wait briefly "
+    "and re-read the frame, then click the target or search box and "
+    "verify the result. If an action fails, do not repeat it blindly: "
+    "try an alternative route, app, website, or tool. In native "
+    "dialogs (Save/Open/confirm), if Enter "
     "does not confirm, use the button mnemonic via a key action "
     "(e.g. alt+s activates Save), or Tab to the default button and "
     "press Space. On Linux use ctrl+... shortcuts (not cmd); avoid "
@@ -325,19 +756,50 @@ def _dims_context(frame: Frame, factor: float) -> str | None:
             f"{int((frame.height // 2) / factor)})).")
 
 
+_FAILED_ENTRY_RE = re.compile(r"^\[?\s*failed\b", re.I)
+
+
+def _is_failure_history_entry(entry: str) -> bool:
+    """True when a history entry records a failed action attempt.
+
+    Sessions may record failures as ``FAILED: <action> — <reason>`` or
+    include an ``action-failed`` marker.  Those attempts must be shown
+    to the planner as failures (choose an alternative) rather than as
+    successfully executed actions."""
+    text = str(entry).strip()
+    if not text:
+        return False
+    if _FAILED_ENTRY_RE.match(text):
+        return True
+    return "action-failed" in text.lower()
+
+
 def _done_context(history) -> str | None:
-    """'Already executed' text part for plan payloads (termination
-    teaching): lists recent executed actions for the model.
+    """'Already executed' and failure context for plan payloads.
+
+    Lists recent successfully executed actions and, separately, recent
+    failed attempts so the model can choose an alternative instead of
+    blindly repeating a failed action or treating it as completed.
     Conversation renderings ('user:'/'agent:' prefixes in the shared
     history list) are excluded — they are not executed actions."""
-    done = [str(h) for h in list(history)[-10:]
-            if str(h) and not str(h).startswith(("user:", "agent:"))]
-    if not done:
-        return None
-    return ("Already executed actions (do not repeat these unless the "
+    recent = [str(h) for h in list(history)[-10:]
+              if str(h) and not str(h).startswith(("user:", "agent:"))]
+    done = [h for h in recent if not _is_failure_history_entry(h)]
+    failed = [h for h in recent if _is_failure_history_entry(h)]
+    parts = []
+    if done:
+        parts.append(
+            "Already executed actions (do not repeat these unless the "
             "screen clearly shows they had no effect; if the task is "
             "complete reply with an empty actions list): "
             + "; ".join(done))
+    if failed:
+        parts.append(
+            "Previously failed attempts (do NOT repeat these blindly: "
+            "try an alternative route, app, website, or tool, and keep "
+            "going until the requested result is achieved): "
+            + "; ".join(failed))
+    return "\n".join(parts) if parts else None
 
 
 def _windows_context(window_lister) -> str | None:
@@ -364,15 +826,102 @@ def _windows_context(window_lister) -> str | None:
     return ("Open windows: " + " | ".join(titles))[:300]
 
 
+DEFAULT_MODEL = "deepseek-v4.1-flash"
+DEFAULT_BASE_URL = "https://opencode.ai/zen/go/v1"
+_UNSET = object()
+
+
+def _is_opencode_base_url(base_url: str) -> bool:
+    """True for OpenCode Go/Zen API hosts that default reasoning off."""
+    try:
+        host = (urlparse(str(base_url)).hostname or "").lower()
+    except Exception:
+        return False
+    return host == "opencode.ai" or host.endswith(".opencode.ai")
+
+
+def _env_bool(names: tuple[str, ...], default: bool) -> bool:
+    for name in names:
+        raw = os.environ.get(name)
+        if raw is None:
+            continue
+        value = raw.strip().lower()
+        if not value:
+            continue
+        if value in ("0", "false", "no", "off", "disable", "disabled"):
+            return False
+        if value in ("1", "true", "yes", "on", "enable", "enabled"):
+            return True
+    return default
+
+
+def _response_header(headers, name: str) -> str:
+    if headers is None:
+        return ""
+    try:
+        value = headers.get(name)
+    except Exception:
+        value = None
+    if value is None:
+        try:
+            value = headers.get(name.lower())
+        except Exception:
+            value = None
+    if value is None:
+        try:
+            items = headers.items()
+        except Exception:
+            items = ()
+        for key, candidate in items:
+            if str(key).lower() == name.lower():
+                value = candidate
+                break
+    return str(value or "")
+
+
 class OpenAICompatibleProvider:
     name = "openai-compatible"
+    DEFAULT_MODEL = DEFAULT_MODEL
+    DEFAULT_BASE_URL = DEFAULT_BASE_URL
 
-    def __init__(self, api_key: str, base_url: str = "https://api.openai.com/v1",
-                 model: str = "gpt-4o-mini", timeout: float = 30.0, transport=None,
-                 image_max_width: int = 960, window_lister=None):
+    def __init__(self, api_key: str, base_url: str = DEFAULT_BASE_URL,
+                 model: str = DEFAULT_MODEL, timeout: float = 30.0, transport=None,
+                 image_max_width: int = 960, window_lister=None,
+                 reasoning_effort: str | None = _UNSET,
+                 stream: bool | None = None):
         self.api_key, self.base_url = api_key, base_url.rstrip("/")
+        _remember_secret(self.api_key)
+        _remember_url_secrets(self.base_url)
         self.model, self.timeout, self.transport = model, timeout, transport
         self.image_max_width = int(image_max_width) if image_max_width else 0
+        # Minimal/no thinking by default on OpenCode Go (DeepSeek V4.1
+        # Flash): reasoning_effort="none" measured 0 reasoning tokens.
+        # Explicit None/"off"/"default"/"" disables the field; an
+        # unset constructor value auto-enables "none" on OpenCode hosts
+        # and omits it elsewhere.  Env values may also be used directly.
+        if reasoning_effort is _UNSET:
+            env_effort = None
+            for env_name in ("OPENSKYDIVE_REASONING_EFFORT",
+                             "OPENAI_REASONING_EFFORT"):
+                if env_name in os.environ:
+                    env_effort = os.environ.get(env_name)
+                    break
+            if env_effort is not None:
+                reasoning_effort = env_effort
+            elif _is_opencode_base_url(self.base_url):
+                reasoning_effort = "none"
+            else:
+                reasoning_effort = None
+        self.reasoning_effort = reasoning_effort
+        # Streaming is preferred for incremental planner output.  An
+        # explicit constructor value wins; otherwise env toggles.
+        if stream is None:
+            stream = _env_bool(("OPENSKYDIVE_STREAM", "OPENAI_STREAM"), True)
+        self.stream = bool(stream)
+        # Last-call response metadata (for logging/UI); no image payloads.
+        self.last_usage = None
+        self.last_finish_reason = None
+        self.last_streamed = False
         # Optional callable returning [{"id","title"}, ...] (e.g. the
         # input backend's list_windows). Settable post-construction by
         # the session wiring; read lazily per plan call, uncaching.
@@ -445,25 +994,214 @@ class OpenAICompatibleProvider:
             max_w = int(os.environ.get("OPENSKYDIVE_IMAGE_MAX_WIDTH", "960"))
         except ValueError:
             max_w = 960
+        reasoning_effort = _UNSET
+        for env_name in ("OPENSKYDIVE_REASONING_EFFORT",
+                         "OPENAI_REASONING_EFFORT"):
+            if env_name in os.environ:
+                reasoning_effort = os.environ.get(env_name)
+                break
         return cls(key,
-                   os.environ.get("OPENAI_BASE_URL", "https://api.openai.com/v1"),
-                   os.environ.get("OPENAI_MODEL", "gpt-4o-mini"),
-                   timeout=timeout, image_max_width=max_w)
+                   os.environ.get("OPENAI_BASE_URL") or DEFAULT_BASE_URL,
+                   os.environ.get("OPENAI_MODEL") or DEFAULT_MODEL,
+                   timeout=timeout, image_max_width=max_w,
+                   reasoning_effort=reasoning_effort)
+
+    def _reasoning_effort_value(self) -> str | None:
+        value = getattr(self, "reasoning_effort", None)
+        if value is None or value is False:
+            return None
+        if isinstance(value, str):
+            value = value.strip()
+            if not value or value.lower() in ("off", "default"):
+                return None
+            return value
+        return str(value)
+
+    def _stream_enabled(self) -> bool:
+        value = getattr(self, "stream", None)
+        if value is None:
+            return True
+        if isinstance(value, str):
+            low = value.strip().lower()
+            return low not in ("", "0", "false", "no", "off", "disable",
+                               "disabled")
+        return bool(value)
+
+    def _sse_handle_line(self, line: str, parts: list[str],
+                         state: dict) -> None:
+        if state.get("done"):
+            return
+        if line.endswith("\r"):
+            line = line[:-1]
+        if not line or line.startswith(":"):
+            return
+        if not line.startswith("data:"):
+            return
+        value = line[5:]
+        if value.startswith(" "):
+            value = value[1:]
+        value = value.strip()
+        if not value:
+            return
+        if value == "[DONE]":
+            state["done"] = True
+            return
+        state["saw_data"] = True
+        try:
+            obj = json.loads(value)
+        except Exception:
+            return  # tolerate malformed/partial event data
+        if not isinstance(obj, dict):
+            return
+        err = obj.get("error")
+        if err:
+            raise ProviderError(
+                "provider stream error: "
+                + _redact_error(err, extra=(self.api_key,)))
+        usage = obj.get("usage")
+        if isinstance(usage, dict):
+            state["usage"] = usage
+        choices = obj.get("choices")
+        if isinstance(choices, list) and choices:
+            choice = choices[0]
+            if not isinstance(choice, dict):
+                return
+            finish = choice.get("finish_reason")
+            if finish is not None:
+                state["finish_reason"] = finish
+            delta = choice.get("delta")
+            if isinstance(delta, dict):
+                chunk = delta.get("content")
+                if isinstance(chunk, str) and chunk:
+                    parts.append(chunk)
+            else:
+                message = choice.get("message")
+                if isinstance(message, dict):
+                    chunk = message.get("content")
+                    if isinstance(chunk, str) and chunk:
+                        parts.append(chunk)
+
+    @staticmethod
+    def _sse_result(parts: list[str], state: dict) -> dict:
+        return {
+            "choices": [{
+                "message": {"content": "".join(parts)},
+                "finish_reason": state.get("finish_reason"),
+            }],
+            "usage": state.get("usage"),
+            "_streamed": True,
+        }
+
+    def _parse_sse_text(self, text: str) -> dict:
+        parts: list[str] = []
+        state: dict = {}
+        for line in text.splitlines():
+            self._sse_handle_line(line, parts, state)
+            if state.get("done"):
+                break
+        return self._sse_result(parts, state)
+
+    def _read_sse_response(self, resp) -> dict:
+        parts: list[str] = []
+        state: dict = {}
+        raw_lines: list[str] = []
+        readline = getattr(resp, "readline", None)
+        deadline = (time.monotonic() + self.timeout
+                    if self.timeout and self.timeout > 0 else None)
+        if callable(readline):
+            while not state.get("done"):
+                if deadline is not None and time.monotonic() > deadline:
+                    raise ProviderError("provider stream timed out")
+                raw = readline()
+                if not raw:
+                    break
+                if isinstance(raw, (bytes, bytearray)):
+                    line = bytes(raw).decode("utf-8", "replace")
+                else:
+                    line = str(raw)
+                line = line.rstrip("\r\n")
+                raw_lines.append(line)
+                self._sse_handle_line(line, parts, state)
+        else:
+            raw = resp.read()
+            if isinstance(raw, (bytes, bytearray)):
+                raw = bytes(raw).decode("utf-8", "replace")
+            for line in str(raw).splitlines():
+                raw_lines.append(line)
+                self._sse_handle_line(line, parts, state)
+                if state.get("done"):
+                    break
+        if not state.get("saw_data") and not state.get("done"):
+            # Some gateways declare event-stream but still return plain JSON.
+            try:
+                data = json.loads("\n".join(raw_lines))
+            except Exception:
+                data = None
+            if isinstance(data, dict):
+                return data
+        return self._sse_result(parts, state)
 
     def _http(self, payload: dict) -> dict:
         if self.transport is not None:
             return self.transport(payload)
+        streaming = bool(payload.get("stream"))
         req = urllib.request.Request(
             f"{self.base_url}/chat/completions",
             data=json.dumps(payload).encode(),
             headers={"Content-Type": "application/json",
+                     "Accept": ("text/event-stream" if streaming
+                                else "application/json"),
                      "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) "
                                    "AppleWebKit/537.36 (KHTML, like Gecko) "
                                    "Chrome/126.0 Safari/537.36",
                      "x-opencode-session": self._session_id,
                      "Authorization": f"Bearer {self.api_key}"})
-        with urllib.request.urlopen(req, timeout=self.timeout) as resp:
-            return json.loads(resp.read().decode())
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+                headers = getattr(resp, "headers", None)
+                ctype = _response_header(headers, "Content-Type")
+                if "text/event-stream" in ctype.lower():
+                    return self._read_sse_response(resp)
+                raw = resp.read()
+                if isinstance(raw, (bytes, bytearray)):
+                    raw = bytes(raw).decode("utf-8", "replace")
+                return json.loads(str(raw))
+        except ProviderError:
+            raise
+        except urllib.error.HTTPError as exc:
+            body = ""
+            try:
+                raw = exc.read(2048)
+                if isinstance(raw, (bytes, bytearray)):
+                    raw = bytes(raw).decode("utf-8", "replace")
+                body = _redact_error(raw, extra=(self.api_key,))[:500]
+            except Exception:
+                body = ""
+            detail = f": {body}" if body else ""
+            raise ProviderError(
+                f"provider HTTP {exc.code} error{detail}") from exc
+        except urllib.error.URLError as exc:
+            raise ProviderError(
+                "provider request failed: "
+                + _redact_error(getattr(exc, "reason", exc),
+                                extra=(self.api_key,))) from exc
+
+    def _response_dict(self, data) -> dict:
+        if isinstance(data, dict):
+            return data
+        if isinstance(data, (bytes, bytearray)):
+            data = bytes(data).decode("utf-8", "replace")
+        if isinstance(data, str):
+            text = data.strip()
+            if not text:
+                raise ValueError("empty provider response")
+            if re.search(r"(?m)^\s*data:", text):
+                return self._parse_sse_text(text)
+            parsed = json.loads(text)
+            if isinstance(parsed, dict):
+                return parsed
+            raise ValueError("provider response is not a JSON object")
+        raise ValueError("unexpected provider response type")
 
     def _call_messages(self, messages: list[dict]) -> list[Action]:
         payload = {
@@ -471,25 +1209,91 @@ class OpenAICompatibleProvider:
             "messages": messages,
             "response_format": {"type": "json_object"},
         }
+        if self._stream_enabled():
+            payload["stream"] = True
+            payload["stream_options"] = {"include_usage": True}
+        effort = self._reasoning_effort_value()
+        if effort is not None:
+            payload["reasoning_effort"] = effort
+        self.last_usage = None
+        self.last_finish_reason = None
+        self.last_streamed = False
+        active = _logging_active()
+        call_id = _logging_utils.new_call_id() if active else None
+        start = time.perf_counter() if active else 0.0
+        error_for_log = None
+        raw_content = None
+        parsed_for_log = None
+        actions: list[Action] = []
         try:
-            data = self._http(payload)
-            content = data["choices"][0]["message"]["content"]
-            parsed = json.loads(content)
-        except ProviderError:
-            raise
-        except Exception as exc:
-            raise ProviderError(
-                f"provider request/parse failed: {_redact_error(exc)}") from exc
-        # Tolerant parse (live models occasionally emit malformed
-        # entries like {"wait": 2} or junk): skip bad entries, keep
-        # valid ones — one bad action must not kill the whole plan.
-        actions = []
-        for entry in parsed.get("actions", []) or []:
             try:
-                actions.append(Action.from_dict(entry, self.name))
-            except Exception:
-                continue
-        return actions
+                data = self._response_dict(self._http(payload))
+                self.last_usage = data.get("usage")
+                self.last_streamed = bool(data.get("_streamed"))
+                choices = data.get("choices")
+                if isinstance(choices, list) and choices and isinstance(
+                        choices[0], dict):
+                    self.last_finish_reason = choices[0].get("finish_reason")
+                content = data["choices"][0]["message"]["content"]
+                raw_content = content
+                parsed = json.loads(content)
+                parsed_for_log = parsed
+            except ProviderError:
+                raise
+            except Exception as exc:
+                raise ProviderError(
+                    f"provider request/parse failed: "
+                    f"{_redact_error(exc, extra=(self.api_key,))}") from exc
+            # Tolerant parse (live models occasionally emit malformed
+            # entries like {"wait": 2} or junk): skip bad entries, keep
+            # valid ones — one bad action must not kill the whole plan.
+            for entry in parsed.get("actions", []) or []:
+                try:
+                    actions.append(Action.from_dict(entry, self.name))
+                except Exception:
+                    continue
+            return actions
+        except BaseException as exc:
+            error_for_log = _redact_error(exc, extra=(self.api_key,))
+            raise
+        finally:
+            if active:
+                try:
+                    response_log = {
+                        "content": raw_content,
+                        "parsed": parsed_for_log,
+                        "actions": _actions_log(actions),
+                        "usage": self.last_usage,
+                        "finish_reason": self.last_finish_reason,
+                        "streamed": self.last_streamed,
+                    }
+                    if self.last_streamed and self.last_usage is not None:
+                        response_log["usage_chunk"] = self.last_usage
+                    _logging_utils.log_model_call(
+                        "provider.openai-compatible",
+                        model=self.model,
+                        backend="openai-compatible",
+                        endpoint=_safe_log_endpoint(
+                            f"{self.base_url}/chat/completions",
+                            self.api_key),
+                        request=payload,
+                        response=response_log,
+                        duration_ms=(time.perf_counter() - start) * 1000.0,
+                        status="error" if error_for_log is not None else "ok",
+                        error=error_for_log,
+                        extra={
+                            "timeout": self.timeout,
+                            "stream_requested": self._stream_enabled(),
+                            "reasoning_effort": effort,
+                            "transport": ("injected"
+                                          if self.transport is not None
+                                          else "urllib"),
+                            "provider_session_id": self._session_id,
+                        },
+                        call_id=call_id,
+                    )
+                except Exception:
+                    pass
 
     def _history_messages(self, history) -> list[dict]:
         return [{"role": "assistant", "content": str(past)}
@@ -563,9 +1367,13 @@ class OpenAICompatibleProvider:
                 {"role": "user", "content": [
                     {"type": "text", "text":
                      "Your previous reply had no actions. The task is "
-                     "NOT complete: return the concrete ordered action "
-                     "list now (only return an empty list if the task "
-                     "is truly impossible)."}]},
+                     "NOT complete unless the requested result is "
+                     "actually achieved on screen (for example, a video "
+                     "is playing), not merely because an app, site, or "
+                     "URL was opened. Return the concrete ordered action "
+                     "list now, including alternative steps for any "
+                     "failed attempts (only return an empty list if the "
+                     "task is truly impossible)."}]},
             ]
             actions = _scale_actions(
                 self._call_messages(messages + nudge), factor)
@@ -654,9 +1462,6 @@ _DEXTER_SCROLL_THRESHOLD = 0.5
 _DEXTER_OBS_FRAMES = 12  # obs sent per plan (upstream test client sends 12)
 _DEXTER_JPEG_QUALITY = 88
 _DEXTER_CACHE_MAX = 16
-_UNSET = object()
-
-
 class _DexterConn:
     """One owned Dexter websocket plus its negotiated view state.
 
@@ -782,6 +1587,8 @@ class DexterProvider:
             self._command_bridge = True
         self._ws_connect = ws_connect  # callable(url, **kw) -> conn; tests
         self._key = os.environ.get("OPENSKYDIVE_DEXTER_KEY") or None
+        _remember_secret(self._key)
+        _remember_url_secrets(self.url)
         self.server_model: str | None = None
         self._cursor_norm = (0.5, 0.5)
         self._done_instruction: str | None = None  # complete/impossible latch
@@ -959,7 +1766,22 @@ class DexterProvider:
                 if conn.view_key == (fw, fh) and self._ws_is_open(conn):
                     self._active_conns.add(conn)
                     reused = True
+                    _log_provider_event(
+                        "dexter_connection_reused",
+                        {"endpoint": _safe_log_endpoint(self.url, self._key),
+                         "view_key": [fw, fh]},
+                        component="provider.dexter")
                 else:
+                    reason = ("resolution_changed"
+                              if conn.view_key != (fw, fh) else "stale")
+                    _log_provider_event(
+                        "dexter_connection_dropped",
+                        {"endpoint": _safe_log_endpoint(self.url, self._key),
+                         "reason": reason,
+                         "view_key": (list(conn.view_key)
+                                      if conn.view_key else None)},
+                        level=logging.WARNING,
+                        component="provider.dexter")
                     close_me.append(conn)
                     conn = None
                     self._jpeg_cache.clear()
@@ -980,6 +1802,7 @@ class DexterProvider:
     def _connect_fresh(self, conn: _DexterConn, Image, frames, fw, fh,
                        msgpack) -> None:
         """Open + configure a private websocket, negotiate view, warm up."""
+        _validate_dexter_endpoint(self.url)
         with self._lock:
             if self._closed:
                 raise ProviderError("dexter provider is closed")
@@ -1029,6 +1852,13 @@ class DexterProvider:
             if self._closed:
                 raise ProviderError("dexter provider is closed")
             self.server_model = str(cfg.get("model") or "unknown")
+        _log_provider_event(
+            "dexter_config",
+            {"endpoint": _safe_log_endpoint(self.url, self._key),
+             "model": self.server_model,
+             "protocol_version": DEXTER_PROTOCOL_VERSION,
+             "server_protocol_version": cfg.get("protocol_version")},
+            component="provider.dexter")
         view = {"type": "view",
                 "display": {"x": 0, "y": 0, "w": fw, "h": fh},
                 "wanted": {"x": 0, "y": 0, "w": fw, "h": fh}}
@@ -1066,6 +1896,13 @@ class DexterProvider:
                 raise ProviderError("dexter provider is closed")
             conn.view_state = view_state
             conn.view_key = (fw, fh)
+        _log_provider_event(
+            "dexter_view_negotiated",
+            {"endpoint": _safe_log_endpoint(self.url, self._key),
+             "view_key": [fw, fh],
+             "capture": list(cap_rect),
+             "stretch": stretch},
+            component="provider.dexter")
         jpeg0, _ = self._frame_jpeg(frames[-1], Image, view_state)
         self._vla_send(ws, msgpack, {"type": "warmup", "frame": jpeg0})
         done = self._vla_recv(ws, msgpack)
@@ -1073,9 +1910,14 @@ class DexterProvider:
             raise ProviderError(
                 f"expected warmup_done from dexter server, got "
                 f"{done.get('type')!r}")
+        _log_provider_event(
+            "dexter_warmup_done",
+            {"endpoint": _safe_log_endpoint(self.url, self._key),
+             "view_key": [fw, fh]},
+            component="provider.dexter")
 
     def _vla_plan_attempt(self, conn: _DexterConn, instruction, frames,
-                          Image, msgpack, fw, fh):
+                          Image, msgpack, fw, fh, *, info=None):
         ws = conn.ws
         if ws is None:
             raise ProviderError("dexter connection is not open")
@@ -1083,6 +1925,10 @@ class DexterProvider:
         if view_state is None:
             raise ProviderError("dexter capture view is not negotiated")
         session_id = "osd-" + uuid.uuid4().hex[:12]
+        if info is not None:
+            info["session_id"] = session_id
+            info["view_key"] = (list(conn.view_key)
+                                if conn.view_key is not None else None)
         self._vla_send(ws, msgpack, {"type": "session_begin",
                                      "session_id": session_id})
         ready = self._vla_recv(ws, msgpack)
@@ -1097,6 +1943,16 @@ class DexterProvider:
         jpegs = jpegs[-_DEXTER_OBS_FRAMES:]
         while len(jpegs) < _DEXTER_OBS_FRAMES:
             jpegs.append(jpegs[-1])
+        if info is not None:
+            info["obs_count"] = len(jpegs)
+        _log_provider_event(
+            "dexter_session_begin",
+            {"session_id": session_id,
+             "endpoint": _safe_log_endpoint(self.url, self._key),
+             "protocol_version": DEXTER_PROTOCOL_VERSION,
+             "view_key": info.get("view_key") if info is not None else None,
+             "obs_count": len(jpegs)},
+            component="provider.dexter")
         with self._lock:
             nx, ny = self._cursor_norm
         state = [float(nx), float(ny), 0.0, 0.0, 0.0]
@@ -1143,6 +1999,10 @@ class DexterProvider:
             except Exception:
                 pass
         status = str(actions_msg.get("step_status") or "").lower()
+        if info is not None:
+            info["rows"] = [list(row) for row in rows[-64:]]
+            info["step_status"] = status
+            info["inference_ms"] = actions_msg.get("inference_ms")
         acts = dexter_rows_to_actions(
             rows, view_state["mapping"], fw, fh, self.name)
         self._vla_send(ws, msgpack, {"type": "session_end",
@@ -1159,22 +2019,36 @@ class DexterProvider:
                 f"(expected {session_id!r}, got {ended_sid!r})")
         return acts, status
 
-    def _vla_plan(self, instruction: str, frames: list[Frame]):
+    def _vla_plan(self, instruction: str, frames: list[Frame], *, info=None):
         """Plan through the vla_protocol transport.  One idle connection is
         reused sequentially (config/view/warmup kept); a concurrent call leases
         its own fresh socket.  Retries once fresh if a reused connection went
         stale; any failure/abandonment closes only this call's local socket."""
         self._ensure_open()
+        _validate_dexter_endpoint(self.url)
         msgpack, Image = self._dexter_imports()
         fw, fh = self._frame_size(frames[-1], Image)
         for attempt in range(2):
             conn, reused = self._lease_conn(Image, frames, fw, fh, msgpack)
+            if info is not None:
+                info["attempts"] = attempt + 1
+                info["reused_connection"] = reused
             try:
                 result = self._vla_plan_attempt(
-                    conn, instruction, frames, Image, msgpack, fw, fh)
+                    conn, instruction, frames, Image, msgpack, fw, fh,
+                    info=info)
             except BaseException as exc:
                 self._release_conn(conn, ok=False)
                 if isinstance(exc, ProviderError) and reused and attempt == 0:
+                    _log_provider_event(
+                        "dexter_reconnect_retry",
+                        {"endpoint": _safe_log_endpoint(self.url, self._key),
+                         "attempt": attempt + 1,
+                         "reason": "reused connection failed",
+                         "error": _redact_error(
+                             exc, extra=(self._key or "",))},
+                        level=logging.WARNING,
+                        component="provider.dexter")
                     continue
                 raise
             else:
@@ -1194,28 +2068,64 @@ class DexterProvider:
         fallback read keeps direct external calls working."""
         import shlex
         import subprocess
-        argv = shlex.split(os.environ["OPENSKYDIVE_DEXTER_CMD"])
-        if prev_png is _UNSET:
-            with self._lock:
-                prev_png = self._prev_png
-        payload = {
-            "instruction": instruction,
-            "frame_png_b64": base64.b64encode(png).decode(),
-            "prev_frame_png_b64": (base64.b64encode(prev_png).decode()
-                                   if prev_png else None),
-        }
-        r = subprocess.run(argv, input=json.dumps(payload), capture_output=True,
-                           text=True, timeout=self.timeout or 60)
-        if r.returncode != 0:
-            raise ProviderError(
-                f"dexter command failed ({r.returncode}): "
-                f"{_redact_error((r.stderr or '').strip())[:200]}")
+        active = _logging_active()
+        start = time.perf_counter() if active else 0.0
+        error_for_log = None
+        parsed_response = None
+        returncode = None
         try:
-            return json.loads(r.stdout)
-        except Exception as exc:
-            raise ProviderError(
-                f"dexter command returned non-JSON: {_redact_error(exc)}"
-            ) from exc
+            argv = shlex.split(os.environ["OPENSKYDIVE_DEXTER_CMD"])
+            if prev_png is _UNSET:
+                with self._lock:
+                    prev_png = self._prev_png
+            payload = {
+                "instruction": instruction,
+                "frame_png_b64": base64.b64encode(png).decode(),
+                "prev_frame_png_b64": (base64.b64encode(prev_png).decode()
+                                       if prev_png else None),
+            }
+            r = subprocess.run(
+                argv, input=json.dumps(payload), capture_output=True,
+                text=True, timeout=self.timeout or 60)
+            returncode = r.returncode
+            if r.returncode != 0:
+                raise ProviderError(
+                    f"dexter command failed ({r.returncode}): "
+                    f"{_redact_error((r.stderr or '').strip())[:200]}")
+            try:
+                parsed_response = json.loads(r.stdout)
+                return parsed_response
+            except Exception as exc:
+                raise ProviderError(
+                    f"dexter command returned non-JSON: {_redact_error(exc)}"
+                ) from exc
+        except BaseException as exc:
+            error_for_log = _redact_error(exc, extra=(self._key or "",))
+            raise
+        finally:
+            if active:
+                try:
+                    _log_provider_event(
+                        "dexter_command_transport",
+                        {
+                            "request": {
+                                "instruction": instruction,
+                                "frame_bytes": len(png),
+                                "has_prev_frame": bool(prev_png),
+                                "prev_frame_bytes": (len(prev_png)
+                                                     if prev_png else 0),
+                            },
+                            "response": _strip_media_fields(parsed_response),
+                            "returncode": returncode,
+                            "duration_ms": (
+                                time.perf_counter() - start) * 1000.0,
+                            "status": ("error" if error_for_log is not None
+                                       else "ok"),
+                            "error": error_for_log,
+                        },
+                        component="provider.dexter")
+                except Exception:
+                    pass
 
     # -- real vla_protocol transport (default) -------------------------
 
@@ -1235,6 +2145,7 @@ class DexterProvider:
         return msgpack, Image
 
     def _connect(self):
+        _validate_dexter_endpoint(self.url)
         if self._ws_connect is not None:
             try:
                 return self._ws_connect(self.url)
@@ -1328,23 +2239,138 @@ class DexterProvider:
                 is DexterProvider._command_transport)
 
     def _transport_request(self, instruction, png, prev_png=_UNSET):
+        active = _logging_active()
+        start = time.perf_counter() if active else 0.0
+        error_for_log = None
+        acts = None
+        status = ""
+        gestures = []
         try:
-            if prev_png is _UNSET:
-                resp = self.transport(instruction, png)
-            else:
-                resp = self._command_transport(instruction, png, prev_png)
-            gestures = resp.get("gestures") or resp.get("actions") or []
-            acts = gestures_to_actions(gestures, self.name)
-            status = str(resp.get("status", "")).lower()
-        except ProviderError:
+            try:
+                if prev_png is _UNSET:
+                    resp = self.transport(instruction, png)
+                else:
+                    resp = self._command_transport(instruction, png, prev_png)
+                gestures = resp.get("gestures") or resp.get("actions") or []
+                acts = gestures_to_actions(gestures, self.name)
+                status = str(resp.get("status", "")).lower()
+            except ProviderError:
+                raise
+            except Exception as exc:
+                raise ProviderError(
+                    f"dexter request failed: {_redact_error(exc)}") from exc
+            return acts, status
+        except BaseException as exc:
+            error_for_log = _redact_error(exc, extra=(self._key or "",))
             raise
-        except Exception as exc:
-            raise ProviderError(
-                f"dexter request failed: {_redact_error(exc)}") from exc
-        return acts, status
+        finally:
+            if active:
+                try:
+                    _log_provider_event(
+                        "dexter_transport_request",
+                        {
+                            "request": {
+                                "instruction": instruction,
+                                "frame_bytes": len(png),
+                                "has_prev_frame": (prev_png is not _UNSET
+                                                   and bool(prev_png)),
+                            },
+                            "response": {
+                                "actions": _actions_log(acts or []),
+                                "gestures": gestures,
+                                "status": status,
+                            },
+                            "duration_ms": (
+                                time.perf_counter() - start) * 1000.0,
+                            "status": ("error" if error_for_log is not None
+                                       else "ok"),
+                            "error": error_for_log,
+                        },
+                        component="provider.dexter")
+                except Exception:
+                    pass
 
     def _plan_with_frames(self, instruction: str, frame: Frame,
                           frames: list[Frame], history: list[str]) -> list[Action]:
+        active = _logging_active()
+        start = time.perf_counter() if active else 0.0
+        call_id = _logging_utils.new_call_id() if active else None
+        info: dict = {}
+        call_frames = list(frames) if frames else [frame]
+        transport_mode = "vla_protocol"
+        if self.transport is not None:
+            transport_mode = ("command_bridge" if self._is_command_bridge()
+                              else "legacy_transport")
+        error_for_log = None
+        result_actions: list[Action] = []
+        try:
+            result_actions = self._plan_with_frames_impl(
+                instruction, frame, frames, history, info=info)
+            return result_actions
+        except BaseException as exc:
+            error_for_log = _redact_error(
+                exc, extra=(self._key or "", self.url))
+            raise
+        finally:
+            if active:
+                try:
+                    request_log = {
+                        "instruction": instruction,
+                        "history": list(history)[-10:],
+                        "frame_count": len(call_frames),
+                        "frames": [_frame_meta(f) for f in call_frames],
+                        "protocol": transport_mode,
+                        "protocol_version": DEXTER_PROTOCOL_VERSION,
+                        "model": self.server_model,
+                    }
+                    for key in ("view_key", "obs_count", "session_id"):
+                        if info.get(key) is not None:
+                            request_log[key] = info.get(key)
+                    final_status = (info.get("final_status")
+                                    or info.get("step_status") or "")
+                    response_log = {
+                        "actions": _actions_log(result_actions),
+                        "status": final_status or None,
+                        "step_status": (info.get("step_status")
+                                        or final_status or None),
+                        "complete": final_status == "complete",
+                        "impossible": final_status == "impossible",
+                        "attempts": info.get("attempts"),
+                        "reused_connection": info.get("reused_connection"),
+                        "server_model": self.server_model,
+                        "already_reported_done": info.get("already_done",
+                                                           False),
+                        "inference_ms": info.get("inference_ms"),
+                    }
+                    if info.get("rows") is not None:
+                        response_log["rows"] = info.get("rows")
+                    _logging_utils.log_model_call(
+                        "provider.dexter",
+                        model=self.server_model or "dexter-1-0.8b",
+                        backend="dexter",
+                        endpoint=_safe_log_endpoint(self.url, self._key),
+                        request=request_log,
+                        response=response_log,
+                        duration_ms=(time.perf_counter() - start) * 1000.0,
+                        status="error" if error_for_log is not None else "ok",
+                        error=error_for_log,
+                        extra={
+                            "protocol": transport_mode,
+                            "protocol_version": DEXTER_PROTOCOL_VERSION,
+                            "server_model": self.server_model,
+                            "timeout": self.timeout,
+                            "transport": ("injected"
+                                          if self.transport is not None
+                                          else "vla_protocol"),
+                        },
+                        call_id=call_id,
+                    )
+                except Exception:
+                    pass
+
+    def _plan_with_frames_impl(self, instruction: str, frame: Frame,
+                               frames: list[Frame], history: list[str],
+                               *, info=None) -> list[Action]:
         """Run one plan with explicit per-call frames.
 
         ``plan_stream`` hands its exact frame list here; ``plan`` passes
@@ -1375,12 +2401,17 @@ class DexterProvider:
             else:
                 acts, status = self._transport_request(instruction, png)
         else:
-            acts, status = self._vla_plan(instruction, call_frames)
+            acts, status = self._vla_plan(instruction, call_frames, info=info)
+        if info is not None:
+            info["step_status"] = status
+            info["final_status"] = status
         with self._lock:
             if self._closed:
                 raise ProviderError("dexter provider is closed")
             already_done = self._done_instruction == instruction
             if already_done and status in ("complete", "impossible"):
+                if info is not None:
+                    info["already_done"] = True
                 return []
             if status in ("complete", "impossible"):
                 self._done_instruction = instruction
@@ -1451,6 +2482,12 @@ class FallbackProvider:
         self.errors: list[str] = []
         self._closed = False
 
+    @property
+    def execute_chunk(self) -> bool:
+        """Any child chunking provider enables chunk mode for the chain."""
+        return any(bool(getattr(provider, "execute_chunk", False))
+                   for provider in self.providers)
+
     def clear_caches(self) -> None:
         _clear_caches_of(self.providers)
 
@@ -1461,15 +2498,50 @@ class FallbackProvider:
         _close_providers(self.providers)
 
     def plan(self, instruction: str, frame: Frame, history: list[str]) -> list[Action]:
+        active = _logging_active()
         errors = []
-        for provider in self.providers:
+        for index, provider in enumerate(self.providers):
+            pname = getattr(provider, "name", type(provider).__name__)
+            start = time.perf_counter() if active else 0.0
+            if active:
+                _log_provider_event(
+                    "fallback_attempt",
+                    {"wrapper": "fallback", "provider": pname,
+                     "index": index, "mode": "plan",
+                     "instruction_chars": len(instruction or ""),
+                     "history_count": len(history or [])},
+                    component="provider.fallback")
             try:
-                return provider.plan(instruction, frame, history)
+                acts = provider.plan(instruction, frame, history)
             except Exception as exc:
-                errors.append(
-                    f"{getattr(provider, 'name', type(provider).__name__)}: "
-                    f"{_redact_error(exc)}")
+                errors.append(f"{pname}: {_redact_error(exc)}")
+                if active:
+                    _log_provider_event(
+                        "fallback_error",
+                        {"wrapper": "fallback", "provider": pname,
+                         "index": index, "mode": "plan",
+                         "error": _redact_error(exc),
+                         "duration_ms": (time.perf_counter() - start) * 1000.0},
+                        level=logging.WARNING,
+                        component="provider.fallback")
+                continue
+            if active:
+                _log_provider_event(
+                    "fallback_selected",
+                    {"wrapper": "fallback", "provider": pname,
+                     "chosen": pname, "index": index, "mode": "plan",
+                     "fallback_used": index > 0,
+                     "action_count": len(acts or []),
+                     "actions": _actions_log(acts or []),
+                     "duration_ms": (time.perf_counter() - start) * 1000.0},
+                    component="provider.fallback")
+            return acts
         self.errors = errors
+        if active:
+            _log_provider_event(
+                "fallback_exhausted",
+                {"wrapper": "fallback", "mode": "plan", "errors": errors},
+                level=logging.ERROR, component="provider.fallback")
         raise ProviderError(
             "all fallback providers failed: " + "; ".join(errors))
 
@@ -1479,18 +2551,57 @@ class FallbackProvider:
         else its plan() on the newest frame. First success wins."""
         if not frames:
             raise ProviderError("plan_stream needs at least one frame")
+        active = _logging_active()
         errors = []
-        for provider in self.providers:
+        for index, provider in enumerate(self.providers):
+            pname = getattr(provider, "name", type(provider).__name__)
+            start = time.perf_counter() if active else 0.0
+            if active:
+                _log_provider_event(
+                    "fallback_attempt",
+                    {"wrapper": "fallback", "provider": pname,
+                     "index": index, "mode": "plan_stream",
+                     "instruction_chars": len(instruction or ""),
+                     "frame_count": len(frames or []),
+                     "history_count": len(history or [])},
+                    component="provider.fallback")
             try:
                 stream = getattr(provider, "plan_stream", None)
                 if stream is not None:
-                    return stream(instruction, frames, history)
-                return provider.plan(instruction, frames[-1], history)
+                    acts = stream(instruction, frames, history)
+                else:
+                    acts = provider.plan(instruction, frames[-1], history)
             except Exception as exc:
-                errors.append(
-                    f"{getattr(provider, 'name', type(provider).__name__)}: "
-                    f"{_redact_error(exc)}")
+                errors.append(f"{pname}: {_redact_error(exc)}")
+                if active:
+                    _log_provider_event(
+                        "fallback_error",
+                        {"wrapper": "fallback", "provider": pname,
+                         "index": index, "mode": "plan_stream",
+                         "error": _redact_error(exc),
+                         "duration_ms": (time.perf_counter() - start) * 1000.0},
+                        level=logging.WARNING,
+                        component="provider.fallback")
+                continue
+            if active:
+                _log_provider_event(
+                    "fallback_selected",
+                    {"wrapper": "fallback", "provider": pname,
+                     "chosen": pname, "index": index,
+                     "mode": "plan_stream",
+                     "fallback_used": index > 0,
+                     "action_count": len(acts or []),
+                     "actions": _actions_log(acts or []),
+                     "duration_ms": (time.perf_counter() - start) * 1000.0},
+                    component="provider.fallback")
+            return acts
         self.errors = errors
+        if active:
+            _log_provider_event(
+                "fallback_exhausted",
+                {"wrapper": "fallback", "mode": "plan_stream",
+                 "errors": errors},
+                level=logging.ERROR, component="provider.fallback")
         raise ProviderError(
             "all fallback providers failed: " + "; ".join(errors))
 
@@ -1519,6 +2630,13 @@ class HybridProvider:
         self.llm = llm
         self.errors: list[str] = []
         self._closed = False
+
+    @property
+    def execute_chunk(self) -> bool:
+        """Chunk mode if either routed child provider returns chunks."""
+        return any(bool(getattr(provider, "execute_chunk", False))
+                   for provider in (self.realtime, self.llm)
+                   if provider is not None)
 
     def clear_caches(self) -> None:
         _clear_caches_of((self.realtime, self.llm))
@@ -1552,37 +2670,118 @@ class HybridProvider:
         return provider.plan(instruction, frame, history)
 
     def _plan_routed(self, instruction, frame, frames, history):
+        active = _logging_active()
         primary, secondary = self._route(instruction)
+        pname = getattr(primary, "name", "primary") if primary is not None else None
+        sname = (getattr(secondary, "name", "secondary")
+                 if secondary is not None else None)
+        if active:
+            _log_provider_event(
+                "hybrid_route",
+                {"wrapper": "hybrid", "primary": pname, "secondary": sname,
+                 "chosen": None, "instruction_chars": len(instruction or ""),
+                 "frame_count": len(frames or []),
+                 "history_count": len(history or []),
+                 "executed_any": self._executed_any(history)},
+                component="provider.hybrid")
         if primary is None:
             raise ProviderError("hybrid: no provider available")
         errors = []
+        start = time.perf_counter() if active else 0.0
         try:
             acts = self._delegate(primary, instruction, frame, frames, history)
         except Exception as exc:
             errors.append(
                 f"{getattr(primary, 'name', 'primary')}: {_redact_error(exc)}")
+            if active:
+                _log_provider_event(
+                    "hybrid_error",
+                    {"wrapper": "hybrid", "role": "primary",
+                     "provider": pname, "error": _redact_error(exc),
+                     "duration_ms": (time.perf_counter() - start) * 1000.0},
+                    level=logging.WARNING, component="provider.hybrid")
             acts = None
         if acts:
+            if active:
+                _log_provider_event(
+                    "hybrid_selected",
+                    {"wrapper": "hybrid", "provider": pname,
+                     "chosen": pname, "role": "primary",
+                     "fallback_used": False,
+                     "action_count": len(acts or []),
+                     "actions": _actions_log(acts or []),
+                     "duration_ms": (time.perf_counter() - start) * 1000.0},
+                    component="provider.hybrid")
             return acts
         # Empty (done/impossible) or failed: fall back only when
         # nothing has executed yet this run.
         if secondary is not None and not self._executed_any(history):
+            if active:
+                _log_provider_event(
+                    "hybrid_fallback",
+                    {"wrapper": "hybrid", "from": pname, "to": sname,
+                     "chosen": sname,
+                     "reason": "primary_failed" if acts is None else
+                               "primary_empty",
+                     "executed_any": False},
+                    component="provider.hybrid")
+            sec_start = time.perf_counter() if active else 0.0
             try:
-                return self._delegate(secondary, instruction, frame,
-                                      frames, history)
+                acts2 = self._delegate(secondary, instruction, frame,
+                                       frames, history)
             except Exception as exc:
                 errors.append(
                     f"{getattr(secondary, 'name', 'secondary')}: "
                     f"{_redact_error(exc)}")
+                if active:
+                    _log_provider_event(
+                        "hybrid_error",
+                        {"wrapper": "hybrid", "role": "secondary",
+                         "provider": sname, "error": _redact_error(exc),
+                         "duration_ms": (time.perf_counter() - sec_start)
+                         * 1000.0},
+                        level=logging.WARNING, component="provider.hybrid")
                 if acts is None:
                     self.errors = errors
+                    if active:
+                        _log_provider_event(
+                            "hybrid_exhausted",
+                            {"wrapper": "hybrid", "errors": errors},
+                            level=logging.ERROR, component="provider.hybrid")
                     raise ProviderError(
                         "all hybrid providers failed: " + "; ".join(errors))
                 return acts
+            if active:
+                _log_provider_event(
+                    "hybrid_selected",
+                    {"wrapper": "hybrid", "provider": sname,
+                     "chosen": sname, "role": "secondary",
+                     "fallback_used": True,
+                     "action_count": len(acts2 or []),
+                     "actions": _actions_log(acts2 or []),
+                     "duration_ms": (time.perf_counter() - sec_start)
+                     * 1000.0},
+                    component="provider.hybrid")
+            return acts2
         if acts is None:
             self.errors = errors
+            if active:
+                _log_provider_event(
+                    "hybrid_exhausted",
+                    {"wrapper": "hybrid", "errors": errors},
+                    level=logging.ERROR, component="provider.hybrid")
             raise ProviderError(
                 "all hybrid providers failed: " + "; ".join(errors))
+        if active:
+            _log_provider_event(
+                "hybrid_selected",
+                {"wrapper": "hybrid", "provider": pname, "chosen": pname,
+                 "role": "primary", "fallback_used": False,
+                 "fallback_skipped": True,
+                 "reason": "primary_empty_after_executed_actions",
+                 "action_count": 0, "actions": [],
+                 "duration_ms": (time.perf_counter() - start) * 1000.0},
+                component="provider.hybrid")
         return acts
 
     def plan(self, instruction, frame, history):
@@ -1664,11 +2863,29 @@ class PlannedHybridProvider:
         return steps
 
     def _plan_routed(self, instruction, frame, frames, history):
+        active = _logging_active()
         if self._dexter_pending:
-            return [self._dexter_pending.popleft()]
+            queued = self._dexter_pending.popleft()
+            if active:
+                _log_provider_event(
+                    "planned_pending_action",
+                    {"wrapper": "planned-hybrid", "chosen": "dexter-chunk",
+                     "action_kind": queued.kind,
+                     "pending_remaining": len(self._dexter_pending)},
+                    component="provider.planned-hybrid")
+            return [queued]
         if self.llm is None:
             if self.realtime is None:
                 raise ProviderError("planned-hybrid: no provider available")
+            if active:
+                pname = getattr(self.realtime, "name", "realtime")
+                _log_provider_event(
+                    "planned_route",
+                    {"wrapper": "planned-hybrid",
+                     "chosen": pname, "reason": "llm_unavailable",
+                     "primary": pname, "secondary": None,
+                     "instruction_chars": len(instruction or "")},
+                    component="provider.planned-hybrid")
             return self._delegate(self.realtime, instruction, frame,
                                   frames, history)
         if self._plan_key != instruction:
@@ -1681,10 +2898,58 @@ class PlannedHybridProvider:
                 # Plan finished: report done once, then allow replan.
                 self._exhausted = False
                 self._plan_key = None
+                if active:
+                    _log_provider_event(
+                        "planned_result",
+                        {"wrapper": "planned-hybrid", "chosen": "plan",
+                         "action_count": 0, "reason": "plan_exhausted",
+                         "planner_step_done": True},
+                        component="provider.planned-hybrid")
                 return []
-            self._refill(instruction, frame, history)
+            llm_name = getattr(self.llm, "name", "llm")
+            plan_start = time.perf_counter() if active else 0.0
+            if active:
+                _log_provider_event(
+                    "planned_plan_start",
+                    {"wrapper": "planned-hybrid", "provider": llm_name,
+                     "chosen": llm_name,
+                     "instruction_chars": len(instruction or ""),
+                     "history_count": len(history or []),
+                     "frame": _frame_meta(frame)},
+                    component="provider.planned-hybrid")
+            try:
+                self._refill(instruction, frame, history)
+            except Exception as exc:
+                if active:
+                    _log_provider_event(
+                        "planned_error",
+                        {"wrapper": "planned-hybrid", "provider": llm_name,
+                         "phase": "plan_task",
+                         "error": _redact_error(exc),
+                         "duration_ms": (time.perf_counter() - plan_start)
+                         * 1000.0},
+                        level=logging.WARNING,
+                        component="provider.planned-hybrid")
+                raise
+            if active:
+                steps = list(self._plan)
+                _log_provider_event(
+                    "planned_plan_result",
+                    {"wrapper": "planned-hybrid", "provider": llm_name,
+                     "chosen": llm_name, "planned_count": len(steps),
+                     "actions": _actions_log(steps),
+                     "duration_ms": (time.perf_counter() - plan_start)
+                     * 1000.0},
+                    component="provider.planned-hybrid")
             if not self._plan:
                 self._plan_key = None  # empty plan: next call replans
+                if active:
+                    _log_provider_event(
+                        "planned_result",
+                        {"wrapper": "planned-hybrid", "chosen": "plan",
+                         "action_count": 0, "reason": "empty_plan",
+                         "planner_step_done": True},
+                        component="provider.planned-hybrid")
                 return []
         step = self._plan.popleft()
         if not self._plan:
@@ -1694,6 +2959,18 @@ class PlannedHybridProvider:
             and bool(_COORD_INSTRUCTION_RE.search(instruction or "")))
         if (step.kind in _POINTER_KINDS and self.realtime is not None
                 and not explicit_coords):
+            dex_name = getattr(self.realtime, "name", "realtime")
+            ground_start = time.perf_counter() if active else 0.0
+            if active:
+                _log_provider_event(
+                    "planned_route",
+                    {"wrapper": "planned-hybrid", "chosen": dex_name,
+                     "role": "grounding", "primary": dex_name,
+                     "secondary": getattr(self.llm, "name", "llm"),
+                     "action_kind": step.kind,
+                     "remaining_planned": len(self._plan),
+                     "instruction_chars": len(instruction or "")},
+                    component="provider.planned-hybrid")
             try:
                 grounded = self._delegate(
                     self.realtime, _pointer_instruction(step, instruction),
@@ -1701,6 +2978,18 @@ class PlannedHybridProvider:
             except Exception as exc:
                 self.errors.append(
                     f"dexter grounding failed: {_redact_error(exc)}")
+                if active:
+                    _log_provider_event(
+                        "planned_grounding_fallback",
+                        {"wrapper": "planned-hybrid", "provider": dex_name,
+                         "fallback": "planned_coordinates",
+                         "chosen": "planned",
+                         "action_kind": step.kind,
+                         "error": _redact_error(exc),
+                         "duration_ms": (time.perf_counter() - ground_start)
+                         * 1000.0},
+                        level=logging.WARNING,
+                        component="provider.planned-hybrid")
                 return [step]  # planned coordinates as fallback
             if grounded:
                 # Dexter often grounds a planned click to a motion-only
@@ -1717,13 +3006,75 @@ class PlannedHybridProvider:
                     moves = [a for a in grounded if a.kind == "move"
                              and "x" in a.args and "y" in a.args]
                     if moves:
-                        return [Action(step.kind,
-                                       {"x": moves[-1].args["x"],
-                                        "y": moves[-1].args["y"]},
-                                       moves[-1].source)]
+                        converted = Action(
+                            step.kind,
+                            {"x": moves[-1].args["x"],
+                             "y": moves[-1].args["y"]},
+                            moves[-1].source)
+                        if active:
+                            _log_provider_event(
+                                "planned_grounded",
+                                {"wrapper": "planned-hybrid",
+                                 "provider": dex_name,
+                                 "chosen": dex_name,
+                                 "action_count": 1,
+                                 "actions": _actions_log([converted]),
+                                 "press_converted": True,
+                                 "pending_count": len(self._dexter_pending),
+                                 "duration_ms": (
+                                     time.perf_counter() - ground_start)
+                                 * 1000.0},
+                                component="provider.planned-hybrid")
+                        return [converted]
+                    if active:
+                        _log_provider_event(
+                            "planned_grounding_fallback",
+                            {"wrapper": "planned-hybrid",
+                             "provider": dex_name,
+                             "fallback": "planned_coordinates",
+                             "chosen": "planned",
+                             "action_kind": step.kind,
+                             "reason": "grounded_without_press_move",
+                             "duration_ms": (time.perf_counter() - ground_start)
+                             * 1000.0},
+                            component="provider.planned-hybrid")
                     return [step]
                 self._dexter_pending.extend(grounded[1:])
+                if active:
+                    _log_provider_event(
+                        "planned_grounded",
+                        {"wrapper": "planned-hybrid", "provider": dex_name,
+                         "chosen": dex_name,
+                         "action_count": len(grounded),
+                         "actions": _actions_log(grounded),
+                         "press_converted": False,
+                         "pending_count": len(self._dexter_pending),
+                         "duration_ms": (time.perf_counter() - ground_start)
+                         * 1000.0},
+                        component="provider.planned-hybrid")
                 return [grounded[0]]
+            if active:
+                _log_provider_event(
+                    "planned_grounding_fallback",
+                    {"wrapper": "planned-hybrid", "provider": dex_name,
+                     "fallback": "planned_coordinates", "chosen": "planned",
+                     "action_kind": step.kind,
+                     "reason": "grounder_returned_empty",
+                     "duration_ms": (time.perf_counter() - ground_start)
+                     * 1000.0},
+                    component="provider.planned-hybrid")
+        elif active:
+            _log_provider_event(
+                "planned_step",
+                {"wrapper": "planned-hybrid",
+                 "provider": getattr(self.llm, "name", "llm"),
+                 "chosen": "planned",
+                 "reason": ("explicit_coordinates"
+                            if explicit_coords else "non_pointer_step"),
+                 "action_kind": step.kind,
+                 "action": _actions_log([step]),
+                 "remaining_planned": len(self._plan)},
+                component="provider.planned-hybrid")
         return [step]
 
     def _delegate(self, provider, instruction, frame, frames, history):
@@ -1746,10 +3097,11 @@ class PlannedHybridProvider:
 def _dexter_lifecycle_for(url: str):
     """Lifecycle manager for the locally-managed Dexter service only
     (default port 18765). Custom test/alternate URLs and non-systemd
-    servers are left untouched. Returns (manager, port_ready) or None."""
+    servers are left untouched. Non-loopback/invalid/wss URLs never qualify
+    for local service management. Returns (manager, port_ready) or None."""
     try:
-        from urllib.parse import urlparse
-        port = urlparse(url).port
+        parsed = validate_local_provider_url(url, allowed_schemes=("ws",))
+        port = parsed.port
         managed_port = int(os.environ.get(
             "OPENSKYDIVE_DEXTER_MANAGED_PORT", "18765"))
         if port != managed_port:
@@ -1763,12 +3115,31 @@ def _dexter_lifecycle_for(url: str):
         return None
 
 
+_AUTO_DEXTER_PROBE_TIMEOUT = 2.0
+
+
+def _dexter_deps_available() -> bool:
+    """Cheap dependency check for the optional Dexter client stack.
+
+    Used by ``auto`` routing so it can fall back to the chat LLM without
+    starting or loading the local Dexter model just to discover missing
+    packages."""
+    try:
+        import msgpack  # noqa: F401
+        from PIL import Image  # noqa: F401
+        import websockets.sync.client  # noqa: F401
+    except Exception:
+        return False
+    return True
+
+
 def _probe_dexter_ws(url: str, timeout: float = 5.0) -> str:
     """Real dexter check: complete the vla_protocol config handshake and
     return the served model name. (The old TCP-connect probe passed for
     any process holding the port — e.g. an unrelated app on 8765.) The
     upstream server only listens after the model weights are loaded, so
     a answered handshake also proves SteelmanLabs/Dexter-1-0.8B loaded."""
+    _validate_dexter_endpoint(url)
     try:
         import msgpack
         ws_client = _dexter_ws_connect()
@@ -1851,12 +3222,26 @@ class RealtimeAudioProvider:
     def __init__(self, transport=None, url: str | None = None):
         self.transport = transport
         self.url = url or os.environ.get("OPENSKYDIVE_REALTIME_URL", "")
+        _remember_url_secrets(self.url)
+        _remember_secret(os.environ.get("OPENAI_API_KEY"))
         try:
             self.timeout = float(os.environ.get("OPENSKYDIVE_PROVIDER_TIMEOUT", "30"))
         except ValueError:
             self.timeout = 30.0
 
     def _ws_transport(self, events: list[dict]) -> list[dict]:
+        if self.url:
+            try:
+                validate_realtime_ws_url(self.url)
+            except URLPolicyError as exc:
+                raise ProviderError(
+                    f"realtime-audio endpoint rejected: {_redact_error(exc)}"
+                ) from exc
+        key = os.environ.get("OPENAI_API_KEY", "")
+        if not key or not self.url:
+            raise ProviderError(
+                "realtime-audio backend needs OPENAI_API_KEY and "
+                "OPENSKYDIVE_REALTIME_URL set")
         try:
             import asyncio
             import websockets.sync.client as ws_client
@@ -1864,11 +3249,6 @@ class RealtimeAudioProvider:
             raise ProviderError(
                 "realtime-audio backend needs the 'websockets' package "
                 "(pip install websockets)") from exc
-        key = os.environ.get("OPENAI_API_KEY", "")
-        if not key or not self.url:
-            raise ProviderError(
-                "realtime-audio backend needs OPENAI_API_KEY and "
-                "OPENSKYDIVE_REALTIME_URL set")
 
         async def _call():
             out = []
@@ -1939,14 +3319,62 @@ class RealtimeAudioProvider:
         return self._actions_from_events(responses)
 
     def _request_events(self, events: list[dict]) -> list[dict]:
+        active = _logging_active()
+        start = time.perf_counter() if active else 0.0
+        call_id = _logging_utils.new_call_id() if active else None
+        error_for_log = None
+        responses = None
+        api_key = os.environ.get("OPENAI_API_KEY", "")
         try:
-            return (self.transport or self._ws_transport)(events)
-        except ProviderError:
+            try:
+                responses = (self.transport or self._ws_transport)(events)
+                return responses
+            except ProviderError:
+                raise
+            except Exception as exc:
+                raise ProviderError(
+                    f"realtime-audio request failed: {_redact_error(exc)}"
+                ) from exc
+        except BaseException as exc:
+            error_for_log = _redact_error(exc, extra=(api_key,))
             raise
-        except Exception as exc:
-            raise ProviderError(
-                f"realtime-audio request failed: {_redact_error(exc)}"
-            ) from exc
+        finally:
+            if active:
+                try:
+                    actions = (self._actions_from_events(responses)
+                               if responses is not None else [])
+                    _logging_utils.log_model_call(
+                        "provider.realtime-audio",
+                        model="realtime-audio",
+                        backend="realtime-audio",
+                        endpoint=(_safe_log_endpoint(self.url, api_key)
+                                  if self.url else "injected"),
+                        request={
+                            "events": _strip_media_fields(events),
+                            "event_count": len(events or []),
+                            "event_types": [
+                                ev.get("type") if isinstance(ev, dict) else None
+                                for ev in (events or [])
+                            ],
+                        },
+                        response={
+                            "events": _strip_media_fields(responses),
+                            "actions": _actions_log(actions),
+                            "action_count": len(actions),
+                        },
+                        duration_ms=(time.perf_counter() - start) * 1000.0,
+                        status="error" if error_for_log is not None else "ok",
+                        error=error_for_log,
+                        extra={
+                            "timeout": self.timeout,
+                            "transport": ("injected"
+                                          if self.transport is not None
+                                          else "ws"),
+                        },
+                        call_id=call_id,
+                    )
+                except Exception:
+                    pass
 
     def plan(self, instruction: str, frame: Frame, history: list[str]) -> list[Action]:
         events = []
@@ -2100,8 +3528,55 @@ class D1OmniProvider:
         self.timeout = timeout
         self.transport = transport
         self.max_width = int(max_width)
+        _remember_url_secrets(self.url)
+
+    def _request_payload(self, payload: dict, phase: str):
+        active = _logging_active()
+        start = time.perf_counter() if active else 0.0
+        call_id = _logging_utils.new_call_id() if active else None
+        error_for_log = None
+        response = None
+        try:
+            response = (self.transport or self._http_transport)(payload)
+            return response
+        except BaseException as exc:
+            error_for_log = _redact_error(exc)
+            raise
+        finally:
+            if active:
+                try:
+                    _logging_utils.log_model_call(
+                        "provider.d1-omni",
+                        model="d1-omni-2b",
+                        backend="d1-omni",
+                        endpoint=_safe_log_endpoint(self.url),
+                        request=payload,
+                        response=response,
+                        duration_ms=(time.perf_counter() - start) * 1000.0,
+                        status="error" if error_for_log is not None else "ok",
+                        error=error_for_log,
+                        extra={
+                            "phase": phase,
+                            "zoom": self.zoom,
+                            "max_width": self.max_width,
+                            "timeout": self.timeout,
+                            "transport": ("injected"
+                                          if self.transport is not None
+                                          else "http"),
+                        },
+                        call_id=call_id,
+                    )
+                except Exception:
+                    pass
 
     def _http_transport(self, payload: dict) -> dict:
+        try:
+            validate_local_provider_url(
+                self.url, allowed_schemes=("http", "https"))
+        except URLPolicyError as exc:
+            raise ProviderError(
+                f"d1-omni endpoint rejected: {_redact_error(exc)}"
+            ) from exc
         req = urllib.request.Request(
             self.url, data=json.dumps(payload).encode(),
             headers={"Content-Type": "application/json"}, method="POST")
@@ -2181,7 +3656,7 @@ class D1OmniProvider:
             payload["files"] = [
                 f"data:audio/wav;base64,{base64.b64encode(audio_wav).decode()}"]
         try:
-            answers = (self.transport or self._http_transport)(payload)
+            answers = self._request_payload(payload, "coarse")
         except ProviderError:
             raise
         except Exception as exc:
@@ -2230,7 +3705,7 @@ class D1OmniProvider:
             "In which cell of a 3x3 grid of the shown crop is the "
             "needed element?")
         try:
-            answers2 = (self.transport or self._http_transport)(payload2)
+            answers2 = self._request_payload(payload2, "zoom")
         except Exception:
             return None
         root2 = _d1_answers_root(answers2)
@@ -2386,9 +3861,46 @@ def resolve_provider(kind: str):
         return (FallbackProvider(chain),
                 "fallback chain: " + " -> ".join(p.name for p in chain))
     if kind == "auto":
-        if os.environ.get("OPENSKYDIVE_DEXTER_WS_URL"):
-            return DexterProvider(), "dexter provider (OPENSKYDIVE_DEXTER_WS_URL set)"
-        if os.environ.get("OPENAI_API_KEY"):
-            return OpenAICompatibleProvider.from_env(), "OpenAI-compatible provider (OPENAI_API_KEY set)"
+        ws_url = (os.environ.get("OPENSKYDIVE_DEXTER_WS_URL") or "").strip()
+        has_llm_key = bool((os.environ.get("OPENAI_API_KEY") or "").strip())
+        if has_llm_key and ws_url:
+            llm = OpenAICompatibleProvider.from_env()
+            try:
+                _validate_dexter_endpoint(ws_url)
+                if not _dexter_deps_available():
+                    raise ProviderError(
+                        "Dexter optional dependencies are missing: "
+                        f"{_DEXTER_DEPS_HINT}")
+                # Bounded handshake probe only: never run the local
+                # lifecycle manager here (that would start/load the
+                # Dexter model merely to choose a provider).
+                model = _probe_dexter_ws(
+                    ws_url, timeout=_AUTO_DEXTER_PROBE_TIMEOUT)
+                dex = DexterProvider(url=ws_url)
+                dex.server_model = model
+                return (
+                    PlannedHybridProvider(dex, llm),
+                    "planned-hybrid provider (auto: OPENAI_API_KEY + "
+                    "OPENSKYDIVE_DEXTER_WS_URL set; LLM plans once, "
+                    f"Dexter grounds; dexter provider ({redact(ws_url)}, "
+                    f"model={model}); llm model={llm.model})")
+            except Exception as exc:
+                return (
+                    llm,
+                    "OpenAI-compatible provider (auto: OPENAI_API_KEY set; "
+                    "planned-hybrid unavailable: "
+                    f"{_redact_error(exc)}; using LLM-only)")
+        if has_llm_key:
+            return (OpenAICompatibleProvider.from_env(),
+                    "OpenAI-compatible provider (OPENAI_API_KEY set)")
+        if ws_url:
+            provider = DexterProvider(url=ws_url)
+            _validate_dexter_endpoint(provider.url)
+            return (
+                provider,
+                "dexter provider (OPENSKYDIVE_DEXTER_WS_URL set; WARNING: "
+                "pointer/grounding-only — cannot plan/open apps/type; set "
+                "OPENAI_API_KEY for LLM planning or use --backend "
+                "planned/hybrid)")
         return MockProvider(), "mock provider (no OPENAI_API_KEY / Dexter URL set; offline demo mode)"
     raise ProviderError(f"unknown backend: {kind!r}")
