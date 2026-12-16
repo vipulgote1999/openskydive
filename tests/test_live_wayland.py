@@ -532,5 +532,74 @@ class TestLivePortalDexterSession(unittest.TestCase):
                 foot2.terminate()
 
 
+@unittest.skipUnless(
+    os.environ.get("OPENSKYDIVE_LIVE_PORTAL") == "1"
+    and os.environ.get("WAYLAND_DISPLAY")
+    and shutil.which("foot"),
+    "needs portal live wrapper (dbus+sway+pipewire+wireplumber+portal-wlr backend)")
+class TestLivePortalRealtimeSession(unittest.TestCase):
+    def test_audio_chunks_click_transfers_focus(self):
+        import sys
+        from openskydive.input_backends import WaylandInputBackend
+        from openskydive.portal import PortalFrameSource
+        from openskydive.providers import RealtimeAudioProvider
+        from openskydive.safety import SafetyGuard
+        from openskydive.session import AgentSession, SessionConfig
+        from openskydive.voice import StreamingAudioChunkSource
+
+        foot1 = subprocess.Popen(["foot"])
+        foot2 = None
+        src = None
+        source = None
+        try:
+            time.sleep(3.0)
+            foot2 = subprocess.Popen(["foot"])
+            time.sleep(3.0)
+            before = _focused_id()
+            self.assertTrue(before)
+            if len(_sway_titles()) >= 2:
+                tx, ty = 1280 // 4, 720 // 2
+            else:
+                tx, ty = 1280 // 2, 720 // 2
+            sent = []
+
+            def transport(events):
+                sent.extend(events)
+                return [{"type": "response.output_item.added",
+                         "item": {"type": "function_call", "name": "click",
+                                  "arguments": _json.dumps(
+                                      {"kind": "click", "x": tx, "y": ty})}}]
+
+            script = ("import sys; sys.stdout.buffer.write(b'\\x01\\x02'); "
+                      "sys.stdout.buffer.flush()")
+            source = StreamingAudioChunkSource([sys.executable, "-c", script])
+            self.assertTrue(source.start())
+            src = PortalFrameSource(capture_timeout=45)
+            session = AgentSession(
+                src, WaylandInputBackend(),
+                RealtimeAudioProvider(transport=transport),
+                guard=SafetyGuard(), overlay=None,
+                config=SessionConfig(fps=1, frame_wait_timeout=25.0,
+                                     first_frame_timeout=60.0))
+            try:
+                result = session.run_audio_instruction(source.chunks())
+            finally:
+                source.close()
+            self.assertTrue(any("click" in e for e in result.executed),
+                            result.events)
+            self.assertTrue(any(e["type"] == "input_audio_buffer.append"
+                                for e in sent))
+            time.sleep(1.0)
+            self.assertNotEqual(_focused_id(), before)
+        finally:
+            if src is not None:
+                src.close()
+            if source is not None:
+                source.close()
+            foot1.terminate()
+            if foot2 is not None:
+                foot2.terminate()
+
+
 if __name__ == "__main__":
     unittest.main()
