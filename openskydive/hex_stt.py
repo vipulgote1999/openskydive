@@ -25,7 +25,9 @@ process only and is never retained by OpenSkydive (F12).
 """
 from __future__ import annotations
 
+import hashlib
 import json
+import logging
 import os
 import shutil
 import subprocess
@@ -34,6 +36,7 @@ import time
 import wave
 from pathlib import Path
 
+from . import logging_utils as _logging_utils
 from .redact import redact
 
 DEFAULT_TIMEOUT = 30.0
@@ -44,6 +47,72 @@ DEFAULT_MODEL_ID = "parakeet_unified_en"
 DEFAULT_MODEL_NAME = "Parakeet Unified English"
 DEFAULT_MODEL_FILE = "parakeet-unified-en-0.6b-Q8_0.gguf"
 _SPEECH_MODEL_PREFIXES = ("parakeet", "whisper", "speech")
+
+
+def _logging_active() -> bool:
+    try:
+        return _logging_utils.get_logging_state() is not None
+    except Exception:
+        return False
+
+
+def _log_stt_event(event: str, data: dict | None = None, *,
+                   level: int = logging.DEBUG) -> None:
+    if not _logging_active():
+        return
+    try:
+        _logging_utils.log_event(
+            "stt", event, data or {}, level=level, component="hex_stt")
+    except Exception:
+        pass
+
+
+def _log_attempt(*, model: str, language: str, timeout: float,
+                 audio_meta: dict, response: dict, duration_ms: float,
+                 status: str, error: str | None, attempt: int,
+                 attempts: int, extra: dict | None = None) -> None:
+    if not _logging_active():
+        return
+    try:
+        extra_fields = {"attempt": attempt, "attempts": attempts}
+        if extra:
+            extra_fields.update(extra)
+        _logging_utils.log_model_call(
+            "stt.hex",
+            model=model,
+            backend="hex",
+            endpoint="local:hex transcribe",
+            request={
+                "model": model,
+                "language": language,
+                "timeout": timeout,
+                "audio": audio_meta,
+            },
+            response=response,
+            duration_ms=duration_ms,
+            status=status,
+            error=error,
+            extra=extra_fields,
+        )
+    except Exception:
+        pass
+
+
+def _audio_metadata(path: Path) -> dict:
+    meta: dict = {"name": path.name}
+    try:
+        meta["bytes"] = path.stat().st_size
+    except OSError:
+        pass
+    try:
+        digest = hashlib.sha256()
+        with open(path, "rb") as fh:
+            for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+                digest.update(chunk)
+        meta["sha256"] = digest.hexdigest()
+    except OSError:
+        pass
+    return meta
 
 
 def _resolve_exe(value: str) -> str | None:
@@ -62,8 +131,21 @@ def find_hex() -> str | None:
     """Locate the Hex CLI: ``HEX_BIN`` override first, then ``PATH``."""
     override = os.environ.get("HEX_BIN", "").strip()
     if override:
-        return _resolve_exe(override)
-    return shutil.which("hex")
+        exe = _resolve_exe(override)
+        source = "env"
+    else:
+        exe = shutil.which("hex")
+        source = "path"
+    _log_stt_event(
+        "hex_discovery",
+        {
+            "source": source,
+            "found": exe is not None,
+            "path": _redact_bounded(exe, 300) if exe else None,
+        },
+        level=logging.DEBUG,
+    )
+    return exe
 
 
 def models_dir() -> Path:
@@ -95,20 +177,56 @@ def local_model_file() -> Path | None:
     """
     directory = models_dir()
     preferred = directory / DEFAULT_MODEL_FILE
+    result = None
+    is_default = False
     try:
         if preferred.is_file():
-            return preferred
-        candidates = sorted(
-            p for p in directory.glob("*.gguf")
-            if p.is_file() and _is_speech_model_name(p.name))
-    except OSError:
+            result = preferred
+            is_default = True
+        else:
+            candidates = sorted(
+                p for p in directory.glob("*.gguf")
+                if p.is_file() and _is_speech_model_name(p.name))
+            result = candidates[0] if candidates else None
+    except OSError as exc:
+        _log_stt_event(
+            "model_discovery",
+            {
+                "found": False,
+                "path": None,
+                "default": False,
+                "error": _redact_bounded(exc, 300),
+            },
+            level=logging.DEBUG,
+        )
         return None
-    return candidates[0] if candidates else None
+    _log_stt_event(
+        "model_discovery",
+        {
+            "found": result is not None,
+            "path": _redact_bounded(result, 300) if result is not None else None,
+            "default": is_default,
+        },
+        level=logging.DEBUG,
+    )
+    return result
 
 
 def is_available() -> bool:
     """True when the Hex CLI and a local speech model are installed."""
-    return find_hex() is not None and local_model_file() is not None
+    hex_ok = find_hex() is not None
+    model_ok = local_model_file() is not None
+    available = hex_ok and model_ok
+    _log_stt_event(
+        "availability",
+        {
+            "available": available,
+            "hex_found": hex_ok,
+            "model_found": model_ok,
+        },
+        level=logging.DEBUG,
+    )
+    return available
 
 
 def backend_label() -> str:
@@ -176,17 +294,35 @@ def transcribe(audio: str | os.PathLike[str], hex_bin: str | None = None,
     """
     path = Path(audio).expanduser()
     if not path.is_file():
-        raise RuntimeError(f"audio file not found: {audio}")
+        error = f"audio file not found: {audio}"
+        _log_stt_event(
+            "transcribe_preflight_error",
+            {"error": _redact_bounded(error, 300), "audio_name": path.name},
+            level=logging.WARNING,
+        )
+        raise RuntimeError(error)
     if hex_bin:
         exe = _resolve_exe(hex_bin)
         if exe is None:
-            raise RuntimeError(f"hex CLI not found: {hex_bin}")
+            error = f"hex CLI not found: {hex_bin}"
+            _log_stt_event(
+                "transcribe_preflight_error",
+                {"error": _redact_bounded(error, 300)},
+                level=logging.WARNING,
+            )
+            raise RuntimeError(error)
     else:
         exe = find_hex()
         if not exe:
-            raise RuntimeError(
+            error = (
                 "hex CLI not found (install Hex or put `hex` on PATH; "
                 "set HEX_BIN to override)")
+            _log_stt_event(
+                "transcribe_preflight_error",
+                {"error": error},
+                level=logging.WARNING,
+            )
+            raise RuntimeError(error)
     if not model:
         model = os.environ.get("HEX_STT_MODEL", "").strip()
     timeout = resolve_timeout(timeout)
@@ -194,20 +330,63 @@ def transcribe(audio: str | os.PathLike[str], hex_bin: str | None = None,
     attempts = retries + 1
     _sleep = sleep if sleep is not None else time.sleep
     cmd = build_command(exe, path, model=model, language=language)
+    log_model = model or DEFAULT_MODEL_ID
+    audio_meta = _audio_metadata(path)
+    _log_stt_event(
+        "model_selected",
+        {
+            "model": log_model,
+            "language": language or "",
+            "timeout": timeout,
+            "busy_retries": retries,
+            "audio": audio_meta,
+        },
+        level=logging.DEBUG,
+    )
 
     for attempt in range(attempts):
+        started = time.monotonic()
         try:
             result = subprocess.run(
                 cmd, capture_output=True, text=True, timeout=timeout,
                 check=False)
         except FileNotFoundError as exc:
+            duration_ms = round((time.monotonic() - started) * 1000.0, 3)
+            message = _redact_bounded(str(exc), 300)
+            _log_attempt(
+                model=log_model, language=language, timeout=timeout,
+                audio_meta=audio_meta,
+                response={"status": "error", "code": "exec-not-found",
+                          "message": message},
+                duration_ms=duration_ms, status="error",
+                error=f"could not run hex CLI: {message}",
+                attempt=attempt + 1, attempts=attempts)
             raise RuntimeError(f"could not run hex CLI {exe!r}: {exc}") from exc
         except subprocess.TimeoutExpired as exc:
-            raise RuntimeError(
-                f"hex transcribe timed out after {timeout:g} s") from exc
+            duration_ms = round((time.monotonic() - started) * 1000.0, 3)
+            error = f"hex transcribe timed out after {timeout:g} s"
+            _log_attempt(
+                model=log_model, language=language, timeout=timeout,
+                audio_meta=audio_meta,
+                response={"status": "error", "code": "timeout",
+                          "message": error},
+                duration_ms=duration_ms, status="timeout", error=error,
+                attempt=attempt + 1, attempts=attempts)
+            raise RuntimeError(error) from exc
         except OSError as exc:
+            duration_ms = round((time.monotonic() - started) * 1000.0, 3)
+            message = _redact_bounded(str(exc), 300)
+            _log_attempt(
+                model=log_model, language=language, timeout=timeout,
+                audio_meta=audio_meta,
+                response={"status": "error", "code": "exec-error",
+                          "message": message},
+                duration_ms=duration_ms, status="error",
+                error=f"could not run hex CLI: {message}",
+                attempt=attempt + 1, attempts=attempts)
             raise RuntimeError(f"could not run hex CLI {exe!r}: {exc}") from exc
 
+        duration_ms = round((time.monotonic() - started) * 1000.0, 3)
         stdout = (result.stdout or "").strip()
         data = None
         if stdout:
@@ -218,28 +397,89 @@ def transcribe(audio: str | os.PathLike[str], hex_bin: str | None = None,
         if isinstance(data, dict):
             status = data.get("status")
             if status == "transcript":
-                return str(data.get("text") or "").strip()
+                transcript = str(data.get("text") or "").strip()
+                _log_attempt(
+                    model=log_model, language=language, timeout=timeout,
+                    audio_meta=audio_meta,
+                    response={
+                        "status": "transcript",
+                        "text": transcript,
+                        "version": data.get("version"),
+                    },
+                    duration_ms=duration_ms, status="ok", error=None,
+                    attempt=attempt + 1, attempts=attempts)
+                return transcript
             if status == "error":
                 code = str(data.get("code") or "error")
                 message = data.get("message") or stdout
+                message_bounded = _redact_bounded(message, 300)
+                code_bounded = _redact_bounded(code, 80)
                 if code == "busy":
+                    _log_attempt(
+                        model=log_model, language=language, timeout=timeout,
+                        audio_meta=audio_meta,
+                        response={
+                            "status": "error",
+                            "code": code_bounded,
+                            "message": message_bounded,
+                        },
+                        duration_ms=duration_ms, status="busy",
+                        error=f"busy: {message_bounded}",
+                        attempt=attempt + 1, attempts=attempts,
+                        extra={"retrying": attempt + 1 < attempts,
+                               "busy_retries": retries})
                     if attempt + 1 < attempts:
                         _sleep(busy_backoff)
                         continue
                     raise RuntimeError(
                         "hex transcribe failed (busy after "
                         f"{attempts} attempts): "
-                        f"{_redact_bounded(message)}")
+                        f"{message_bounded}")
+                _log_attempt(
+                    model=log_model, language=language, timeout=timeout,
+                    audio_meta=audio_meta,
+                    response={
+                        "status": "error",
+                        "code": code_bounded,
+                        "message": message_bounded,
+                    },
+                    duration_ms=duration_ms, status="error",
+                    error=f"{code_bounded}: {message_bounded}",
+                    attempt=attempt + 1, attempts=attempts)
                 raise RuntimeError(
-                    f"hex transcribe failed ({_redact_bounded(code, 80)}): "
-                    f"{_redact_bounded(message)}")
+                    f"hex transcribe failed ({code_bounded}): "
+                    f"{message_bounded}")
         raw_detail = ((result.stderr or "").strip() or stdout)
         if raw_detail:
+            detail_bounded = _redact_bounded(raw_detail, 300)
+            _log_attempt(
+                model=log_model, language=language, timeout=timeout,
+                audio_meta=audio_meta,
+                response={
+                    "status": "error",
+                    "code": "exit",
+                    "exit_code": result.returncode,
+                    "message": detail_bounded,
+                },
+                duration_ms=duration_ms, status="error",
+                error=f"exit code {result.returncode}: {detail_bounded}",
+                attempt=attempt + 1, attempts=attempts)
             raise RuntimeError(
                 f"hex transcribe failed (exit code {result.returncode}): "
-                f"{_redact_bounded(raw_detail)}")
-        raise RuntimeError(
-            f"hex transcribe failed (exit code {result.returncode})")
+                f"{detail_bounded}")
+        error = f"hex transcribe failed (exit code {result.returncode})"
+        _log_attempt(
+            model=log_model, language=language, timeout=timeout,
+            audio_meta=audio_meta,
+            response={
+                "status": "error",
+                "code": "exit",
+                "exit_code": result.returncode,
+                "message": "",
+            },
+            duration_ms=duration_ms, status="error", error=error,
+            attempt=attempt + 1, attempts=attempts)
+        raise RuntimeError(error)
     raise RuntimeError("hex transcribe failed: busy retry loop exhausted")
 
 
@@ -264,6 +504,17 @@ def transcribe_pcm(pcm: bytes, *, rate: int = 16000, channels: int = 1,
         return ""
     fd, path = tempfile.mkstemp(prefix="openskydive-stt-", suffix=".wav")
     os.close(fd)
+    _log_stt_event(
+        "temp_audio",
+        {
+            "temp_path": path,
+            "temp_name": Path(path).name,
+            "pcm_bytes": len(pcm),
+            "rate": rate,
+            "channels": channels,
+        },
+        level=logging.DEBUG,
+    )
     try:
         if on_temp_path is not None:
             on_temp_path(path)
@@ -271,7 +522,20 @@ def transcribe_pcm(pcm: bytes, *, rate: int = 16000, channels: int = 1,
         return transcribe(path, hex_bin=hex_bin, model=model,
                           language=language, timeout=timeout)
     finally:
+        removed = False
+        cleanup_error = None
         try:
             os.unlink(path)  # audio is never retained
-        except OSError:
-            pass
+            removed = True
+        except OSError as exc:
+            cleanup_error = _redact_bounded(exc, 300)
+        _log_stt_event(
+            "temp_audio_cleanup",
+            {
+                "temp_path": path,
+                "temp_name": Path(path).name,
+                "removed": removed,
+                "error": cleanup_error,
+            },
+            level=logging.DEBUG,
+        )
