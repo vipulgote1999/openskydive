@@ -4,7 +4,7 @@ import unittest
 from openskydive import instant
 from openskydive.actions import Action
 from openskydive.frames import SyntheticFrameSource
-from openskydive.input_backends import SyntheticInputBackend
+from openskydive.input_backends import SyntheticInputBackend, WaylandInputBackend
 from openskydive.overlay import HeadlessOverlay
 from openskydive.providers import MockProvider
 from openskydive.session import AgentSession, SessionConfig
@@ -61,6 +61,17 @@ class TestInstantMatch(unittest.TestCase):
         self.assertIsNone(instant.match("press"))
         self.assertIsNone(instant.match("press +++"))
 
+    def test_unknown_press_words_fall_through_to_planner(self):
+        self.assertIsNone(instant.match("press the button"))
+        self.assertIsNone(instant.match("press save"))
+        self.assertIsNone(instant.match("press return click 10 20"))
+        self.assertIsNone(instant.match("press ctrl+the button"))
+        # Known key names, F-keys, single printable chars and modifiers still work.
+        self.assertEqual(instant.match("press Enter").keys, ("Return",))
+        self.assertEqual(instant.match("press F12").keys, ("F12",))
+        self.assertEqual(instant.match("press a").keys, ("a",))
+        self.assertEqual(instant.match("press the delete key").keys, ("Delete",))
+
     def test_type_is_literal_only_when_safe(self):
         i = instant.match('type "hello world"')
         self.assertEqual((i.kind, i.text), ("type", "hello world"))
@@ -100,6 +111,67 @@ class TestInstantMatch(unittest.TestCase):
                          ("super", "Tab"))
         self.assertEqual(instant.match("zoom in", platform="linux").keys,
                          ("ctrl", "="))
+
+    def test_parser_pr_fixes(self):
+        # #1101 curly single and double quotes
+        self.assertEqual(instant.match("type ‘hello’").text, "hello")
+        self.assertEqual(instant.match("type “hello”").text, "hello")
+        # #719 split the verb on any whitespace
+        for text in ("press\tcmd+t", "press\u00a0cmd+t"):
+            self.assertEqual(instant.match(text).keys, ("super", "t"), repr(text))
+        for text in ("type\thello", "type\u00a0hello"):
+            self.assertEqual(instant.match(text).text, "hello", repr(text))
+        self.assertEqual(instant.match("open\tCalculator").text, "Calculator")
+        self.assertEqual(instant.match("open\u00a0Calculator").text, "Calculator")
+        # #1170 NFC-normalize before matching
+        self.assertEqual(instant.match("open Cafe\u0301").text, "Café")
+        self.assertEqual(instant.match("type cafe\u0301").text, "café")
+        # #1161 literal '+' chords
+        self.assertEqual(instant.match("press cmd++").keys, ("super", "+"))
+        self.assertEqual(instant.match("press ctrl+alt++").keys,
+                         ("ctrl", "alt", "+"))
+        self.assertEqual(instant.match("press ctrl+plus").keys, ("ctrl", "+"))
+        self.assertEqual(instant.match("press +").keys, ("+",))
+        self.assertIsNone(instant.match("press +++"))
+        self.assertIsNone(instant.match("press ++"))
+        self.assertIsNone(instant.match("press + +"))
+        self.assertEqual(instant.match("press ctrl + +").keys, ("ctrl", "+"))
+        acts = instant.plan(instant.match("press ctrl++"), 320, 200)
+        self.assertEqual((acts[0].args["modifiers"], acts[0].args["key"]),
+                         (["ctrl"], "+"))
+        # #642 right-modifier aliases
+        self.assertEqual(instant.match("press rightctrl+t").keys, ("ctrl", "t"))
+        self.assertEqual(instant.match("press rightalt+F4").keys, ("alt", "F4"))
+        self.assertEqual(instant.match("press rightwin+l").keys, ("super", "l"))
+        # #280 named punctuation and Backspace
+        self.assertEqual(instant.match("press comma").keys, (",",))
+        self.assertEqual(instant.match("press backtick").keys, ("`",))
+        self.assertEqual(instant.match("press Backspace").keys, ("BackSpace",))
+        self.assertEqual(instant.match("press bksp").keys, ("BackSpace",))
+
+    def test_wtype_key_argv_literal_plus(self):
+        self.assertEqual(
+            WaylandInputBackend._wtype_key_argv(("ctrl", "+")),
+            ["wtype", "-M", "ctrl", "+", "-m", "ctrl"])
+
+    def test_press_chords_carry_modifiers_and_key_schema(self):
+        cases = [
+            ("press ctrl+alt+Delete", ["ctrl", "alt"], "Delete"),
+            ("press alt+Delete", ["alt"], "Delete"),
+            ("press shift+Delete", ["shift"], "Delete"),
+            ("press ctrl+Delete", ["ctrl"], "Delete"),
+            ("press ctrl+l", ["ctrl"], "l"),
+            ("press Delete", [], "Delete"),
+        ]
+        for phrase, mods, key in cases:
+            intent = instant.match(phrase)
+            self.assertIsNotNone(intent, phrase)
+            acts = instant.plan(intent, 320, 200)
+            self.assertEqual(len(acts), 1, phrase)
+            args = acts[0].args
+            self.assertEqual(args["modifiers"], mods, phrase)
+            self.assertEqual(args["key"], key, phrase)
+            self.assertEqual(args["keys"], mods + [key], phrase)
 
 
 class CountingProvider:
@@ -156,7 +228,9 @@ class TestSessionInstantCommands(unittest.TestCase):
         r = session.run_instruction('type "hello world"')
         self.assertEqual(r.executed, ["type text='hello world'"])
         r = session.run_instruction("press ctrl+l")
-        self.assertEqual(r.executed, ["key keys=['ctrl', 'l']"])
+        self.assertEqual(
+            r.executed,
+            ["key key='l' keys=['ctrl', 'l'] modifiers=['ctrl']"])
         r = session.run_instruction("click")
         self.assertEqual(r.executed, ["click x=160 y=100"])
         r = session.run_instruction("double click")
@@ -178,6 +252,14 @@ class TestSessionInstantCommands(unittest.TestCase):
         r = session.run_instruction("scroll down and open settings")
         self.assertEqual(provider.calls, 2)
         self.assertEqual(r.executed, ["move x=3 y=4"])
+
+    def test_natural_press_phrases_go_to_provider(self):
+        for phrase in ("press the button", "press save"):
+            provider = CountingProvider([Action("click", {"x": 1, "y": 2}, "p")])
+            session, backend, provider = make_session(provider=provider)
+            r = session.run_instruction(phrase)
+            self.assertGreater(provider.calls, 0, phrase)
+            self.assertEqual(r.executed, ["click x=1 y=2"], phrase)
 
     def test_mode_hint_is_forwarded_to_provider(self):
         session, backend, provider = make_session(mode="guide")

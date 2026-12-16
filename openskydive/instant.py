@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import math
 import re
+import unicodedata
 from dataclasses import dataclass
 
 from .actions import Action
@@ -81,13 +82,22 @@ _MODIFIERS = {
     "super": "super",
     "win": "super",
     "windows": "super",
+    "rightwin": "super",
+    "rightsuper": "super",
+    "rightmeta": "super",
     "ctrl": "ctrl",
     "control": "ctrl",
+    "rightctrl": "ctrl",
+    "rightcontrol": "ctrl",
     "alt": "alt",
     "option": "alt",
     "opt": "alt",
+    "rightalt": "alt",
+    "rightoption": "alt",
     "shift": "shift",
+    "rightshift": "shift",
 }
+_MODIFIER_KEYS = frozenset(_MODIFIERS.values())
 _KEY_NAMES = {
     "enter": "Return",
     "return": "Return",
@@ -97,6 +107,8 @@ _KEY_NAMES = {
     "space": "space",
     "spacebar": "space",
     "backspace": "BackSpace",
+    "back_space": "BackSpace",
+    "bksp": "BackSpace",
     "delete": "Delete",
     "del": "Delete",
     "insert": "Insert",
@@ -108,8 +120,23 @@ _KEY_NAMES = {
     "down": "Down",
     "left": "Left",
     "right": "Right",
+    "plus": "+",
+    "comma": ",",
+    "backtick": "`",
+    "grave": "`",
+    "period": ".",
+    "dot": ".",
+    "slash": "/",
+    "minus": "-",
+    "semicolon": ";",
+    "apostrophe": "'",
+    "quote": "'",
+    "equal": "=",
+    "equals": "=",
+    "underscore": "_",
 }
-_KEY_TOKEN = re.compile(r"^[A-Za-z0-9_=\-\[\]\\/;',.]+$")
+_QUOTE_PAIRS = {'"': '"', "'": "'", "“": "”", "‘": "’"}
+_FKEY = re.compile(r"^f(?:[0-9]|1[0-9]|2[0-4])$")
 
 
 @dataclass(frozen=True)
@@ -126,24 +153,27 @@ class Intent:
 
 def _quoted(s: str) -> str | None:
     s = s.strip()
-    if len(s) >= 2 and s[0] == s[-1] and s[0] in "\"'“":
-        return s[1:-1]
-    if len(s) >= 2 and s[0] == "“" and s[-1] == "”":
+    if len(s) >= 2 and s[0] in _QUOTE_PAIRS and s[-1] == _QUOTE_PAIRS[s[0]]:
         return s[1:-1]
     return None
 
 
 def _normalize_key(token: str) -> str | None:
+    token = token.strip()
+    if not token:
+        return None
     low = token.lower()
     if low in _MODIFIERS:
         return _MODIFIERS[low]
     if low in _KEY_NAMES:
         return _KEY_NAMES[low]
-    if len(low) == 2 and low[0] == "f" and low[1].isdigit():
+    if _FKEY.match(low):
         return low.upper()
-    if len(token) == 1 and token.isalnum():
-        return low
-    return token if _KEY_TOKEN.match(token) else None
+    if len(token) == 1 and token.isprintable() and not token.isspace():
+        return low if token.isalnum() else token
+    # Unknown words are not keys: "press the button" / "press save"
+    # must fall through to the planner instead of becoming a chord.
+    return None
 
 
 def _parse_chord(rest: str, platform: str) -> tuple[str, ...] | None:
@@ -151,7 +181,25 @@ def _parse_chord(rest: str, platform: str) -> tuple[str, ...] | None:
     chord = re.sub(r"\s+(?:key|keys)$", "", chord, flags=re.I).strip()
     if not chord:
         return None
-    words = chord.replace("+", " ").split()
+    # Normalize spacing around '+': "press ctrl + +" == "press ctrl++".
+    chord = re.sub(r"\s*\+\s*", "+", chord).strip()
+    if chord == "+":
+        words = ["+"]
+    elif chord.endswith("++"):
+        # A trailing "++" is a literal '+' key (e.g. press cmd++).
+        base = chord[:-2].strip()
+        if not base:
+            return None
+        parts = [p.strip() for p in base.split("+")]
+        if any(not p for p in parts):
+            return None
+        words = parts + ["+"]
+    elif "+" in chord:
+        words = [p.strip() for p in chord.split("+")]
+        if any(not p for p in words):
+            return None
+    else:
+        words = chord.split()
     if not words or len(words) > MAX_KEYS:
         return None
     keys = []
@@ -163,6 +211,25 @@ def _parse_chord(rest: str, platform: str) -> tuple[str, ...] | None:
     if platform == "macos":
         keys = ["super" if k == "super" else k for k in keys]
     return tuple(keys)
+
+
+def _chord_args(keys: tuple[str, ...]) -> tuple[list[str], str]:
+    """Split a canonical chord into (modifiers, key) for the safety
+    action schema while preserving the ordered `keys` list for backends."""
+    mods: list[str] = []
+    non_mods: list[str] = []
+    for key in keys:
+        if key in _MODIFIER_KEYS:
+            mods.append(key)
+        else:
+            non_mods.append(key)
+    if non_mods:
+        key = non_mods[-1]
+    elif mods:
+        key = mods.pop()
+    else:
+        key = ""
+    return mods, key
 
 
 def match(
@@ -185,14 +252,17 @@ def match(
     m = _PLEASE_SUFFIX.search(request)
     if m:
         request = request[: m.start()].rstrip().removesuffix(",")
-    s = request.replace("’", "'").rstrip(" .!").strip()
+    s = (request.replace("’", "'").replace("‘", "'")
+         .replace("“", '"').replace("”", '"').rstrip(" .!").strip())
     if not s:
         return None
+    s = unicodedata.normalize("NFC", s)
     low = s.lower()
 
     # type: quoted text is always literal; unquoted must not read like a task.
-    if low.startswith("type ") or low.startswith("type\t"):
-        rest = re.sub(r"^type\s+", "", s, flags=re.I).strip()
+    m_type = re.match(r"^type\s+(.*)$", s, re.I)
+    if m_type:
+        rest = m_type.group(1).strip()
         if not rest:
             return None
         q = _quoted(rest)
@@ -276,8 +346,9 @@ def match(
         mod = "super" if platform == "macos" else "ctrl"
         return Intent("press", keys=(mod, "=" if m.group(1).lower() == "in" else "-"))
 
-    if low.startswith("press ") or low.startswith("press\t"):
-        rest = re.sub(r"^press\s+", "", s, flags=re.I).strip()
+    m_press = re.match(r"^press\s+(.*)$", s, re.I)
+    if m_press:
+        rest = m_press.group(1).strip()
         keys = _parse_chord(rest, platform)
         if keys is None:
             return None
@@ -317,7 +388,13 @@ def plan(intent: Intent, width: int, height: int,
     if intent.kind == "press":
         if not intent.keys:
             return []
-        return [Action("key", {"keys": list(intent.keys)}, source)]
+        keys = list(intent.keys)
+        modifiers, key = _chord_args(tuple(keys))
+        return [Action("key", {
+            "keys": keys,
+            "modifiers": modifiers,
+            "key": key,
+        }, source)]
     if intent.kind == "type":
         return [Action("type", {"text": intent.text}, source)]
     if intent.kind == "open":
