@@ -12,6 +12,13 @@ license = { text = "MIT" }
 keywords = ["linux", "computer-use", "accessibility", "agent", "x11", "wayland"]
 dependencies = []
 
+[project.optional-dependencies]
+dexter = [
+    "websockets>=16,<17",
+    "msgpack>=1",
+    "Pillow>=10",
+]
+
 [project.scripts]
 openskydive = "openskydive.cli:main"
 
