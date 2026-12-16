@@ -31,6 +31,7 @@ def _validate_font_size(value) -> int:
 
 CAPTION_TAG = "caption"
 ANNOTATE_TAG = "annotate"
+LISTEN_TAG = "listening"
 
 
 def screen_geometry(width: int, height: int) -> str:
@@ -526,6 +527,7 @@ class HeadlessOverlay:
         self.echo = echo
         self._lock = threading.Lock()
         self.style: dict = {}
+        self.listening_level = None
 
     def _emit(self, kind: str, **data) -> None:
         with self._lock:
@@ -535,6 +537,10 @@ class HeadlessOverlay:
 
     def show_text(self, text: str) -> None:
         self._emit("overlay_text", text=text)
+
+    def set_listening(self, level) -> None:
+        self.listening_level = level
+        self._emit("listening", level=level)
 
     def annotate(self, x: int, y: int, radius: int = 28, label: str = "") -> None:
         self._emit("annotate", x=x, y=y, radius=radius, label=label)
@@ -588,6 +594,7 @@ class WaylandOverlay:
         self._notify_send = path
         self.events: list[dict] = []
         self.style: dict = {}
+        self.listening_level = None
 
     def _notify(self, summary: str, body: str = "") -> bool:
         argv = [self._notify_send, "-a", "OpenSkydive", summary]
@@ -599,6 +606,12 @@ class WaylandOverlay:
             return r.returncode == 0
         except Exception:
             return False
+
+    def set_listening(self, level) -> None:
+        """Documented no-op on the notify-send path (no positioned
+        surface to draw the listening pill on; Tk is the primary
+        visible path). The level is only stored."""
+        self.listening_level = level
 
     def show_text(self, text: str) -> None:
         delivered = self._notify(text[:120])
@@ -669,6 +682,7 @@ class LayerShellOverlay:
                     "(Termux: pkg install gtk-layer-shell)") from exc
         self.on_stop = on_stop  # keyboard focus is none; stop via Esc/global grab
         self.events: list[dict] = []
+        self.listening_level = None
         self.style: dict = {"bg": "#111827", "fg": "#f9fafb", "font_size": 13}
         self._last_text = ""
         self._provider_added = False
@@ -848,6 +862,12 @@ class LayerShellOverlay:
                                      self._last_text.encode())
         self.pump()
 
+    def set_listening(self, level) -> None:
+        """Documented no-op on the layer-shell path (the listening
+        pill is drawn by TkOverlay, the primary visible path). The
+        level is only stored so pollers/tests can observe it."""
+        self.listening_level = level
+
     def show_text(self, text: str) -> None:
         self._set_label(text)
         self.events.append({"kind": "overlay_text", "text": text,
@@ -937,6 +957,7 @@ class TkOverlay:
         self._glyph_ascent = 14
         self._glyph_descent = 3
         self._last_text = ""
+        self.listening_level = None
         self.root = tk.Tk()
         self.root.title("OpenSkydive")
         self.root.attributes("-topmost", True)
@@ -1234,6 +1255,41 @@ class TkOverlay:
 
     def clear_annotations(self) -> None:
         self.canvas.delete(ANNOTATE_TAG)
+        self.pump()
+        self._update_shape()
+
+    def set_listening(self, level) -> None:
+        """Realtime listening pill (bottom-right, above the stop
+        button strip): a rectangle + "Listening" text + 5 vertical
+        bars whose heights scale with `level` (with a slight
+        deterministic per-bar variation). None clears the pill."""
+        self.listening_level = level
+        self.canvas.delete(LISTEN_TAG)
+        if level is not None:
+            try:
+                lvl = max(0.0, min(1.0, float(level)))
+            except (TypeError, ValueError):
+                lvl = 0.0
+            pill_w, pill_h = 170, 36
+            x2 = max(pill_w, self._screen_w - 16)
+            x1 = x2 - pill_w
+            y2 = max(pill_h, self._screen_h - 56)
+            y1 = y2 - pill_h
+            cy = (y1 + y2) / 2.0
+            self.canvas.create_rectangle(
+                x1, y1, x2, y2, fill="#1F2937", outline="#FBBF24",
+                width=2, tags=LISTEN_TAG)
+            self.canvas.create_text(
+                x1 + 12, cy, anchor="w", fill=self.fg, text="Listening",
+                tags=LISTEN_TAG, font=("TkDefaultFont", self._font_size))
+            for i in range(5):
+                variation = 0.85 + 0.07 * ((i * 2 + 1) % 3)
+                bar_h = max(2, int(round(20 * lvl * variation)))
+                bar_h = min(bar_h, pill_h - 12)
+                bx = x1 + 100 + i * 12
+                self.canvas.create_rectangle(
+                    bx, cy - bar_h / 2.0, bx + 5, cy + bar_h / 2.0,
+                    fill="#FBBF24", outline="", tags=LISTEN_TAG)
         self.pump()
         self._update_shape()
 
