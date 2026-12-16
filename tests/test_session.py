@@ -386,6 +386,99 @@ class TestSession(unittest.TestCase):
         self.assertIsNone(r.stopped_by)
         self.assertEqual(len(r.executed), 2)
 
+    def test_out_of_bounds_coords_are_clamped_to_frame(self):
+        # Live deepseek emitted x=3400 on a 1920 screen: clamp action
+        # coordinates into the perceived frame bounds before executing.
+        class WildProvider:
+            name = "wild"
+
+            def __init__(self):
+                self.calls = 0
+
+            def plan(self, instruction, frame, history):
+                self.calls += 1
+                if self.calls == 1:
+                    return [Action("click", {"x": 3400, "y": 9999}, "wild")]
+                return []
+
+        s, backend = make_session(provider=WildProvider())
+        r = s.run_instruction("click way off screen")
+        clicks = [a for a in backend.executed if a.kind == "click"]
+        self.assertEqual(len(clicks), 1)
+        self.assertLessEqual(clicks[0].args["x"], 319)
+        self.assertLessEqual(clicks[0].args["y"], 199)
+
+    def test_backend_failure_does_not_kill_instruction(self):
+        # open_app raising BackendUnavailable (gtk-launch unknown id)
+        # must become an action-failed event + blocked record, and the
+        # loop continues with the next planned action.
+        from openskydive.frames import BackendUnavailable
+
+        def plan_actions():
+            return [Action("open_app", {"app": "nope"}, "p"),
+                    Action("type", {"text": "hi\n"}, "p")]
+
+        class SeqProvider:
+            name = "seq"
+
+            def __init__(self):
+                self.calls = 0
+
+            def plan(self, instruction, frame, history):
+                self.calls += 1
+                acts = plan_actions()
+                return acts[self.calls - 1:self.calls] if self.calls <= 2 else []
+
+        class ExplodingBackend:
+            name = "exploding"
+            user_moved = False
+
+            def __init__(self):
+                self.executed = []
+
+            def open_app(self, app):
+                raise BackendUnavailable("gtk-launch: no such application")
+
+            def type_text(self, text):
+                self.executed.append(Action("type", {"text": text}, "exploding"))
+
+            def get_pointer(self):
+                return (0, 0)
+
+            def move(self, x, y):
+                pass
+
+            def click(self, x, y):
+                pass
+
+            def double_click(self, x, y):
+                pass
+
+            def right_click(self, x, y):
+                pass
+
+            def drag(self, x1, y1, x2, y2):
+                pass
+
+            def scroll(self, direction, amount=3, x=None, y=None):
+                pass
+
+            def press_key(self, keys):
+                pass
+
+        from openskydive.session import AgentSession, SessionConfig
+        from openskydive.frames import SyntheticFrameSource
+        from openskydive.overlay import HeadlessOverlay
+        session = AgentSession(
+            SyntheticFrameSource(320, 200), ExplodingBackend(), SeqProvider(),
+            guard=SafetyGuard(), overlay=HeadlessOverlay(),
+            config=SessionConfig(fps=50, frame_wait_timeout=0.05))
+        r = session.run_instruction("open nope and type hi")
+        self.assertIn("action-failed", [e.kind for e in r.events])
+        self.assertEqual(len(r.blocked), 1)
+        self.assertEqual([a.kind for a in session.input_backend.executed],
+                         ["type"])
+
     def test_streaming_reperception_between_steps(self):
         seen_seqs = []
 
