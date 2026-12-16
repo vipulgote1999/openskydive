@@ -47,5 +47,15 @@ class TestBenchmark(unittest.TestCase):
         self.assertGreater(measure_fixture_http_latency(reps=3), 0)
 
 
+    def test_format_live_session_report(self):
+        from openskydive.benchmark import format_live_session_report
+        text = format_live_session_report({
+            "mode": "live-session", "passed": True, "elapsed_s": 1.5,
+            "step_median_ms": 42.0, "frames_consumed": 3,
+            "executed": ["type text='x'"]})
+        self.assertIn("PASS portal-session-loop", text)
+        self.assertIn("ALL PASS: True", text)
+
+
 if __name__ == "__main__":
     unittest.main()

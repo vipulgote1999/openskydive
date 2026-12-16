@@ -268,6 +268,63 @@ def run_live_wayland_benchmark() -> dict:
             "all_passed": all(t["passed"] for t in tasks)}
 
 
+def run_live_session_benchmark() -> dict:
+    """Live AgentSession latency over the portal path (portal perceive
+    -> wlvirtual type into foot -> portal re-perceive). Needs the full
+    sway+pipewire+wireplumber+portal backend stack running (see the
+    gated live tests); raises BackendUnavailable otherwise."""
+    import os
+    import subprocess
+    import tempfile
+
+    from .input_backends import WaylandInputBackend
+    from .portal import PortalFrameSource
+    from .providers import MockProvider
+    from .safety import SafetyGuard
+    from .session import AgentSession, SessionConfig
+
+    with tempfile.TemporaryDirectory() as d:
+        proof = os.path.join(d, "proof.txt")
+        foot = subprocess.Popen(["foot"])
+        src = PortalFrameSource(capture_timeout=25)
+        session = AgentSession(
+            src, WaylandInputBackend(), MockProvider(),
+            guard=SafetyGuard(), overlay=None,
+            config=SessionConfig(fps=1, frame_wait_timeout=25.0,
+                                 first_frame_timeout=30.0))
+        try:
+            time.sleep(3.0)
+            t0 = time.perf_counter()
+            result = session.run_instruction(
+                f"type echo portal-bench > {proof}")
+            elapsed = time.perf_counter() - t0
+            deadline = time.time() + 8
+            while time.time() < deadline and not os.path.exists(proof):
+                time.sleep(0.25)
+            ok = (os.path.exists(proof)
+                  and open(proof).read().strip() == "portal-bench")
+            return {"mode": "live-session",
+                    "passed": bool(ok and result.executed),
+                    "elapsed_s": round(elapsed, 3),
+                    "step_median_ms": _step_median_ms(result),
+                    "frames_consumed": result.frames_consumed,
+                    "executed": result.executed}
+        finally:
+            src.close()
+            foot.terminate()
+
+
+def format_live_session_report(report: dict) -> str:
+    verdict = "PASS" if report["passed"] else "FAIL"
+    return "\n".join([
+        f"OpenSkydive LIVE session benchmark ({report['mode']})",
+        f"{verdict} portal-session-loop: elapsed={report['elapsed_s']}s "
+        f"step_median={report['step_median_ms']}ms "
+        f"frames={report['frames_consumed']} executed={report['executed']}",
+        f"ALL PASS: {report['passed']}",
+    ])
+
+
 def format_live_report(report: dict) -> str:
     lines = [f"OpenSkydive LIVE X11 benchmark ({report['mode']})"]
     for t in report["tasks"]:
