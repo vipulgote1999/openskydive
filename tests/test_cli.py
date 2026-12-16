@@ -41,6 +41,13 @@ class TestCli(unittest.TestCase):
             if saved_wl is not None:
                 os.environ["WAYLAND_DISPLAY"] = saved_wl
 
+    def test_no_interruptible_plans_flag_runs(self):
+        code, out, _ = run(["--display-backend", "synthetic", "--backend", "mock",
+                            "--no-interruptible-plans",
+                            "--instruction", "click at 42,77"])
+        self.assertEqual(code, 0)
+        self.assertIn("executed click", out)
+
     def test_demo_exit_zero(self):
         code, out, _ = run(["--demo"])
         self.assertEqual(code, 0)
