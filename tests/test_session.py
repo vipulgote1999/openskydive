@@ -479,6 +479,64 @@ class TestSession(unittest.TestCase):
         self.assertEqual([a.kind for a in session.input_backend.executed],
                          ["type"])
 
+    def test_chunk_provider_executes_full_gesture_chunk_per_plan(self):
+        # Dexter-style chunking: a provider with execute_chunk=True
+        # returns a gesture chunk per plan; the session executes the
+        # whole chunk (guard-checked per action) before re-planning,
+        # instead of truncating to actions[0] and replanning.
+        class ChunkProvider:
+            name = "dexter"
+            execute_chunk = True
+
+            def __init__(self):
+                self.calls = 0
+
+            def plan(self, instruction, frame, history):
+                self.calls += 1
+                if self.calls == 1:
+                    return [Action("move", {"x": 10, "y": 10}, "dexter"),
+                            Action("click", {"x": 10, "y": 10}, "dexter"),
+                            Action("click", {"x": 20, "y": 20}, "dexter")]
+                return []
+
+        s, backend = make_session(provider=ChunkProvider())
+        r = s.run_instruction("Click the center of the screen")
+        self.assertEqual([a.kind for a in backend.executed],
+                         ["move", "click", "click"])
+        # One perception cycle for the whole chunk + done check.
+        perceived = [e for e in r.events if e.kind == "perceived"]
+        self.assertEqual(len(perceived), 2)
+
+    def test_chunk_is_dropped_when_steer_arrives(self):
+        # A steer queued during chunk execution abandons the rest of
+        # the chunk (queued gesture actions must not fire stale).
+        class ChunkProvider:
+            name = "dexter"
+            execute_chunk = True
+
+            def __init__(self):
+                self.calls = 0
+                self.session = None
+
+            def plan(self, instruction, frame, history):
+                self.calls += 1
+                if self.calls == 1:
+                    self.session.queue_steer("type hello")
+                    return [Action("click", {"x": 1, "y": 1}, "dexter"),
+                            Action("click", {"x": 2, "y": 2}, "dexter"),
+                            Action("click", {"x": 3, "y": 3}, "dexter")]
+                if instruction == "type hello" and self.calls == 2:
+                    return [Action("type", {"text": "hello\n"}, "chunk")]
+                return []
+
+        provider = ChunkProvider()
+        s, backend = make_session(provider=provider)
+        provider.session = s
+        r = s.run_instruction("click stuff")
+        self.assertEqual(r.steered, ["type hello"])
+        self.assertEqual([a.kind for a in backend.executed],
+                         ["click", "type"])  # rest of chunk dropped
+
     def test_streaming_reperception_between_steps(self):
         seen_seqs = []
 
