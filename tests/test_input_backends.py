@@ -88,6 +88,30 @@ class TestInputBackends(unittest.TestCase):
             with self.assertRaises(ib.BackendUnavailable):
                 ib._run(["gtk-launch", "libreoffice-calc"], timeout=30)
 
+    def test_focus_new_window_activates_newest(self):
+        # After gtk-launch the new window may stay behind others;
+        # open_app polls visible windows and activates the newest.
+        import openskydive.input_backends as ib
+        backend = object.__new__(ib.X11InputBackend)
+        activated = []
+        sequences = [[], ["111"], ["111", "222"]]
+        backend._visible_window_ids = lambda: sequences.pop(0) if sequences else ["111", "222"]
+        backend._activate_window = activated.append
+        import unittest.mock as _mock
+        with _mock.patch("openskydive.input_backends.time.sleep", lambda s: None):
+            ok = backend._focus_new_window({"111"})
+        self.assertTrue(ok)
+        self.assertEqual(activated, ["222"])
+
+    def test_focus_new_window_gives_up_quietly(self):
+        import openskydive.input_backends as ib
+        from unittest.mock import patch as _p
+        backend = object.__new__(ib.X11InputBackend)
+        backend._visible_window_ids = lambda: []
+        backend._activate_window = lambda wid: (_ for _ in ()).throw(AssertionError("must not activate"))
+        with _p("openskydive.input_backends.time.sleep", lambda s: None):
+            self.assertFalse(backend._focus_new_window(set()))
+
     def test_cursor_speed_bounds(self):
         with self.assertRaises(ValueError):
             ActionExecutor(SyntheticInputBackend(), cursor_speed=99)
