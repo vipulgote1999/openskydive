@@ -218,7 +218,20 @@ class XlibFrameSource:
                     f"invalid OPENSKYDIVE_X11_SCREEN: {raw!r}") from exc
         self._screen_index = screen_index
         self._ctypes = ctypes
-        self._x11 = ctypes.CDLL("libX11.so")
+        # Prefer the runtime soname: plain "libX11.so" exists only when
+        # libx11-dev is installed, so on stock systems the in-process
+        # capture silently fell through to external screenshot tools.
+        self._x11 = None
+        _last_exc = None
+        for _soname in ("libX11.so.6", "libX11.so"):
+            try:
+                self._x11 = ctypes.CDLL(_soname)
+                break
+            except OSError as exc:
+                _last_exc = exc
+        if self._x11 is None:
+            raise BackendUnavailable(
+                f"libX11 not loadable ({_last_exc})") from _last_exc
         self._dpy = None
 
     def _open(self):
