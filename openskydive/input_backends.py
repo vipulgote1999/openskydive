@@ -342,13 +342,38 @@ _BASE_DELAY = {"move": 0.06, "click": 0.05, "double_click": 0.08,
                "type": 0.03, "key": 0.04, "open_app": 0.25}
 
 
-class ActionExecutor:
-    """Executes safety-approved actions; cursor speed scales pacing (F8)."""
+class ActionPreempted(Exception):
+    """Raised when a poll callback fires during pacing sleep: the
+    backend action already happened, but the rest of the pacing
+    delay is skipped so a queued steer can preempt (F3)."""
 
-    def __init__(self, backend, cursor_speed: float = 1.0, sleep=time.sleep):
+
+class ActionExecutor:
+    """Executes safety-approved actions; cursor speed scales pacing (F8).
+
+    `poll` (optional): zero-arg callable consulted between pacing
+    sleep chunks; when it returns True, ActionPreempted is raised
+    after the backend action, cutting the remaining delay short.
+    Without poll, pacing is a single sleep (legacy behaviour)."""
+
+    def __init__(self, backend, cursor_speed: float = 1.0, sleep=time.sleep,
+                 poll=None):
         if not 0.1 <= cursor_speed <= 10.0:
             raise ValueError("cursor_speed must be within 0.1..10")
         self.backend, self.cursor_speed, self._sleep = backend, float(cursor_speed), sleep
+        self._poll = poll
+
+    def _pace(self, delay: float) -> None:
+        if self._poll is None:
+            self._sleep(delay)
+            return
+        remaining = delay
+        while remaining > 0:
+            chunk = min(0.01, remaining)
+            self._sleep(chunk)
+            remaining -= chunk
+            if self._poll():
+                raise ActionPreempted("pacing preempted by poll callback")
 
     def execute(self, action: Action) -> float:
         b, a = self.backend, action.args
@@ -370,5 +395,5 @@ class ActionExecutor:
         else:  # pragma: no cover - Action validates kinds
             raise ValueError(f"cannot execute kind {kind!r}")
         delay = _BASE_DELAY.get(kind, 0.02) / self.cursor_speed
-        self._sleep(delay)
+        self._pace(delay)
         return delay
