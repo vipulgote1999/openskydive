@@ -40,6 +40,7 @@ python3 -m openskydive
 
 # Or install as a command:
 python3 -m pip install -e .    # provides `openskydive`
+cp openskydive.desktop ~/.local/share/applications/   # optional: desktop-menu launch icon
 ```
 
 Headless automation / CI: always use `--display-backend synthetic` and
@@ -83,7 +84,11 @@ or retained by OpenSkydive.
   default (latest frame only, in memory). `--retain-frames` is opt-in.
   Real backends refuse automatic permanent deletion entirely.
 - Cursor speed is adjustable: `--cursor-speed 0.25` (easy to follow) to
-  `4` (fast).
+  `4` (fast). Speed tiers: `--tier fastest` presets a 15 fps feed (vs 5);
+  `--usage-limit-s N` caps cumulative session seconds (stops with
+  `usage-limit`) — local analogues of Skydive's tiers/plan limits, not
+  subscription metering. `--toggle-shortcut` adds a global Ctrl+Shift+O
+  stop/resume toggle while an instruction runs.
 - Overlay colours/size can be changed by asking (“make the background
   blue and the text bigger”) or with REPL `/overlay bg=... fg=... size=...`.
 - On Wayland, overlay uses a native layer-shell surface (gtk-layer-shell)
@@ -95,6 +100,13 @@ or retained by OpenSkydive.
 
 - Realtime audio-token streaming and speculative “starts while you are
   still talking” behaviour: **not implemented** (provider-dependent).
+  The frame feed is continuous locally, and OpenAI-compatible planning
+  sends the recent frame *sequence* with timestamps per request
+  (`plan_stream`); it is not token-level live video into the model
+  while an action executes.
+- No ChatGPT-style in-app entry point: launch is the `openskydive`
+  command / `openskydive.desktop` icon, and the global toggle shortcut
+  (`--toggle-shortcut`, Ctrl+Shift+O) is X11-only.
 - Live Dexter-1 inference: verified via fake transport; serving the
   model needs GPU-class hardware (not this dev host).
 - Tk overlay: live-verified under Xvfb (draw changes the screenshot;
