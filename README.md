@@ -53,7 +53,7 @@ X11 → synthetic and tells you which it chose.
 | `wayland` | Capture via `grim` (wlroots; `OPENSKYDIVE_WAYLAND_OUTPUT` selects the output) or xdg-desktop-portal; input via `ydotool`/`wtype`/built-in wlvirtual+wlpointer (pure-Python virtual keyboard+pointer) **only where the compositor permits** — never bypasses Wayland security, never falls through to X11 |
 | provider `mock` | Deterministic keyword planner (default/demo) |
 | provider `openai-compatible` | Any OpenAI-compatible `/chat/completions` endpoint, your key in `OPENAI_API_KEY` |
-| provider `realtime-audio` | Experimental realtime-audio adapter (audio chunks → function-call actions; needs `websockets` + API key + `OPENSKYDIVE_REALTIME_URL`, fake-transport proven incl. audio session steps + chunk-source streaming) |
+| provider `realtime-audio` | Experimental realtime-audio adapter (audio chunks → function-call actions; needs `websockets` + API key + `OPENSKYDIVE_REALTIME_URL`, fake-transport proven incl. audio session steps, chunk-source streaming + `--voice-audio-stream` CLI) |
 | provider `fallback` | Tries configured real backends in order (OpenAI-compatible/Dexter), then mock — a failing backend never kills the step |
 | provider `dexter` | Steelman Labs **Dexter-1 0.8B** (Apache-2.0) VLA manipulator server — see [`docs/DEXTER.md`](docs/DEXTER.md); weights (4.4 GB) are never bundled, needs a GPU-class server + `websockets` |
 

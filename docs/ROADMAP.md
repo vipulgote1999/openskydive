@@ -449,6 +449,15 @@ external recorder subprocess into a queue; a session test drives
 realtime provider fake transport -> executed click). Real mic /
 realtime endpoint still unverified (F2 remains partial).
 
+## Loop 49 — CLI voice-audio-stream mode (done, ongoing cycle)
+
+`--voice-audio-stream` wires the streaming audio chunk source
+(OPENSKYDIVE_RECORD_STREAM_CMD) into `run_audio_instruction`
+with the realtime-audio backend: one guarded audio step per
+invocation, events-json supported. Missing/failing recorders are
+clear exit-2 errors; a real realtime endpoint still needs an
+API key + network (F2 remains partial).
+
 ## Permanently out of scope (unchanged)
 
 macOS/Windows, proprietary OpenAI code/models/benchmark claims,
