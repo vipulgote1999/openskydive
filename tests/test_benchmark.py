@@ -17,6 +17,27 @@ class TestBenchmark(unittest.TestCase):
         self.assertIn("frame grab median", text)
         self.assertIn("ALL PASS: True", text)
 
+    def test_reaction_benchmark_measures_dot_reactions(self):
+        # OSWorld-style reaction harness (F14): synthetic target box
+        # appears/moves; the loop must perceive→plan→click. Report
+        # carries median reaction ms + clicks/min in the same units
+        # as OpenAI's published eval video (Default ~278 ms / 210 per
+        # min, Fastest ~178 ms / 322 per min) — local pipeline only.
+        from openskydive.benchmark import (
+            REACTION_TARGETS, format_reaction_report, run_reaction_benchmark,
+        )
+        report = run_reaction_benchmark(clicks=5)
+        self.assertGreaterEqual(report["clicks"], 4)
+        self.assertGreater(report["median_reaction_ms"], 0)
+        self.assertAlmostEqual(
+            report["clicks_per_minute"],
+            60000.0 / report["median_reaction_ms"], delta=2.0)
+        self.assertEqual(REACTION_TARGETS["skydive_default"]["median_ms"], 278)
+        self.assertEqual(REACTION_TARGETS["skydive_fastest"]["median_ms"], 178)
+        text = format_reaction_report(report)
+        self.assertIn("278", text)
+        self.assertIn("clicks/min", text)
+
     def test_live_benchmark_requires_display(self):
         import os
         from openskydive.benchmark import run_live_benchmark
