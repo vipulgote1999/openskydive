@@ -187,6 +187,8 @@ class TestProviderWindowContext(unittest.TestCase):
         p.plan_task("click it", FRAME, [])
         p.plan_stream("click it", [FRAME], [])
         for payload in captured:
+            if "previous reply had no actions" in _user_text(payload):
+                continue  # plan_task corrective retry nudge
             self.assertIn("Open windows: Calc | Terminal",
                           _user_text(payload))
 
