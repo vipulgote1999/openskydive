@@ -703,3 +703,28 @@ Ran 1 test in 9.071s
 OK
 warn: terminal.c:2034: slave exited with signal 1 (Hangup)
 ```
+
+## Loop 66 live X11 voice-stream early action (recorded)
+
+Gated: actionable STT partial acted on over xlib/xdotool while fake STT holds final line 30s (never consumed); 6.802s:
+
+```
+test_early_action_on_partial_before_final_transcript (tests.test_live_x11.TestLiveX11VoiceStreamEarlyAction.test_early_action_on_partial_before_final_transcript) ... /data/data/com.termux/files/home/openskydive/tests/test_live_x11.py:356: ResourceWarning: unclosed file <_io.TextIOWrapper name='/data/data/com.termux/files/usr/tmp/tmps_a_me8m/proof.txt' mode='r' encoding='utf-8'>
+  self.assertEqual(open(proof).read().strip(), "voice-x11")
+ResourceWarning: Enable tracemalloc to get the object allocation traceback
+/data/data/com.termux/files/usr/lib/python3.13/subprocess.py:1140: ResourceWarning: subprocess 10906 is still running
+  _warn("subprocess %s is still running" % self.pid,
+ResourceWarning: Enable tracemalloc to get the object allocation traceback
+/data/data/com.termux/files/usr/lib/python3.13/subprocess.py:1140: ResourceWarning: subprocess 10909 is still running
+  _warn("subprocess %s is still running" % self.pid,
+ResourceWarning: Enable tracemalloc to get the object allocation traceback
+/data/data/com.termux/files/usr/lib/python3.13/unittest/case.py:606: ResourceWarning: unclosed file <_io.TextIOWrapper name=3 encoding='utf-8'>
+  if method() is not None:
+ResourceWarning: Enable tracemalloc to get the object allocation traceback
+ok
+
+----------------------------------------------------------------------
+Ran 1 test in 6.802s
+
+OK
+```

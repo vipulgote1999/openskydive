@@ -577,6 +577,12 @@ A gated portal test acts on the first actionable STT partial
 the typed echo proof lands in foot via wlvirtual — F3 early
 action proven on a real desktop path, not only headless.
 
+## Loop 66 — live X11 voice-stream early action (done, ongoing cycle)
+
+Mirror of Loop 65 over X11: actionable STT partial acted on over
+xlib capture/xdotool while the fake STT holds the final line 30s
+(never consumed); echo proof lands in xterm.
+
 ## Permanently out of scope (unchanged)
 
 macOS/Windows, proprietary OpenAI code/models/benchmark claims,
