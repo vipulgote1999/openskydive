@@ -306,13 +306,22 @@ class ControlWindow:
             highlightthickness=0, relief="flat", bd=0,
             command=lambda _v: self._on_speed())
         self._speed_scale.place(x=22, y=180, width=496, height=26)
-        # Footer: current provider/backend at a glance.
+        # Footer: current provider/backend + model lifecycle at a glance
+        # (status from server_lifecycle: loaded / unloaded — idle 60s /
+        # unloaded — low memory / not loaded — low GPU memory ...).
         session = getattr(controller, "session", None)
-        provider = getattr(getattr(session, "provider", None), "name", "?")
+        provider_obj = getattr(session, "provider", None)
+        provider = getattr(provider_obj, "name", "?")
         backend = getattr(getattr(session, "input_backend", None), "name", "?")
-        tk.Label(self.root, text=f"{provider} · {backend}",
-                 bg=self._PANEL, fg=self._MUTED,
-                 font=("DejaVu Sans", 8), anchor="w").place(x=22, y=214, width=496, height=14)
+        self._footer_base = f"{provider} · {backend}"
+        if (getattr(provider_obj, "realtime", None) is None
+                and "planned" in str(provider)):
+            self._footer_base += " · LLM only"
+        self._footer = tk.Label(self.root, text=self._footer_base,
+                                bg=self._PANEL, fg=self._MUTED,
+                                font=("DejaVu Sans", 8), anchor="w")
+        self._footer.place(x=22, y=214, width=496, height=14)
+        self._update_footer()
         self._was_running = False
         self._was_listening = False
         self._poll_scheduled = False
@@ -377,6 +386,32 @@ class ControlWindow:
             pass
         self._on_run()
         return True
+
+    def _update_footer(self) -> None:
+        footer = getattr(self, "_footer", None)
+        if footer is None:
+            return
+        base = getattr(self, "_footer_base", None) or ""
+        text = base
+        fg = self._MUTED
+        try:
+            from . import server_lifecycle as _sl
+            model_text, kind = _sl.model_status()
+        except Exception:
+            model_text, kind = None, ""
+        if model_text:
+            text = f"{base} · {model_text}" if base else model_text
+            fg = {
+                "loaded": "#34D399",
+                "loading": "#FBBF24",
+                "idle-unloaded": self._MUTED,
+                "memory-unloaded": "#FBBF24",
+                "blocked": "#F87171",
+            }.get(kind, self._MUTED)
+        try:
+            footer.config(text=text, fg=fg)
+        except Exception:
+            pass
 
     # -- handlers (main thread only) ------------------------------------
     def _set_status(self, text: str, fg: str) -> None:
@@ -480,6 +515,7 @@ class ControlWindow:
             self._was_listening = False
             self._set_status("● Ready", "#34D399")
         self._sync_widget()
+        self._update_footer()
         # Continuous polling: listening can toggle at any time (even
         # after a finished run) and must refresh the UI.
         self._schedule_poll()
