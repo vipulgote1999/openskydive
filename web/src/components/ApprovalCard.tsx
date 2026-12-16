@@ -199,6 +199,9 @@ export function ApprovalCard({ request, onDecision }: Props) {
         <h3 id={titleId}>Allow this risky action?</h3>
         <p id={descId}>{request.reason}</p>
         <code id={actionId} className="approval__action">{request.action}</code>
+        <p className="approval__note">
+          It asks before it sends, deletes, or acts somewhere irreversible.
+        </p>
         <div className="approval__bar" aria-hidden="true">
           <span style={{ width: `${pct}%` }} />
         </div>
