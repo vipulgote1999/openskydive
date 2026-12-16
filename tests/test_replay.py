@@ -84,5 +84,21 @@ class TestReplay(unittest.TestCase):
             self.assertTrue(results[0]["denied"])
 
 
+    def test_replay_detects_structured_args_mismatch(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "events.jsonl")
+            _record(path)
+            records = load_records(path)
+            for rec in records:
+                if rec["kind"] == "executed":
+                    rec["action_args"] = {"x": 1, "y": 1}
+                    break
+            with open(path, "w") as fh:
+                for rec in records:
+                    fh.write(json.dumps(rec) + "\n")
+            results = replay_events(path)
+            self.assertFalse(results[0]["matched"], results)
+
+
 if __name__ == "__main__":
     unittest.main()
