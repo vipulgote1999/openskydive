@@ -3,8 +3,8 @@ import unittest
 from openskydive import instant
 from openskydive.actions import Action
 from openskydive.safety import (
-    ActionBlocked, SafetyGuard, allowing_confirmer, denying_confirmer,
-    interactive_confirmer,
+    ActionBlocked, ConfirmationDecision, ConfirmationRequest, SafetyGuard,
+    allowing_confirmer, denying_confirmer, interactive_confirmer,
 )
 
 
@@ -297,10 +297,18 @@ class TestSafety(unittest.TestCase):
             "r\\\r\nm -rf /",
         ]
         for text in denied:
+            # Action validation now rejects raw \r; still exercise the
+            # safety guard's CRLF-continuation rule with a raw action.
+            if "\r" in text:
+                action = object.__new__(Action)
+                action.kind, action.args, action.source = (
+                    "type", {"text": text}, "")
+            else:
+                action = Action("type", {"text": text})
             with self.assertRaises(ActionBlocked, msg=repr(text)):
-                g.authorize(Action("type", {"text": text}))
+                g.authorize(action)
             self.assertEqual(
-                g.score(Action("type", {"text": text}))[0], 100, repr(text))
+                g.score(action)[0], 100, repr(text))
         for text in ("echo hello", "echo a\\b", "echo hello\\\nworld"):
             self.assertEqual(g.check(Action("type", {"text": text})).verdict,
                              "ok", repr(text))
@@ -327,6 +335,52 @@ class TestSafety(unittest.TestCase):
             Action("delete_file", {"target": "x"})))
         self.assertFalse(interactive_confirmer(lambda prompt: (_ for _ in ()).throw(EOFError()))(
             Action("delete_file", {"target": "x"})))
+
+    def test_default_deny_and_decision_reason_source_propagation(self):
+        default = denying_confirmer(Action("delete_file", {"target": "x"}))
+        self.assertIsInstance(default, ConfirmationDecision)
+        self.assertFalse(default)
+        self.assertEqual(default.source, "default-deny")
+        with self.assertRaises(PermissionError) as cm:
+            SafetyGuard().authorize(Action("delete_file", {"target": "x"}))
+        text = str(cm.exception)
+        self.assertIn("risky action not confirmed", text)
+        self.assertIn("source=default-deny", text)
+
+        def structured(request):
+            self.assertIsInstance(request, ConfirmationRequest)
+            return ConfirmationDecision(
+                approved=False, reason="operator declined",
+                source="unit-test", confirm_id=request.confirm_id)
+
+        with self.assertRaises(PermissionError) as cm:
+            SafetyGuard(structured).authorize(
+                Action("send_message", {"text": "hi"}))
+        text = str(cm.exception)
+        self.assertIn("risky action not confirmed", text)
+        self.assertIn("operator declined", text)
+        self.assertIn("source=unit-test", text)
+
+    def test_interactive_confirmer_fail_closed_reasons(self):
+        for exc in (EOFError(), OSError("secret path"), RuntimeError("secret"),
+                    KeyboardInterrupt()):
+            decision = interactive_confirmer(
+                lambda prompt, exc=exc: (_ for _ in ()).throw(exc))(
+                    Action("delete_file", {"target": "x"}))
+            self.assertFalse(decision)
+            self.assertEqual(decision.source, "interactive")
+            self.assertTrue(decision.reason)
+            self.assertNotIn("secret", decision.reason)
+
+        def deny(action):
+            raise RuntimeError("secret-token")
+
+        with self.assertRaises(PermissionError) as cm:
+            SafetyGuard(deny).authorize(Action("delete_file", {"target": "x"}))
+        text = str(cm.exception)
+        self.assertIn("risky action not confirmed", text)
+        self.assertIn("confirmation failed: RuntimeError", text)
+        self.assertNotIn("secret-token", text)
 
 
 if __name__ == "__main__":

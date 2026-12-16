@@ -11,11 +11,63 @@ Every action is checked *before* execution:
 """
 from __future__ import annotations
 
+import inspect
+import logging
 import re
+import secrets
 from dataclasses import dataclass
 from typing import Callable
 
+from . import logging_utils as _logging_utils
 from .actions import Action
+
+_SECURITY_LOG_LIMIT = 300
+
+
+def _logging_active() -> bool:
+    try:
+        return _logging_utils.get_logging_state() is not None
+    except Exception:
+        return False
+
+
+def _log_guard(event: str, data: dict | None = None, *,
+               level: int = logging.INFO) -> None:
+    if not _logging_active():
+        return
+    _logging_utils.log_event(
+        "guard", event, data or {}, level=level, component="safety")
+
+
+def _warn(message: str) -> None:
+    if not _logging_active():
+        return
+    try:
+        text = _logging_utils.redact(str(message))[:_SECURITY_LOG_LIMIT]
+        _logging_utils.get_logger("safety").warning(text)
+    except Exception:
+        pass
+
+
+def _action_log_fields(action: Action) -> dict:
+    """Redacted, bounded action metadata safe for structured logs."""
+    try:
+        kind = str(getattr(action, "kind", "") or "")
+    except Exception:
+        kind = ""
+    try:
+        description = str(action.describe())
+    except Exception:
+        description = kind
+    try:
+        description = _logging_utils.redact(description)[:_SECURITY_LOG_LIMIT]
+    except Exception:
+        description = kind
+    try:
+        source = str(getattr(action, "source", "") or "")
+    except Exception:
+        source = ""
+    return {"kind": kind, "action": description, "source": source}
 
 RISKY_KINDS = {"delete_file", "send_message"}
 
@@ -783,14 +835,162 @@ class Decision:
     reason: str = ""
 
 
+@dataclass(frozen=True)
+class ConfirmationRequest:
+    """Structured risky-action confirmation prompt.
+
+    ``confirm_id`` is an unguessable correlation id; ``action`` is the
+    human-readable action description, ``kind`` the action kind, ``reason``
+    why the safety guard flagged it, and ``source`` the requesting surface.
+    """
+    confirm_id: str
+    action: str
+    kind: str = ""
+    reason: str = ""
+    source: str = ""
+    timeout_s: float | None = None
+    summary: str = ""
+
+    @property
+    def description(self) -> str:
+        return self.action
+
+
+@dataclass(frozen=True)
+class ConfirmationDecision:
+    """Structured result of a confirmation prompt (truthy when approved)."""
+    approved: bool
+    reason: str = ""
+    source: str = ""
+    timed_out: bool = False
+    confirm_id: str = ""
+
+    def __bool__(self) -> bool:
+        return bool(self.approved)
+
+
 class ActionBlocked(Exception):
     def __init__(self, action: Action, reason: str):
         super().__init__(f"blocked {action.describe()}: {reason}")
         self.action, self.reason = action, reason
 
 
+_REQUEST_PARAM_NAMES = frozenset({
+    "request", "req", "confirm_request", "confirmation_request",
+    "confirmation", "confirm",
+})
+_DECISION_PARAM_NAMES = frozenset({
+    "decision", "safety_decision", "check_decision",
+})
+
+
+def _new_confirmation_id() -> str:
+    return f"confirm-{secrets.token_urlsafe(18)}"
+
+
+def _annotation_is(annotation, cls) -> bool:
+    if annotation is cls:
+        return True
+    if isinstance(annotation, str):
+        return bool(re.search(
+            rf"(?<![A-Za-z0-9_]){re.escape(cls.__name__)}(?![A-Za-z0-9_])",
+            annotation))
+    return getattr(annotation, "__name__", None) == cls.__name__
+
+
+def _is_request_param(param: inspect.Parameter) -> bool:
+    return (_annotation_is(param.annotation, ConfirmationRequest)
+            or (param.name or "").lower() in _REQUEST_PARAM_NAMES)
+
+
+def _is_decision_param(param: inspect.Parameter) -> bool:
+    return (_annotation_is(param.annotation, Decision)
+            or (param.name or "").lower() in _DECISION_PARAM_NAMES)
+
+
+def _invoke_confirmer(confirmer, action: Action,
+                      request: ConfirmationRequest,
+                      decision: Decision):
+    """Call a legacy or structured confirmer without breaking old shapes.
+
+    Supported callables:
+    - ``confirmer(action)`` (legacy, returns bool or ConfirmationDecision)
+    - ``confirmer(action, decision)`` (legacy two-arg check-decision form)
+    - ``confirmer(request)`` (structured; detected by annotation/parameter
+      name, receives ConfirmationRequest)
+    """
+    try:
+        sig = inspect.signature(confirmer)
+    except (TypeError, ValueError):
+        return confirmer(action)
+    positional = []
+    var_positional = False
+    keyword_only = {}
+    for param in sig.parameters.values():
+        if param.kind in (param.POSITIONAL_ONLY,
+                          param.POSITIONAL_OR_KEYWORD):
+            positional.append(param)
+        elif param.kind is param.VAR_POSITIONAL:
+            var_positional = True
+        elif param.kind is param.KEYWORD_ONLY:
+            keyword_only[param.name] = param
+
+    if not positional and not var_positional and keyword_only:
+        kwargs = {}
+        for name, param in keyword_only.items():
+            if _is_request_param(param):
+                kwargs[name] = request
+            elif _is_decision_param(param):
+                kwargs[name] = decision
+            elif (name or "").lower() == "action":
+                kwargs[name] = action
+        if kwargs:
+            return confirmer(**kwargs)
+        return confirmer()
+
+    if len(positional) >= 2:
+        first = request if _is_request_param(positional[0]) else action
+        second = (request if _is_request_param(positional[1])
+                  else decision)
+        return confirmer(first, second)
+    if len(positional) == 1:
+        first = request if _is_request_param(positional[0]) else action
+        return confirmer(first)
+    if var_positional:
+        return confirmer(action)
+    return confirmer()
+
+
+def _coerce_confirmation_decision(result, request: ConfirmationRequest
+                                  ) -> ConfirmationDecision:
+    if isinstance(result, ConfirmationDecision):
+        timed_out = bool(result.timed_out)
+        approved = bool(result.approved) and not timed_out
+        reason = result.reason
+        if timed_out and not reason:
+            reason = "approval timed out"
+        if not approved and not reason:
+            reason = "confirmation denied"
+        return ConfirmationDecision(
+            approved=approved,
+            reason=reason,
+            source=result.source or "confirmer",
+            timed_out=timed_out,
+            confirm_id=result.confirm_id or request.confirm_id,
+        )
+    approved = bool(result)
+    return ConfirmationDecision(
+        approved=approved,
+        reason="" if approved else "confirmation denied",
+        source="confirmer",
+        timed_out=False,
+        confirm_id=request.confirm_id,
+    )
+
+
 class SafetyGuard:
-    def __init__(self, confirmer: Callable[[Action], bool] | None = None):
+    def __init__(self,
+                 confirmer: Callable[..., bool] | None = None):
         # confirmer None => deny risky actions (safe non-interactive default)
         self.confirmer = confirmer
 
@@ -798,7 +998,7 @@ class SafetyGuard:
     def _haystack(action: Action) -> str:
         return " ".join(str(v) for v in action.args.values())
 
-    def check(self, action: Action) -> Decision:
+    def _classify(self, action: Action) -> Decision:
         hay = self._haystack(action)
         blocked = _blocked_reason(action, hay)
         if blocked is not None:
@@ -823,6 +1023,23 @@ class SafetyGuard:
             return Decision("risky", "modified delete key needs review")
         return Decision("ok")
 
+    def check(self, action: Action) -> Decision:
+        decision = self._classify(action)
+        try:
+            _log_guard(
+                "check",
+                {
+                    "verdict": decision.verdict,
+                    "reason": decision.reason,
+                    "rule": decision.verdict,
+                    **_action_log_fields(action),
+                },
+                level=logging.DEBUG,
+            )
+        except Exception:
+            pass
+        return decision
+
     def ml_risk(self, text: str) -> float:
         """Seed-trained naive-Bayes P(risky) for typed text (0..1).
         Tiny embedded corpus + Laplace smoothing; observability
@@ -839,13 +1056,22 @@ class SafetyGuard:
         m = max(scores.values())
         er = math.exp(scores["risky"] - m)
         es = math.exp(scores["safe"] - m)
-        return er / (er + es)
+        probability = er / (er + es)
+        try:
+            _log_guard(
+                "ml_risk",
+                {
+                    "p_risky": probability,
+                    "probability": probability,
+                    "chars": len(text) if isinstance(text, str) else 0,
+                },
+                level=logging.DEBUG,
+            )
+        except Exception:
+            pass
+        return probability
 
-    def score(self, action: Action) -> tuple[int, list[str]]:
-        """Deterministic risk score 0-100 with reasons (observability;
-        authorize() remains the enforcement path and mirrors these
-        categories: blocked patterns=100, risky kinds=70, modified
-        delete=60, shell-verb typing=50, credential/transfer=40)."""
+    def _score_action(self, action: Action) -> tuple[int, list[str]]:
         hay = self._haystack(action)
         reasons: list[str] = []
         value = 0
@@ -881,33 +1107,298 @@ class SafetyGuard:
             reasons.append("modified delete key")
         return value, reasons
 
+    def score(self, action: Action) -> tuple[int, list[str]]:
+        """Deterministic risk score 0-100 with reasons (observability;
+        authorize() remains the enforcement path and mirrors these
+        categories: blocked patterns=100, risky kinds=70, modified
+        delete=60, shell-verb typing=50, credential/transfer=40)."""
+        value, reasons = self._score_action(action)
+        try:
+            _log_guard(
+                "score",
+                {
+                    "score": value,
+                    "reasons": reasons,
+                    **_action_log_fields(action),
+                },
+                level=logging.DEBUG,
+            )
+        except Exception:
+            pass
+        return value, reasons
+
+    def _confirmation_request(self, action: Action,
+                              decision: Decision) -> ConfirmationRequest:
+        return ConfirmationRequest(
+            confirm_id=_new_confirmation_id(),
+            action=action.describe(),
+            kind=str(getattr(action, "kind", "") or ""),
+            reason=decision.reason or "risky action needs confirmation",
+            source="safety",
+        )
+
+    def _confirm_action(self, action: Action, decision: Decision,
+                        request: ConfirmationRequest
+                        ) -> ConfirmationDecision:
+        if self.confirmer is None:
+            return ConfirmationDecision(
+                approved=False,
+                reason="no confirmer configured (default deny)",
+                source="default-deny",
+                timed_out=False,
+                confirm_id=request.confirm_id,
+            )
+        try:
+            result = _invoke_confirmer(
+                self.confirmer, action, request, decision)
+        except KeyboardInterrupt:
+            return ConfirmationDecision(
+                approved=False,
+                reason="confirmation interrupted",
+                source="confirmer",
+                timed_out=False,
+                confirm_id=request.confirm_id,
+            )
+        except Exception as exc:
+            detail = _logging_utils.redact(str(exc))[:_SECURITY_LOG_LIMIT]
+            _log_guard(
+                "confirmation_error",
+                {
+                    "error": f"{type(exc).__name__}: {detail}",
+                    "confirm_id": request.confirm_id,
+                    "kind": request.kind,
+                    "source": "confirmer",
+                    "timeout_s": request.timeout_s,
+                },
+                level=logging.WARNING,
+            )
+            _warn(f"confirmation failed: {type(exc).__name__}: {detail}")
+            return ConfirmationDecision(
+                approved=False,
+                reason=f"confirmation failed: {type(exc).__name__}",
+                source="confirmer",
+                timed_out=False,
+                confirm_id=request.confirm_id,
+            )
+        return _coerce_confirmation_decision(result, request)
+
     def authorize(self, action: Action) -> None:
         """Raise ActionBlocked, return None, or raise PermissionError if denied."""
-        decision = self.check(action)
+        decision = self._classify(action)
+        risk, reasons = self._score_action(action)
+        base = _action_log_fields(action)
         if decision.verdict == "blocked":
+            try:
+                _log_guard(
+                    "authorize",
+                    {
+                        **base,
+                        "result": "blocked",
+                        "verdict": "blocked",
+                        "rule": "blocked_pattern",
+                        "risk": risk,
+                        "reasons": reasons,
+                        "reason": decision.reason,
+                    },
+                    level=logging.INFO,
+                )
+            except Exception:
+                pass
             raise ActionBlocked(action, decision.reason)
         if decision.verdict == "risky":
-            if self.confirmer is None or not self.confirmer(action):
+            request = self._confirmation_request(action, decision)
+            try:
+                _log_guard(
+                    "confirmation_request",
+                    {
+                        "confirm_id": request.confirm_id,
+                        "action": base["action"],
+                        "kind": request.kind or base["kind"],
+                        "reason": request.reason,
+                        "source": request.source,
+                        "timeout_s": request.timeout_s,
+                    },
+                    level=logging.INFO,
+                )
+            except Exception:
+                pass
+            confirmation = self._confirm_action(action, decision, request)
+            approved = bool(confirmation.approved) and not confirmation.timed_out
+            try:
+                _log_guard(
+                    "confirmation_decision",
+                    {
+                        "confirm_id": confirmation.confirm_id or request.confirm_id,
+                        "action": base["action"],
+                        "kind": request.kind or base["kind"],
+                        "reason": confirmation.reason,
+                        "source": confirmation.source,
+                        "timeout_s": request.timeout_s,
+                        "approved": approved,
+                        "timed_out": confirmation.timed_out,
+                    },
+                    level=logging.INFO,
+                )
+            except Exception:
+                pass
+            if not approved:
+                try:
+                    _log_guard(
+                        "authorize",
+                        {
+                            **base,
+                            "result": "denied",
+                            "verdict": "risky",
+                            "rule": "confirmation_denied",
+                            "risk": risk,
+                            "reasons": reasons,
+                            "reason": decision.reason,
+                            "confirmation_reason": confirmation.reason,
+                            "confirm_id": confirmation.confirm_id or request.confirm_id,
+                            "confirmation_id": confirmation.confirm_id or request.confirm_id,
+                            "source": confirmation.source,
+                            "timed_out": confirmation.timed_out,
+                            "approved": False,
+                        },
+                        level=logging.INFO,
+                    )
+                except Exception:
+                    pass
+                parts = [decision.reason]
+                conf_reason = confirmation.reason or "confirmation denied"
+                if conf_reason and conf_reason != decision.reason:
+                    parts.append(conf_reason)
+                if confirmation.timed_out and "timed out" not in \
+                        " ".join(parts).lower():
+                    parts.append("timed out")
+                if confirmation.source:
+                    parts.append(f"source={confirmation.source}")
+                detail = "; ".join(p for p in parts if p)
                 raise PermissionError(
-                    f"risky action not confirmed: {action.describe()} ({decision.reason})")
-
-
-def interactive_confirmer(input_fn=input) -> Callable[[Action], bool]:
-    def confirm(action: Action) -> bool:
+                    f"risky action not confirmed: {action.describe()} "
+                    f"({detail})")
+            try:
+                _log_guard(
+                    "authorize",
+                    {
+                        **base,
+                        "result": "allow",
+                        "verdict": "risky",
+                        "rule": "confirmation_approved",
+                        "risk": risk,
+                        "reasons": reasons,
+                        "reason": decision.reason,
+                        "confirm_id": confirmation.confirm_id or request.confirm_id,
+                        "confirmation_id": confirmation.confirm_id or request.confirm_id,
+                        "source": confirmation.source,
+                        "timed_out": confirmation.timed_out,
+                        "approved": True,
+                    },
+                    level=logging.INFO,
+                )
+            except Exception:
+                pass
+            return
         try:
-            answer = input_fn(
-                f"OpenSkydive wants to run a risky action:\n  {action.describe()}\n"
-                "Allow it? [y/N] ")
+            _log_guard(
+                "authorize",
+                {
+                    **base,
+                    "result": "allow",
+                    "verdict": "ok",
+                    "rule": "ok",
+                    "risk": risk,
+                    "reasons": reasons,
+                    "reason": decision.reason,
+                },
+                level=logging.INFO,
+            )
+        except Exception:
+            pass
+
+
+def interactive_confirmer(input_fn=input) -> Callable[..., ConfirmationDecision]:
+    def confirm(request=None) -> ConfirmationDecision:
+        if isinstance(request, ConfirmationRequest):
+            confirm_id = request.confirm_id
+            action_text = request.action
+            reason = request.reason
+        else:
+            confirm_id = ""
+            action = request
+            action_text = (action.describe()
+                           if hasattr(action, "describe") else str(action))
+            reason = ""
+        prompt = f"OpenSkydive wants to run a risky action:\n  {action_text}\n"
+        if reason:
+            prompt += f"Reason: {reason}\n"
+        prompt += "Allow it? [y/N] "
+        try:
+            answer = input_fn(prompt)
         except EOFError:
-            return False
-        return answer.strip().lower() in ("y", "yes")
+            _warn("confirmation input closed (EOF)")
+            return ConfirmationDecision(
+                approved=False,
+                reason="confirmation input closed (EOF)",
+                source="interactive",
+                confirm_id=confirm_id,
+            )
+        except OSError:
+            _warn("confirmation input unavailable")
+            return ConfirmationDecision(
+                approved=False,
+                reason="confirmation input unavailable",
+                source="interactive",
+                confirm_id=confirm_id,
+            )
+        except KeyboardInterrupt:
+            _warn("confirmation interrupted")
+            return ConfirmationDecision(
+                approved=False,
+                reason="confirmation interrupted",
+                source="interactive",
+                confirm_id=confirm_id,
+            )
+        except Exception as exc:
+            _warn(f"confirmation input failed: {type(exc).__name__}: {exc}")
+            return ConfirmationDecision(
+                approved=False,
+                reason="confirmation input failed",
+                source="interactive",
+                confirm_id=confirm_id,
+            )
+        approved = (isinstance(answer, str)
+                    and answer.strip().lower() in ("y", "yes"))
+        return ConfirmationDecision(
+            approved=approved,
+            reason="approved by user" if approved else "denied by user",
+            source="interactive",
+            timed_out=False,
+            confirm_id=confirm_id,
+        )
     return confirm
 
 
-def denying_confirmer(action: Action) -> bool:
-    return False
+def denying_confirmer(request=None) -> ConfirmationDecision:
+    confirm_id = (request.confirm_id
+                  if isinstance(request, ConfirmationRequest) else "")
+    return ConfirmationDecision(
+        approved=False,
+        reason="denied by default",
+        source="default-deny",
+        timed_out=False,
+        confirm_id=confirm_id,
+    )
 
 
-def allowing_confirmer(action: Action) -> bool:
+def allowing_confirmer(request=None) -> ConfirmationDecision:
     """Only wired up by the explicit --auto-confirm-risky CLI flag."""
-    return True
+    confirm_id = (request.confirm_id
+                  if isinstance(request, ConfirmationRequest) else "")
+    return ConfirmationDecision(
+        approved=True,
+        reason="auto-confirmed",
+        source="auto-confirm",
+        timed_out=False,
+        confirm_id=confirm_id,
+    )
