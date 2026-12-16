@@ -480,6 +480,13 @@ Replay matching now also compares denied/blocked structured
 and the realtime-audio WS transport honours
 `OPENSKYDIVE_PROVIDER_TIMEOUT` like the other providers.
 
+## Loop 53 — NB scorer v5 (done, ongoing cycle)
+
+`ml_risk` gains char 5-gram features and eight more seed phrases
+per class (24/class total). Unseen variants still inherit signal
+via shared n-grams. Still a tiny toy model — production ML
+remains not-done (F11).
+
 ## Permanently out of scope (unchanged)
 
 macOS/Windows, proprietary OpenAI code/models/benchmark claims,
