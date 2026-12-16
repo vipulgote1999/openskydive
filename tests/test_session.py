@@ -36,6 +36,28 @@ class StubProvider:
 
 
 class TestSession(unittest.TestCase):
+    def test_sync_provider_pointer_forwards_real_cursor_norm(self):
+        # Dexter's obs state previously always saw (0.5, 0.5); the
+        # session must forward the real pointer normalized to the frame.
+        from openskydive.frames import Frame
+
+        seen = []
+
+        class PointerProvider:
+            name = "ptr"
+
+            def set_pointer_norm(self, nx, ny):
+                seen.append((round(nx, 3), round(ny, 3)))
+
+            def plan(self, instruction, frame, history):
+                return []
+
+        s, backend = make_session(provider=PointerProvider())
+        backend.simulate_user_move(160, 50)  # 320x200 frame -> (0.5, 0.25)
+        s._sync_provider_pointer(Frame(seq=1, timestamp=0.0, width=320,
+                                       height=200, source="synthetic"))
+        self.assertEqual(seen, [(0.5, 0.25)])
+
     def test_end_to_end_text_instruction(self):
         s, backend = make_session()
         r = s.run_instruction("open editor, circle the save button and type hello")

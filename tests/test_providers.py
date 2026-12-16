@@ -151,6 +151,11 @@ class TestOpenAICompatibleProvider(unittest.TestCase):
                              if c["type"] == "text")
         self.assertIn("160x100", sent_text)
         self.assertIn("320x200", sent_text)
+        # Literal coordinate instructions mention ORIGINAL screen pixels:
+        # the model must divide by the downscale factor (live: "click at
+        # 960,540" was treated as shown-image 960,540 -> doubled 1920,1080).
+        self.assertIn("divide by", sent_text.lower())
+        self.assertIn("original screen pixels", sent_text.lower())
 
     def test_system_prompt_has_grounding_guidance(self):
         from openskydive.providers import _SYSTEM
@@ -418,6 +423,29 @@ class TestHybridProvider(unittest.TestCase):
         self.assertEqual(llm.calls, [])
 
 
+class TestHybridCoordinateRouting(unittest.TestCase):
+    def test_literal_coordinate_instruction_routes_to_llm(self):
+        # Dexter ignores literal coordinates; coordinate instructions
+        # must go to the chat planner instead.
+        from openskydive.providers import HybridProvider
+
+        class Dex:
+            name = "dexter"
+
+            def plan(self, instruction, frame, history):
+                raise AssertionError("Dexter must not handle literal coords")
+
+        class Llm:
+            name = "llm"
+
+            def plan(self, instruction, frame, history):
+                return [Action("click", {"x": 100, "y": 100})]
+
+        acts = HybridProvider(Dex(), Llm()).plan("click at 100,100", FRAME, [])
+        self.assertEqual([(a.kind, a.args) for a in acts],
+                         [("click", {"x": 100, "y": 100})])
+
+
 class TestPlannedHybridProvider(unittest.TestCase):
     def _setup(self):
         from openskydive.providers import PlannedHybridProvider
@@ -492,6 +520,38 @@ class TestPlannedHybridProvider(unittest.TestCase):
         self.assertEqual([(a.kind, a.args["x"]) for a in acts],
                          [("click", 42)])
 
+    def test_explicit_coordinate_instruction_skips_dexter_grounding(self):
+        # Literal coords "click at 100,100": planned coords (after the
+        # sent-image rescale) are authoritative; Dexter ignores
+        # literal coordinates and would ground semantically elsewhere.
+        from openskydive.providers import PlannedHybridProvider
+
+        class RecordingDexter:
+            name = "dexter"
+
+            def __init__(self):
+                self.calls = 0
+
+            def plan(self, instruction, frame, history):
+                self.calls += 1
+                raise AssertionError("Dexter must not override literal coords")
+
+            def plan_stream(self, instruction, frames, history):
+                return self.plan(instruction, frames[-1], history)
+
+        class FakeLLM:
+            name = "llm"
+
+            def plan_task(self, instruction, frame, history):
+                return [Action("click", {"x": 100, "y": 100})]
+
+        dex = RecordingDexter()
+        h = PlannedHybridProvider(dex, FakeLLM())
+        acts = h.plan("click at 100,100", FRAME, [])
+        self.assertEqual([(a.kind, a.args) for a in acts],
+                         [("click", {"x": 100, "y": 100})])
+        self.assertEqual(dex.calls, 0)
+
     def test_move_only_grounding_still_clicks_planned_coords(self):
         # Live bug: Dexter returned only 'move' for a planned click;
         # the planned click was dropped and the session stopped with
@@ -517,8 +577,7 @@ class TestPlannedHybridProvider(unittest.TestCase):
 
         h = PlannedHybridProvider(MoveOnlyDexter(), FakeLLM())
         instr = "click the Apply button"
-        self.assertEqual([(a.kind, a.args) for a in h.plan(instr, FRAME, [])],
-                         [("move", {"x": 100, "y": 200})])
+        # Planned click used directly (stray Dexter move skipped).
         self.assertEqual([(a.kind, a.args) for a in h.plan(instr, FRAME, [])],
                          [("click", {"x": 42, "y": 77})])
         self.assertEqual([(a.kind, a.args) for a in h.plan(instr, FRAME, [])],
@@ -676,6 +735,13 @@ class TestDexterProvider(unittest.TestCase):
                     os.environ["OPENSKYDIVE_DEXTER_CMD"] = saved
         self.assertEqual(acts[0].kind, "click")
         self.assertEqual(acts[0].args, {"x": 7, "y": 8})
+
+    def test_set_pointer_norm_clamps_for_observation_state(self):
+        p = DexterProvider(transport=lambda i, png: {"gestures": []})
+        p.set_pointer_norm(0.25, 1.7)
+        self.assertEqual(p._cursor_norm, (0.25, 1.0))
+        p.set_pointer_norm(-3, 0.4)
+        self.assertEqual(p._cursor_norm, (0.0, 0.4))
 
     def test_no_websockets_is_clear_error(self):
         p = DexterProvider()  # default transport; websockets usually absent in CI
