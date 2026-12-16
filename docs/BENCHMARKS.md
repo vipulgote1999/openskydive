@@ -1492,4 +1492,40 @@ Environment notes:
   this test environment because the plugin spawns system
   `/usr/bin/python3` (no tkinter here) while the project venv has
   tkinter; core xed typing flow unaffected.
-- Suite after fixes: 460 tests OK (skipped=42).
+- Suite after fixes: 461 tests OK (skipped=42).
+
+D1-Omni live verification (downloaded GGUF + llama.cpp b13361 Vulkan):
+- Fetched `model-Paretrix-Compact-33pc.gguf`, `mmproj-Paretrix-Balanced.gguf`
+  and the release binary into `/tmp/opencode/e2e/omni/` (GitHub release
+  CDN throttled a single stream to ~14 KB/s; parallel ranged chunks
+  completed the 28.9 MB tarball) and served on `:18080` with
+  `-b 1024 -ub 512 -c 2048 --n-gpu-layers 99` (server log: decision
+  model `lfm3-d1-omni`, `/health` ok).
+- **Bug found/fixed:** `D1OmniProvider._ask` folded the whole history
+  into `"Already done previously: ..."`, including the session's
+  `user: <instruction>` conversation turn. On the very first step this
+  made the `done` gate read ~0.65 and returned `[]` (`planner-done`,
+  0 executed). Filtered out `user:`/`agent:` entries like the chat
+  providers do; test
+  `test_conversation_turns_are_not_folded_as_already_done`.
+- `d1-target-click-v2` (visual): test page with a large button centered
+  at (960,540); D1 chose `middle-center` (0.79 confidence) -> click
+  (960,540) -> window title `D1 Success`, next frame gated present-low
+  -> `planner-done`. 1.38s, 1 action, before/after screenshots
+  (`/tmp/opencode/e2e/runs/d1-target-click-v2/`).
+- Native audio path (`d1_audio_test.sh`): libespeak-ng WAV ("Click the
+  center of the screen.") emitted as raw 16k PCM via
+  `OPENSKYDIVE_RECORD_STREAM_CMD`, `--voice-audio-stream
+  --voice-audio-segment-s 3 --backend d1-omni`; events:
+  `instruction <audio>` -> perceived frame -> `executed click x=960
+  y=540` (0.673s perceived-to-executed; llama-server 0.495s), window
+  title `D1 Success`; screenshots
+  `screens/d1-audio-before.png` / `d1-audio-after.png`, CLI log
+  `d1-audio-cli.log`, events `d1-audio-events.jsonl`.
+- Model suitability: planned-hybrid (LLM plans once, Dexter grounds) is
+  the strongest multi-step setup (web recipe 4/4 clicks, 8.43s).
+  Dexter alone grounds coarse clicks well (Inbox target hit) but keeps
+  drifting on move-only chunks and has no goal-completion signal.
+  D1-Omni works for millisecond single-pass 3x3-grid clicks and native
+  audio decisions (~0.2-0.5s/step) but is coarse (~1/3-screen); use it
+  as a triage/audio front-end, not precise multi-step control.
