@@ -92,8 +92,16 @@ def _result_summary(result) -> str:
 def _make_root(tk, parent=None):
     """Hosting seam: with a host `parent` widget, build a Toplevel
     inside the host's Tk root (host owns the mainloop — the in-app
-    embedding design); standalone, create our own Tk root."""
+    embedding design); with a Frame parent, embed as a child Frame
+    inside the host's own layout; standalone, create our own Tk root."""
     if parent is not None:
+        frame_cls = getattr(tk, "Frame", None)
+        if frame_cls is not None:
+            try:
+                if isinstance(parent, frame_cls):
+                    return frame_cls(parent, width=540, height=248)
+            except Exception:
+                pass
         return tk.Toplevel(parent)
     return tk.Tk()
 
@@ -135,7 +143,8 @@ class ControlWindow:
         self._tk = tk
         self.controller = controller
         self.root = _make_root(tk, parent)
-        self.root.title("OpenSkydive")
+        if hasattr(self.root, "title"):
+            self.root.title("OpenSkydive")
         # App icon (generated asset in repo-root assets/): best-effort.
         try:
             from pathlib import Path as _Path
@@ -148,7 +157,8 @@ class ControlWindow:
         except Exception:
             pass
         self.root.configure(bg=self._BG)
-        self.root.geometry("540x248")
+        if hasattr(self.root, "geometry"):
+            self.root.geometry("540x248")
         font = ("DejaVu Sans", 11)
         # Rounded panel backing (canvas lowered behind all widgets).
         panel = tk.Canvas(self.root, width=540, height=248,
