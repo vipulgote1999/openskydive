@@ -631,6 +631,13 @@ visible in grim captures (bytes change after `set_style`), and
 `ml_risk` gains char 11-gram features with eight more seed
 phrases per class (72/class total).
 
+## Loop 74 — live layer-shell annotate proof + NB scorer v12 (done, ongoing cycle)
+
+A gated Wayland test proves layer-shell annotate visible in grim
+captures (bytes change show_text -> annotate), and `ml_risk`
+gains char 12-gram features with eight more seed phrases per
+class (80/class total).
+
 ## Permanently out of scope (unchanged)
 
 macOS/Windows, proprietary OpenAI code/models/benchmark claims,

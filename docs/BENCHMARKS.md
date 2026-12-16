@@ -824,3 +824,29 @@ Ran 1 test in 3.009s
 
 OK
 ```
+
+## Loop 74 layer-shell annotate + restyle live tests (recorded)
+
+Gated Wayland: grim bytes change show_text -> annotate and after set_style overrides:
+
+```
+test_layer_shell_annotate_visible_in_grim_capture (tests.test_live_wayland.TestLiveLayerShellStyle.test_layer_shell_annotate_visible_in_grim_capture) ... /data/data/com.termux/files/home/openskydive/tests/test_live_wayland.py:756: ResourceWarning: unclosed file <_io.BufferedReader name='/data/data/com.termux/files/usr/tmp/tmpp1miwvg2/before.png'>
+  self.assertNotEqual(open(before, "rb").read(),
+ResourceWarning: Enable tracemalloc to get the object allocation traceback
+/data/data/com.termux/files/home/openskydive/tests/test_live_wayland.py:757: ResourceWarning: unclosed file <_io.BufferedReader name='/data/data/com.termux/files/usr/tmp/tmpp1miwvg2/after.png'>
+  open(after, "rb").read())
+ResourceWarning: Enable tracemalloc to get the object allocation traceback
+ok
+test_layer_shell_restyled_visible_in_grim_capture (tests.test_live_wayland.TestLiveLayerShellStyle.test_layer_shell_restyled_visible_in_grim_capture) ... /data/data/com.termux/files/home/openskydive/tests/test_live_wayland.py:731: ResourceWarning: unclosed file <_io.BufferedReader name='/data/data/com.termux/files/usr/tmp/tmpzegg5p8k/before.png'>
+  self.assertNotEqual(open(before, "rb").read(),
+ResourceWarning: Enable tracemalloc to get the object allocation traceback
+/data/data/com.termux/files/home/openskydive/tests/test_live_wayland.py:732: ResourceWarning: unclosed file <_io.BufferedReader name='/data/data/com.termux/files/usr/tmp/tmpzegg5p8k/after.png'>
+  open(after, "rb").read())
+ResourceWarning: Enable tracemalloc to get the object allocation traceback
+ok
+
+----------------------------------------------------------------------
+Ran 2 tests in 4.736s
+
+OK
+```
