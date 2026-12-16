@@ -9,6 +9,10 @@ Providers never execute anything and never retain frames. Three backends:
   speaking binary ``vla_protocol`` (default ``ws://127.0.0.1:8765/ws``);
   ActionsMessage rows are mapped to Actions and still pass the safety
   guard. See ``docs/DEXTER.md``.
+- ``D1OmniProvider`` — optional LiquidAI d1-Omni-2B quantized GGUF
+  served by llama.cpp ``/v1/systemone`` (default
+  ``http://127.0.0.1:18080/v1/systemone``): one-pass text+picture
+  (+audio) decisions mapped to grid clicks. See ``docs/D1-OMNI.md``.
 """
 from __future__ import annotations
 
@@ -168,8 +172,9 @@ _SYSTEM = (
     "JSON: {\"actions\":[{\"kind\":..., ...args}]}. Allowed kinds: move, "
     "click, double_click, right_click, drag, scroll, type, key, wait, "
     "open_app, annotate, overlay_text. Coordinates are integer pixels "
-    "in the ORIGINAL desktop frame space (images may be downscaled "
-    "for transport; always answer in original coordinates). "
+    "in the SENT image's pixel space (dimensions stated in the "
+    "user message; images may be downscaled for transport and the "
+    "harness converts your coordinates back to screen pixels). "
     "Ground every coordinate in the newest frame provided. If the "
     "target element is not visible in the newest frame, do not guess "
     "clicks at it: use wait or move to explore, or annotate where it "
@@ -206,7 +211,8 @@ _PLAN_SYSTEM = (
     "scroll {direction:up|down, amount}; type {text}; key {keys:[...]}; "
     "wait {seconds}; open_app {app}; annotate {x,y,radius,label}; "
     "overlay_text {text}; speak {text}. Coordinates are integer "
-    "pixels in the ORIGINAL desktop frame space. For pointer steps, "
+    "pixels in the SENT image's pixel space (dimensions stated in "
+    "the user message; the harness converts back). For pointer steps, "
     "include a short target description when you can (args.target) — "
     "a grounding model will localize it live. Keep the plan minimal "
     "and deliberate. In native dialogs (Save/Open/confirm), if Enter "
@@ -214,6 +220,19 @@ _PLAN_SYSTEM = (
     "(e.g. alt+s activates Save), or Tab to the default button and "
     "press Space. Never ask for passwords or credentials."
 )
+
+
+def _dims_context(frame: Frame, factor: float) -> str | None:
+    """Sent-vs-original dimensions text (only when downscaled):
+    models otherwise double coordinates — live deepseek returned
+    x=1600+ for instructed 800px targets on 960px-wide images."""
+    if factor == 1.0 or not frame.width:
+        return None
+    sent_w = int(round(frame.width / factor))
+    sent_h = int(round(frame.height / factor))
+    return (f"Image shown at {sent_w}x{sent_h} (original frame "
+            f"{frame.width}x{frame.height}); return coordinates in "
+            "the shown image's pixels.")
 
 
 def _done_context(history) -> str | None:
@@ -317,6 +336,9 @@ class OpenAICompatibleProvider:
         done = _done_context(history)
         if done:
             content.append({"type": "text", "text": done})
+        dims = _dims_context(frame, factor)
+        if dims:
+            content.append({"type": "text", "text": dims})
         content.append({"type": "image_url",
                         "image_url": {"url": f"data:image/png;base64,{image}"}})
         messages = ([{"role": "system", "content": _SYSTEM}]
@@ -335,6 +357,9 @@ class OpenAICompatibleProvider:
         done = _done_context(history)
         if done:
             content.append({"type": "text", "text": done})
+        dims = _dims_context(frame, factor)
+        if dims:
+            content.append({"type": "text", "text": dims})
         content.append({"type": "image_url",
                         "image_url": {"url": f"data:image/png;base64,{image}"}})
         messages = ([{"role": "system", "content": _PLAN_SYSTEM}]
@@ -372,6 +397,9 @@ class OpenAICompatibleProvider:
             image = base64.b64encode(png).decode()
             content.append({"type": "image_url",
                             "image_url": {"url": f"data:image/png;base64,{image}"}})
+        dims = _dims_context(frames[-1], factor)
+        if dims:
+            content.append({"type": "text", "text": dims})
         messages = ([{"role": "system", "content": _SYSTEM}]
                     + self._history_messages(history)
                     + [{"role": "user", "content": content}])
@@ -1239,6 +1267,217 @@ class RealtimeAudioProvider:
         return self._actions_from_events(responses)
 
 
+_D1_GRID_ROWS = ("top", "middle", "bottom")
+_D1_GRID_COLS = ("left", "center", "right")
+
+
+def _d1_choice_label(answer) -> str | None:
+    """Extract a choice label from a d1-omni answer of unknown exact
+    shape (tolerant by design, like the other provider parsers):
+    plain string, {'choice': label}, {'label': label}, nested
+    {'choice': {'label': ...}}, or a bare probabilities mapping."""
+    if isinstance(answer, str):
+        return answer
+    if isinstance(answer, dict):
+        for key in ("choice", "label", "value", "answer"):
+            v = answer.get(key)
+            if isinstance(v, str):
+                return v
+            if isinstance(v, dict):
+                inner = _d1_choice_label(v)
+                if inner:
+                    return inner
+        probs = answer.get("probabilities")
+        if isinstance(probs, dict) and probs:
+            try:
+                return max(probs, key=lambda k: float(probs[k]))
+            except Exception:
+                return None
+    return None
+
+
+def _d1_noul_prob(answer) -> float | None:
+    """Extract a yes-probability from a noul answer (tolerant shapes)."""
+    if isinstance(answer, (int, float)) and not isinstance(answer, bool):
+        return float(answer)
+    if isinstance(answer, dict):
+        for key in ("noul", "probability", "p", "value"):
+            v = answer.get(key)
+            if isinstance(v, (int, float)) and not isinstance(v, bool):
+                return float(v)
+    return None
+
+
+def _chunks_to_wav(chunks) -> bytes:
+    """Join raw audio chunks into WAV bytes for d1-omni: pass through
+    if already WAV, else wrap as 16 kHz mono s16le PCM (the format
+    d1/llama.cpp audio ingest expects; recorder-dependent chunks are
+    assumed to be raw PCM, as with the realtime-audio provider)."""
+    raw = b"".join(bytes(c) for c in chunks)
+    if raw[:4] == b"RIFF":
+        return raw
+    import io
+    import wave as _wave
+    buf = io.BytesIO()
+    with _wave.open(buf, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(16000)
+        wf.writeframes(raw)
+    return buf.getvalue()
+
+
+class D1OmniProvider:
+    """LiquidAI d1-Omni-2B decision model (quantized GGUF via
+    llama.cpp ``/v1/systemone``): text + picture (+ audio clip) in,
+    typed answers out, one forward pass per step — no token decoding,
+    which is what keeps this backend in Dexter-class milliseconds.
+
+    The screen is discretised into a 3x3 grid ``choice`` question
+    (GGUF boxes are not supported yet); the chosen cell's centre
+    becomes a click in original frame coordinates. A ``done`` noul
+    question returns [] (planner-done) when the model believes the
+    action is complete/absent. Frames are sent downscaled
+    (``max_width``, default 640) to bound vision tokens/latency —
+    the single most important latency knob, capped further server-side
+    by llama.cpp's ``-ub``. Serve quantized per ``docs/D1-OMNI.md``;
+    set ``OPENSKYDIVE_D1_URL`` for a non-default endpoint. Mistakes
+    are expected (grid clicks, ~1/3-screen precision): this backend
+    trades accuracy for a native-audio, millisecond decision loop.
+    """
+
+    name = "d1-omni"
+
+    def __init__(self, url: str | None = None, transport=None,
+                 timeout: float | None = None, max_width: int = 640):
+        self.url = url or os.environ.get(
+            "OPENSKYDIVE_D1_URL", "http://127.0.0.1:18080/v1/systemone")
+        if timeout is None:
+            try:
+                timeout = float(os.environ.get("OPENSKYDIVE_PROVIDER_TIMEOUT", "30"))
+            except ValueError:
+                timeout = 30.0
+        self.timeout = timeout
+        self.transport = transport
+        self.max_width = int(max_width)
+
+    def _http_transport(self, payload: dict) -> dict:
+        req = urllib.request.Request(
+            self.url, data=json.dumps(payload).encode(),
+            headers={"Content-Type": "application/json"}, method="POST")
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+                body = resp.read().decode("utf-8", "replace")
+        except Exception as exc:
+            raise ProviderError(
+                f"d1-omni server unreachable at {self.url} ({exc}); "
+                "serve the quantized GGUF per docs/D1-OMNI.md, e.g. "
+                "llama-server -m model-Paretrix-Compact-33pc.gguf "
+                "--mmproj mmproj-Paretrix-Balanced.gguf --port 18080") from exc
+        try:
+            return json.loads(body)
+        except Exception as exc:
+            raise ProviderError(f"d1-omni reply is not JSON: {exc}") from exc
+
+    def _ask(self, instruction: str, frame: Frame | None,
+             history: list[str], audio_wav: bytes | None = None) -> list[Action]:
+        scale = 1.0
+        sent_w = sent_h = 0
+        criteria: dict[str, str] = {}
+        images = None
+        if frame is not None:
+            png, scale = _downscaled_png(frame, self.max_width)
+            sent_w = max(3, int(round(frame.width / scale))) if frame.width else 960
+            sent_h = max(3, int(round(frame.height / scale))) if frame.height else 540
+            for r, row in enumerate(_D1_GRID_ROWS):
+                for c, col in enumerate(_D1_GRID_COLS):
+                    criteria[f"{row}-{col}"] = (
+                        f"{row} row (y {r * sent_h // 3}-{(r + 1) * sent_h // 3}), "
+                        f"{col} column (x {c * sent_w // 3}-{(c + 1) * sent_w // 3}) "
+                        "of the screenshot")
+            images = [f"data:image/png;base64,{base64.b64encode(png).decode()}"]
+        state = instruction
+        if history:
+            state += "\nAlready done previously: " + "; ".join(history[-5:])
+        if audio_wav is not None and not instruction:
+            state = ("The user gave a spoken instruction (attached audio). "
+                     "Act on what they asked for.")
+        payload: dict = {
+            "state": state,
+            "questions": {
+                "region": {
+                    "type": "choice",
+                    "instructions": (
+                        "In which cell of a 3x3 grid (rows top/middle/bottom, "
+                        "columns left/center/right) is the on-screen element "
+                        f"needed for this instruction: \"{instruction}\"?"),
+                    "criteria": criteria,
+                },
+                "done": {
+                    "type": "noul",
+                    "instructions": (
+                        "Is the requested action already complete, or is the "
+                        "needed element absent, so no click should be made?"),
+                },
+            },
+        }
+        if images is not None:
+            payload["images"] = images
+        if audio_wav is not None:
+            payload["files"] = [
+                f"data:audio/wav;base64,{base64.b64encode(audio_wav).decode()}"]
+        answers = (self.transport or self._http_transport)(payload)
+        return self._actions_from_answers(answers, frame, sent_w, sent_h, scale)
+
+    def _actions_from_answers(self, answers, frame: Frame | None,
+                              sent_w: int, sent_h: int,
+                              scale: float) -> list[Action]:
+        root = answers.get("answers", answers) if isinstance(answers, dict) else {}
+        if not isinstance(root, dict):
+            root = {}
+        done_p = _d1_noul_prob(root.get("done"))
+        if done_p is not None and done_p > 0.5:
+            return []
+        label = _d1_choice_label(root.get("region"))
+        row = col = None
+        if label:
+            parts = str(label).strip().lower().replace("_", "-").split("-")
+            if len(parts) == 2 and parts[0] in _D1_GRID_ROWS and parts[1] in _D1_GRID_COLS:
+                row, col = parts
+        if row is None or frame is None or not sent_w or not sent_h:
+            cx, cy = _centre(frame) if frame is not None else (640, 400)
+            return [Action("click", {"x": cx, "y": cy}, self.name)]
+        r = _D1_GRID_ROWS.index(row)
+        c = _D1_GRID_COLS.index(col)
+        cx_sent = (c * sent_w // 3 + (c + 1) * sent_w // 3) // 2
+        cy_sent = (r * sent_h // 3 + (r + 1) * sent_h // 3) // 2
+        cx = int(round(cx_sent * scale))
+        cy = int(round(cy_sent * scale))
+        if frame.width:
+            cx = min(max(cx, 0), frame.width - 1)
+        if frame.height:
+            cy = min(max(cy, 0), frame.height - 1)
+        return [Action("click", {"x": cx, "y": cy}, self.name)]
+
+    def plan(self, instruction: str, frame: Frame, history: list[str]) -> list[Action]:
+        return self._ask(instruction, frame, history)
+
+    def plan_stream(self, instruction: str, frames: list[Frame],
+                    history: list[str]) -> list[Action]:
+        """Latest-frame-wins: one forward pass on the newest frame
+        keeps the decision in millisecond class (extra frames cost
+        vision tokens linearly for no measured gain at this size)."""
+        if not frames:
+            raise ProviderError("plan_stream needs at least one frame")
+        return self.plan(instruction, frames[-1], history)
+
+    def plan_from_audio(self, chunks, frame, history) -> list[Action]:
+        """Spoken instruction + current frame in one d1 pass: the
+        audio clip rides along as a file, the region question stays
+        textual — native audio ingest without a separate STT hop."""
+        return self._ask("", frame, list(history), audio_wav=_chunks_to_wav(chunks))
+
+
 def resolve_provider(kind: str):
     """Return (provider, notice). 'auto' prefers a configured API provider."""
     kind = (kind or "auto").lower()
@@ -1302,6 +1541,10 @@ def resolve_provider(kind: str):
     if kind == "realtime-audio":
         return (RealtimeAudioProvider(),
                 "realtime-audio provider (experimental; needs API key + websockets)")
+    if kind == "d1-omni":
+        provider = D1OmniProvider()
+        return provider, (f"d1-omni provider (quantized GGUF via llama.cpp "
+                          f"/v1/systemone at {provider.url}; see docs/D1-OMNI.md)")
     if kind == "fallback":
         chain = []
         if os.environ.get("OPENAI_API_KEY"):
