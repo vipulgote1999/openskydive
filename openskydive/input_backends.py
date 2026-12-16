@@ -17,6 +17,7 @@ import json
 
 import os
 import shutil
+import re
 import subprocess
 import time
 
@@ -38,6 +39,48 @@ def _run(argv: list[str], stdin_text: str | None = None) -> None:
         raise BackendUnavailable(
             f"{argv[0]} failed ({exc.returncode}): {(exc.stderr or '').strip()[:200]}"
         ) from exc
+
+
+_APP_ID_MAP = {
+    "google chrome": "google-chrome", "chrome": "google-chrome",
+    "chromium": "chromium", "chromium browser": "chromium",
+    "libreoffice calc": "libreoffice-calc",
+    "libreoffice writer": "libreoffice-writer",
+    "libreoffice impress": "libreoffice-impress",
+    "visual studio code": "code", "vscode": "code",
+}
+
+
+def _app_candidates(app) -> list[str]:
+    """gtk-launch desktop-id candidates for a model-supplied app name:
+    known display-name mapping first, then the raw name, then a
+    lower-hyphenated normalization (live models say e.g.
+    "Google Chrome"/"LibreOffice Calc", gtk-launch wants ids)."""
+    raw = str(app).strip()
+    base = raw[:-8] if raw.lower().endswith(".desktop") else raw
+    mapped = _APP_ID_MAP.get(base.lower())
+    norm = re.sub(r"[^a-z0-9]+", "-", base.lower()).strip("-")
+    out = []
+    for cand in (mapped, base, norm):
+        if cand and cand not in out:
+            out.append(cand)
+    return out or [raw]
+
+
+def _gtk_launch(app) -> None:
+    """Launch via gtk-launch, trying each candidate desktop id."""
+    if not shutil.which("gtk-launch"):
+        raise BackendUnavailable("gtk-launch not found; cannot launch apps.")
+    candidates = _app_candidates(app)
+    errors = []
+    for cand in candidates:
+        try:
+            _run(["gtk-launch", cand])
+            return
+        except BackendUnavailable as exc:
+            errors.append(str(exc))
+    raise BackendUnavailable(
+        f"gtk-launch: no such application {app!r} (tried {candidates})")
 
 
 class SyntheticInputBackend:
@@ -124,7 +167,7 @@ class X11InputBackend:
     def open_app(self, app):
         if not shutil.which("gtk-launch"):
             raise BackendUnavailable("gtk-launch not found; cannot launch apps over X11 input.")
-        _run(["gtk-launch", app])
+        _gtk_launch(app)
     def send_message(self, text):
         self.type_text(text)
         self.press_key(("Return",))
@@ -309,7 +352,7 @@ class WaylandInputBackend:
     def open_app(self, app):
         if not shutil.which("gtk-launch"):
             raise BackendUnavailable("gtk-launch not found; cannot launch apps on Wayland.")
-        _run(["gtk-launch", app])
+        _gtk_launch(app)
     def send_message(self, text):
         self.type_text(text); self.press_key(("Return",))
     def delete_file(self, target):
