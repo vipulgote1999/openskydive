@@ -448,6 +448,63 @@ class TestConfirmSaveDialog(unittest.TestCase):
         self.assertTrue(clicks)
 
 
+class TestOpenSaveDialog(unittest.TestCase):
+    def _frame(self, dialog=False):
+        from openskydive.frames import Frame
+        w, h = 200, 160
+        px = bytearray(w * h * 3)
+        if dialog:
+            for y in range(h // 4, 3 * h // 4):
+                for x in range(w // 4, 3 * w // 4):
+                    i = (y * w + x) * 3
+                    px[i:i + 3] = b"\xff\xff\xff"
+        return Frame(0, 0.0, w, h, "test", pixels=bytes(px))
+
+    def test_ctrl_s_opens_dialog_directly(self):
+        from openskydive.dialogs import open_save_dialog
+        state = {"dialog": False}
+        clicks = []
+
+        def grab():
+            return self._frame(state["dialog"])
+
+        def act(action):
+            if action.args.get("keys") == ["ctrl", "s"]:
+                state["dialog"] = True
+
+        result = open_save_dialog(grab, act, self._frame(),
+                                  click=lambda x, y: clicks.append((x, y)),
+                                  sleep=lambda s: None)
+        self.assertTrue(result["opened"])
+        self.assertEqual(result["via"], "ctrl+s")
+        self.assertEqual(clicks, [])
+
+    def test_file_menu_fallback_when_ctrl_s_fails(self):
+        # Live finding: xdotool ctrl+s sometimes never opens the
+        # dialog (focus-state dependent); File > Save menu click is
+        # the verified fallback, re-checked by center-diff.
+        from openskydive.dialogs import open_save_dialog
+        state = {"dialog": False, "menu": False}
+        clicks = []
+
+        def grab():
+            return self._frame(state["dialog"])
+
+        def click(x, y):
+            clicks.append((x, y))
+            if state["menu"]:
+                state["dialog"] = True
+            elif (x, y) == (2, 6):
+                state["menu"] = True
+
+        result = open_save_dialog(grab, lambda a: None, self._frame(),
+                                  click=click, sleep=lambda s: None)
+        self.assertTrue(result["opened"])
+        self.assertEqual(result["via"], "file-menu")
+        self.assertEqual(clicks[0], (2, 6))   # File menu fraction of 200x160
+        self.assertEqual(clicks[1], (4, 52))  # Save item fraction
+
+
 class TestVoice(unittest.TestCase):
     def test_null_backends_degrade_safely(self):
         self.assertIsNone(NullSpeechInput().transcribe())
