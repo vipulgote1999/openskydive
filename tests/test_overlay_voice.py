@@ -12,6 +12,17 @@ from openskydive.voice import (
 )
 
 
+class TestStopButtonPlacement(unittest.TestCase):
+    def test_default_stop_button_pos_is_top_center_not_taskbar(self):
+        from openskydive.overlay import stop_button_default_pos
+
+        x, y = stop_button_default_pos(1920, 1080)
+        self.assertEqual(x, 960)
+        self.assertEqual(y, 56)
+        self.assertGreater(y, 14)   # below the floating widget (y=14..50)
+        self.assertLess(y, 200)     # not in the dock/taskbar corner
+
+
 class TestResolveOverlayOrder(unittest.TestCase):
     def test_wayland_auto_prefers_tk_xwayland_over_notify(self):
         # Positioned rendering: on Wayland, after layer-shell fails,
