@@ -76,6 +76,18 @@ class TestInputBackends(unittest.TestCase):
         self.assertEqual(tried[0], "google-chrome")
         self.assertGreaterEqual(len(tried), 1)
 
+    def test_run_timeout_becomes_backend_unavailable(self):
+        # Cold app launches (LibreOffice) can exceed the tool timeout;
+        # TimeoutExpired must surface as BackendUnavailable so the
+        # session records action-failed instead of crashing.
+        import subprocess as _sp
+        from unittest.mock import patch
+        import openskydive.input_backends as ib
+        with patch.object(ib.subprocess, "run",
+                          side_effect=_sp.TimeoutExpired(["x"], 30)):
+            with self.assertRaises(ib.BackendUnavailable):
+                ib._run(["gtk-launch", "libreoffice-calc"], timeout=30)
+
     def test_cursor_speed_bounds(self):
         with self.assertRaises(ValueError):
             ActionExecutor(SyntheticInputBackend(), cursor_speed=99)
