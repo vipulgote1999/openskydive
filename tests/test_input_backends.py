@@ -126,6 +126,22 @@ class TestInputBackends(unittest.TestCase):
              patch.object(ib.shutil, "which", return_value="/usr/bin/gtk-launch"):
             ib._gtk_launch("LibreOffice Calc")  # must not raise
 
+    def test_press_key_normalizes_key_names(self):
+        # Live models emit uppercase keysym names ("TAB", "ENTER")
+        # which xdotool silently no-ops — cells never advanced and
+        # typed data concatenated into one cell. Normalize to the
+        # canonical X11 keysym names.
+        import os, shutil
+        from unittest.mock import patch
+        import openskydive.input_backends as ib
+        if not os.environ.get("DISPLAY") or not shutil.which("xdotool"):
+            self.skipTest("needs DISPLAY + xdotool")
+        backend = ib.X11InputBackend()
+        sent = []
+        with patch.object(ib, "_run", side_effect=lambda argv, **kw: sent.append(argv)):
+            backend.press_key(("TAB", "ENTER", "ctrl", "s"))
+        self.assertEqual(sent[0][-1], "Tab+Return+ctrl+s")
+
     def test_cursor_speed_bounds(self):
         with self.assertRaises(ValueError):
             ActionExecutor(SyntheticInputBackend(), cursor_speed=99)
