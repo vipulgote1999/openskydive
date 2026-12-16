@@ -11,6 +11,7 @@ from __future__ import annotations
 import queue
 import threading
 import time
+from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -54,6 +55,7 @@ class SessionConfig:
     frame_wait_timeout: float = 0.5     # max wait for the feed to advance per step
     max_seconds: float | None = None    # per-instruction wall-clock budget
     provider_timeout_s: float | None = None  # per-plan-call hang budget
+    stream_frames: int = 8               # recent frames sent to plan_stream providers (F1)
     first_frame_timeout: float = 2.0     # initial frame wait (slow sources: portal)
     announce_actions: bool = False           # speak each executed action
 
@@ -185,19 +187,31 @@ class AgentSession:
         self._event(result, "speak", text if audible else f"{text} (text only, no TTS)")
 
     # -- main loop ---------------------------------------------------------
-    def _plan_with_timeout(self, instruction, frame, seen):
+    def _plan_with_timeout(self, instruction, frame, seen, frames=None):
         """Returns (actions, timed_out, error). Without a configured
         timeout, calls the provider directly (legacy behavior). With
         one, the plan runs on a daemon thread so a hung backend cannot
-        stall the session forever; a late result is dropped."""
+        stall the session forever; a late result is dropped.
+
+        When `frames` (recent perceived frames, chronological) is given
+        and the provider exposes plan_stream, that is used instead of
+        single-frame plan (F1 model-facing stream)."""
+        plan_stream = getattr(self.provider, "plan_stream", None)
+        use_stream = plan_stream is not None and bool(frames)
+
+        def _call():
+            if use_stream:
+                return plan_stream(instruction, list(frames), seen)
+            return self.provider.plan(instruction, frame, seen)
+
         timeout = self.config.provider_timeout_s
         if timeout is None:
-            return self.provider.plan(instruction, frame, seen), False, None
+            return _call(), False, None
         box: queue.Queue = queue.Queue(maxsize=1)
 
         def target():
             try:
-                box.put(("ok", self.provider.plan(instruction, frame, seen)))
+                box.put(("ok", _call()))
             except Exception as exc:  # forwarded to the caller thread
                 box.put(("err", exc))
 
@@ -321,6 +335,10 @@ class AgentSession:
             # executed blind from a single screenshot.
             seen = list(self.history)
             current = frame
+            # Recent perceived frames (chronological) for plan_stream
+            # providers: the model-facing stream (F1). In-memory only.
+            recent: deque = deque(maxlen=max(1, self.config.stream_frames))
+            recent.append(current)
             self._event(result, "perceived",
                         f"frame seq={current.seq} source={current.source}")
             steps = 0
@@ -343,7 +361,7 @@ class AgentSession:
                     self.state = "running"
                 try:
                     actions, timed_out, terr = self._plan_with_timeout(
-                        instruction, current, list(seen))
+                        instruction, current, list(seen), frames=list(recent))
                 except Exception as exc:
                     result.stopped_by = "stop"
                     self._event(result, "provider-error", str(exc))
@@ -415,6 +433,7 @@ class AgentSession:
                     self._event(result, "error", "frame stream ended")
                     break
                 current = newer
+                recent.append(current)
                 self._event(result, "perceived",
                             f"frame seq={current.seq} source={current.source}")
                 if self.config.retain_frames:  # explicit opt-in only
