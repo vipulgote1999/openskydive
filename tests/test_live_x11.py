@@ -249,6 +249,45 @@ class _ClickListener:
             pass
 
 
+@unittest.skipUnless(LIVE and HAVE_TK, "live Tk hosted-panel test needs display + tkinter")
+class TestLiveTkHostedPanel(unittest.TestCase):
+    def test_hosted_toplevel_executes_instruction(self):
+        # In-app hosting (F15): ControlWindow(parent=host) embeds as a
+        # Toplevel under the host root/mainloop and runs instructions.
+        import tkinter as tk
+        from openskydive.gui import ControlWindow, GuiController
+
+        class StubSession:
+            def __init__(self):
+                self.ran = []
+
+            def run_instruction(self, text, input_mode="text"):
+                self.ran.append(text)
+                return text
+
+            def stop(self):
+                pass
+
+            def set_cursor_speed(self, speed):
+                pass
+
+        host = tk.Tk()
+        stub = StubSession()
+        win = ControlWindow(GuiController(stub), parent=host)
+        try:
+            self.assertIsInstance(win.root, tk.Toplevel)
+            win._entry.insert(0, "click at 42,77")
+            win._run_button.invoke()
+            deadline = time.time() + 5
+            while stub.ran == [] and time.time() < deadline:
+                host.update()
+                time.sleep(0.05)
+            self.assertEqual(stub.ran, ["click at 42,77"])
+        finally:
+            win.close()
+            host.destroy()
+
+
 @unittest.skipUnless(LIVE and HAVE_TK, "live Tk XShape click-through test needs display + tkinter")
 class TestLiveTkOverlayClickThrough(unittest.TestCase):
     def test_transparent_region_clicks_through_button_still_works(self):
