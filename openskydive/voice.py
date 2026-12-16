@@ -10,11 +10,13 @@ never recorded or retained by OpenSkydive (F12).
 """
 from __future__ import annotations
 
+import math
 import os
 import queue
 import re
 import shlex
 import shutil
+import struct
 import subprocess
 import tempfile
 import threading
@@ -295,6 +297,29 @@ class StreamingAudioChunkSource:
                 pass
         if self._thread is not None:
             self._thread.join(timeout=2.0)
+
+
+def chunk_level(chunk: bytes) -> float:
+    """RMS level of s16le PCM samples, normalized to 0..1
+    (``rms / 32768 * 4``, clamped). Empty chunks are 0.0; an odd
+    trailing byte is ignored."""
+    if not chunk:
+        return 0.0
+    data = bytes(chunk)[:len(chunk) // 2 * 2]
+    if not data:
+        return 0.0
+    samples = struct.unpack(f"<{len(data) // 2}h", data)
+    rms = math.sqrt(sum(s * s for s in samples) / len(samples))
+    return min(1.0, rms / 32768 * 4)
+
+
+def tapped_chunks(chunks, on_level):
+    """Yield chunks unchanged, reporting each chunk's level via
+    ``on_level(chunk_level(chunk))`` before yielding it (realtime
+    listening indicator tap; audio itself is untouched)."""
+    for chunk in chunks:
+        on_level(chunk_level(chunk))
+        yield chunk
 
 
 def audio_segments(chunks, segment_bytes: int):
