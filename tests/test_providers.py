@@ -125,6 +125,7 @@ class TestOpenAICompatibleProvider(unittest.TestCase):
         import struct as _struct
 
         def transport(payload):
+            captured["payload"] = payload
             msg = payload["messages"][-1]["content"]
             img = [c for c in msg if c["type"] == "image_url"][0]
             captured["url"] = img["image_url"]["url"]
@@ -142,6 +143,14 @@ class TestOpenAICompatibleProvider(unittest.TestCase):
         self.assertEqual((dw, dh), (160, 100))
         self.assertEqual(acts[0].args["x"], 42)   # 21 * (320/160)
         self.assertEqual(acts[0].args["y"], 76)
+        # Payload must state sent-image vs original dimensions so the
+        # model answers in sent-image pixels (live deepseek doubled
+        # coordinates when told "original space" while seeing 960px).
+        sent_text = " ".join(c.get("text", "") for c in
+                             captured["payload"]["messages"][-1]["content"]
+                             if c["type"] == "text")
+        self.assertIn("160x100", sent_text)
+        self.assertIn("320x200", sent_text)
 
     def test_system_prompt_has_grounding_guidance(self):
         from openskydive.providers import _SYSTEM
