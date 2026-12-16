@@ -527,6 +527,57 @@ class TestSession(unittest.TestCase):
                             for e in sent))
         self.assertIsNone(r.stopped_by)
 
+    def test_steer_abandons_slow_audio_plan(self):
+        # F3 audio parity: plan_from_audio runs on the same
+        # chunked-join thread path as text plans (interruptible by
+        # default), so a steer queued mid-plan abandons it — the
+        # slow click action is never executed.
+        import threading as _threading
+        import time as _time
+
+        class SlowAudioProvider:
+            name = "slow-audio"
+
+            def plan_from_audio(self, chunks, frame, history):
+                _time.sleep(3.0)
+                return [Action("click", {"x": 7, "y": 8}, "slow-audio")]
+
+        s, backend = make_session(provider=SlowAudioProvider())
+        self.assertTrue(s.config.interruptible_plans)
+        _threading.Timer(0.3, s.queue_steer, args=("stop that",)).start()
+        t0 = _time.monotonic()
+        r = s.run_audio_instruction([b"\x01\x02"])
+        elapsed = _time.monotonic() - t0
+        self.assertLess(elapsed, 2.0,
+                        f"audio plan abandon failed: took {elapsed:.2f}s")
+        self.assertEqual(r.stopped_by, "steered")
+        self.assertEqual(backend.executed, [])
+        self.assertIn("steered", [e.kind for e in r.events])
+
+    def test_audio_plan_synchronous_when_interruptible_disabled(self):
+        # Opt-out preserved for audio too: interruptible_plans=False
+        # (and no provider timeout) calls plan_from_audio directly —
+        # the slow plan completes and its click executes.
+        import threading as _threading
+        import time as _time
+
+        class SlowAudioProvider:
+            name = "slow-audio-legacy"
+
+            def plan_from_audio(self, chunks, frame, history):
+                _time.sleep(1.2)
+                return [Action("click", {"x": 7, "y": 8}, "slow-audio-legacy")]
+
+        s, backend = make_session(provider=SlowAudioProvider(),
+                                  interruptible_plans=False)
+        _threading.Timer(0.3, s.queue_steer, args=("stop that",)).start()
+        t0 = _time.monotonic()
+        r = s.run_audio_instruction([b"\x01\x02"])
+        elapsed = _time.monotonic() - t0
+        self.assertGreaterEqual(elapsed, 1.2)
+        self.assertEqual([a.kind for a in backend.executed], ["click"])
+        self.assertIsNone(r.stopped_by)
+
     def test_audio_chunk_source_drives_session(self):
         import sys
         from openskydive.providers import RealtimeAudioProvider
