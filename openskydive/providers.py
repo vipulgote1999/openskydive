@@ -769,6 +769,19 @@ class DexterProvider:
         """One-shot vla_protocol session: returns (actions, status)."""
         import io
         msgpack, Image = self._dexter_imports()
+        # On-demand reload: the model may have been unloaded after the
+        # app was idle (or on low memory); bring the managed service
+        # back before connecting (the port only opens after weights
+        # load). No-op for externally managed servers.
+        life = _dexter_lifecycle_for(self.url)
+        if life is not None:
+            mgr, port_ready = life
+            try:
+                mgr.ensure_loaded(ready=lambda: port_ready(self.url),
+                                  timeout_s=120.0)
+                mgr.start_monitor()
+            except Exception:
+                pass
         ws = self._connect()
         try:
             session_id = "osd-" + uuid.uuid4().hex[:12]
@@ -1196,6 +1209,26 @@ class PlannedHybridProvider:
         if not frames:
             raise ProviderError("plan_stream needs at least one frame")
         return self._plan_routed(instruction, frames[-1], list(frames), history)
+
+
+def _dexter_lifecycle_for(url: str):
+    """Lifecycle manager for the locally-managed Dexter service only
+    (default port 18765). Custom test/alternate URLs and non-systemd
+    servers are left untouched. Returns (manager, port_ready) or None."""
+    try:
+        from urllib.parse import urlparse
+        port = urlparse(url).port
+        managed_port = int(os.environ.get(
+            "OPENSKYDIVE_DEXTER_MANAGED_PORT", "18765"))
+        if port != managed_port:
+            return None
+        from . import server_lifecycle as _sl
+        mgr = _sl.get_server_manager()
+        if not mgr.available():
+            return None
+        return mgr, _sl.port_ready
+    except Exception:
+        return None
 
 
 def _probe_dexter_ws(url: str, timeout: float = 5.0) -> str:
@@ -1690,6 +1723,14 @@ def resolve_provider(kind: str):
     if kind == "dexter":
         provider = DexterProvider()
         if provider.transport is None:  # vla_protocol ws: real handshake probe
+            life = _dexter_lifecycle_for(provider.url)
+            if life is not None:
+                mgr, port_ready = life
+                try:
+                    mgr.ensure_loaded(ready=lambda: port_ready(provider.url))
+                    mgr.start_monitor()
+                except Exception:
+                    pass
             model = _probe_dexter_ws(provider.url)
             provider.server_model = model
             return provider, f"dexter provider ({provider.url}, model={model})"
