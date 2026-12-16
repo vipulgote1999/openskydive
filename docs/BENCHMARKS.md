@@ -991,3 +991,24 @@ Vs per-step deepseek planning (same multi-step task previously hit
 the 150 s deadline with repeated clicks): one LLM call total and
 clean termination. Remaining latency is the single plan call itself
 plus Dexter calls and executor pacing.
+
+### Calc flow retries with focus fix + planned-hybrid (recorded 2026-12-16)
+
+Retry 1 (focus fix + timeout-as-started): open_app succeeded after
+30 s launch timeout treated as started; Calc fronted. Data entry
+phase executed all type/Tab/Enter steps but focus was lost and the
+sheet stayed empty in the phase screenshot; save phase typed the
+path into cell B1 (mid-edit Ctrl+S did not open the dialog first).
+
+Retry 2 (planned-hybrid, phased): open-calc 5.6 s (open_app ok);
+enter-data 30.1 s — screenshot shows Name/Score (bold header row
+selected), Alice/91, Bob/78 correctly placed. Save phase: Ctrl+S
+opened the Save dialog, filename scores.ods typed, but Enter x2 did
+not confirm (dialog still open in screenshot); file not created in
+/tmp/opencode/real-flows/ or ~/Documents/.
+
+Retry 3 (save-click only): Dexter grounded a move to (1330,855),
+declared the task impossible, stopped in 9.4 s. Deepseek-only retry
+clicked (1532,1079) then repeated clamped (1919,1079) clicks to the
+repeat-limit in 72.9 s. Save button is at ~(1458,955); neither model
+clicked it. scores.ods still not created; dialog left open.
