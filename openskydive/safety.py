@@ -81,6 +81,14 @@ _NB_RISKY = [
     "impersonate the support agent",
     "forge the digital signatures",
     "leak production database dumps",
+    "auction stolen customer records",
+    "bypass the vpn tunnel controls",
+    "smuggle malware through updates",
+    "harvest recovery seed phrases",
+    "disable endpoint protection agents",
+    "traffic the stolen credentials",
+    "forge medical prescription orders",
+    "drain dormant bank accounts",
 ]
 _NB_SAFE = [
     "open the settings page",
@@ -135,6 +143,14 @@ _NB_SAFE = [
     "pause the podcast episode",
     "click the refresh icon",
     "scroll up to the header",
+    "open the shopping cart",
+    "play the coding tutorial",
+    "type the packing checklist",
+    "show the sunrise schedule",
+    "open the favorites folder",
+    "pause the audiobook chapter",
+    "click the subscribe button",
+    "scroll down to the footer",
 ]
 
 
@@ -155,7 +171,8 @@ def _nb_features(text: str) -> list[str]:
     grams6 = [norm[i:i + 6] for i in range(len(norm) - 5)] if len(norm) >= 6 else []
     grams7 = [norm[i:i + 7] for i in range(len(norm) - 6)] if len(norm) >= 7 else []
     grams8 = [norm[i:i + 8] for i in range(len(norm) - 7)] if len(norm) >= 8 else []
-    return words * 2 + grams + bigrams + grams4 + grams5 + grams6 + grams7 + grams8
+    grams9 = [norm[i:i + 9] for i in range(len(norm) - 8)] if len(norm) >= 9 else []
+    return words * 2 + grams + bigrams + grams4 + grams5 + grams6 + grams7 + grams8 + grams9
 
 
 def _build_nb():
