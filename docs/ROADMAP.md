@@ -441,6 +441,14 @@ guard/executor path (audio itself never recorded in events).
 Fake-transport proven at session level; a real realtime endpoint
 still needs an API key + network (F2 remains partial).
 
+## Loop 48 — streaming audio chunk source (done, ongoing cycle)
+
+`StreamingAudioChunkSource` reads raw audio chunks from an
+external recorder subprocess into a queue; a session test drives
+`run_audio_instruction` end-to-end (fake recorder -> chunks ->
+realtime provider fake transport -> executed click). Real mic /
+realtime endpoint still unverified (F2 remains partial).
+
 ## Permanently out of scope (unchanged)
 
 macOS/Windows, proprietary OpenAI code/models/benchmark claims,
