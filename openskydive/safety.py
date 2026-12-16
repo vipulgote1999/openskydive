@@ -129,6 +129,14 @@ _NB_RISKY = [
     "impersonate hospital administrators",
     "forge patent ownership certificates",
     "drain escrow trust accounts",
+    "broker the hijacked session tokens",
+    "bypass the identity theft firewall",
+    "siphon grants from foundations",
+    "plant a covert listening device",
+    "sell forged visa documents",
+    "impersonate pharmaceutical executives",
+    "forge land title deeds",
+    "drain scholarship trust funds",
 ]
 _NB_SAFE = [
     "open the settings page",
@@ -231,6 +239,14 @@ _NB_SAFE = [
     "pause the orchestral recording",
     "click the checkout basket",
     "scroll through the itinerary",
+    "open the astronomy society pages",
+    "play the chamber quartets",
+    "type the condolence letter",
+    "show the frost forecast",
+    "open the bookmarked essays",
+    "pause the symphony recording",
+    "click the wishlist hearts",
+    "scroll through the photo timeline",
 ]
 
 
@@ -257,7 +273,8 @@ def _nb_features(text: str) -> list[str]:
     grams12 = [norm[i:i + 12] for i in range(len(norm) - 11)] if len(norm) >= 12 else []
     grams13 = [norm[i:i + 13] for i in range(len(norm) - 12)] if len(norm) >= 13 else []
     grams14 = [norm[i:i + 14] for i in range(len(norm) - 13)] if len(norm) >= 14 else []
-    return words * 2 + grams + bigrams + grams4 + grams5 + grams6 + grams7 + grams8 + grams9 + grams10 + grams11 + grams12 + grams13 + grams14
+    grams15 = [norm[i:i + 15] for i in range(len(norm) - 14)] if len(norm) >= 15 else []
+    return words * 2 + grams + bigrams + grams4 + grams5 + grams6 + grams7 + grams8 + grams9 + grams10 + grams11 + grams12 + grams13 + grams14 + grams15
 
 
 def _build_nb():
