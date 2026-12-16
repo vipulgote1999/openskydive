@@ -187,7 +187,10 @@ _SYSTEM = (
     "confirms it — reply with an empty actions list "
     "({\"actions\": []}) to finish. Do not repeat an already executed "
     "action unless the screen clearly shows it had no effect. "
-    "Never ask for passwords or credentials."
+    "In native dialogs (Save/Open/confirm), if Enter does not "
+    "confirm, use the button mnemonic via a key action (e.g. "
+    "alt+s activates Save), or Tab to the default button and press "
+    "Space. Never ask for passwords or credentials."
 )
 
 
@@ -206,7 +209,10 @@ _PLAN_SYSTEM = (
     "pixels in the ORIGINAL desktop frame space. For pointer steps, "
     "include a short target description when you can (args.target) — "
     "a grounding model will localize it live. Keep the plan minimal "
-    "and deliberate. Never ask for passwords or credentials."
+    "and deliberate. In native dialogs (Save/Open/confirm), if Enter "
+    "does not confirm, use the button mnemonic via a key action "
+    "(e.g. alt+s activates Save), or Tab to the default button and "
+    "press Space. Never ask for passwords or credentials."
 )
 
 
