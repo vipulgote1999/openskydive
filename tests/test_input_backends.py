@@ -112,6 +112,20 @@ class TestInputBackends(unittest.TestCase):
         with _p("openskydive.input_backends.time.sleep", lambda s: None):
             self.assertFalse(backend._focus_new_window(set()))
 
+    def test_gtk_launch_timeout_counts_as_started(self):
+        # Cold LibreOffice launch exceeds the tool timeout after the
+        # app process spawned; that is "started", not failure —
+        # focus polling then waits for its window.
+        from unittest.mock import patch
+        import openskydive.input_backends as ib
+
+        def fake_run(argv, stdin_text=None, timeout=10):
+            raise ib.BackendUnavailable("gtk-launch timed out after 30s")
+
+        with patch.object(ib, "_run", side_effect=fake_run), \
+             patch.object(ib.shutil, "which", return_value="/usr/bin/gtk-launch"):
+            ib._gtk_launch("LibreOffice Calc")  # must not raise
+
     def test_cursor_speed_bounds(self):
         with self.assertRaises(ValueError):
             ActionExecutor(SyntheticInputBackend(), cursor_speed=99)
