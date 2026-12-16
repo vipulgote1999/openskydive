@@ -94,6 +94,19 @@ class TestFrames(unittest.TestCase):
         finally:
             prod.stop(); prod.join(timeout=2)
 
+    def test_producer_join_after_stop_does_not_raise(self):
+        # Regression: FrameProducer._stop (an Event) used to shadow
+        # threading.Thread._stop(), so join() raised
+        # TypeError: 'Event' object is not callable in every session
+        # finally-block. join() must complete cleanly after stop().
+        buf = LatestFrameBuffer()
+        prod = FrameProducer(SyntheticFrameSource(16, 16), buf, fps=200)
+        prod.start()
+        time.sleep(0.05)
+        prod.stop()
+        prod.join(timeout=2)
+        self.assertFalse(prod.is_alive())
+
     def test_auto_backend_without_display_is_synthetic(self):
         import os
         saved = {k: os.environ.pop(k, None) for k in ("DISPLAY", "WAYLAND_DISPLAY")}
