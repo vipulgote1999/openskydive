@@ -54,6 +54,10 @@ class GuiController:
         except Exception as exc:  # surfaced in the status line, never crashes the GUI
             self.last_result = f"error: {exc}"
         finally:
+            try:
+                _log_result(text, self.last_result)
+            except Exception:
+                pass
             self.running = False
 
     def start_worker(self) -> bool:
@@ -82,11 +86,64 @@ class GuiController:
         return speed
 
 
+def _error_detail(result) -> str | None:
+    """First failure-ish event text from a SessionResult (provider
+    errors, backend failures, no-frame, deadline), for the summary."""
+    for ev in getattr(result, "events", None) or []:
+        kind = getattr(ev, "kind", "")
+        if kind in ("provider-error", "action-failed", "no-frame",
+                    "error", "deadline", "provider-timeout",
+                    "usage-limit", "repeat-limit"):
+            detail = getattr(ev, "text", "") or getattr(ev, "detail", "")
+            text = str(detail).strip()
+            return f"{kind}: {text[:48]}" if text else str(kind)
+    return None
+
+
 def _result_summary(result) -> str:
+    # Honest summary: never report a bare "Done" when nothing ran.
+    # Surfaces stop reason, denied/blocked counts and the first
+    # error event so a "Done (0 executed)" is explainable in the UI.
+    if isinstance(result, str):
+        return result[:120]
     executed = getattr(result, "executed", None)
-    if executed is not None:
-        return f"Done ({len(executed)} executed)"
-    return f"Done: {result}"[:80]
+    if executed is None:
+        return f"Done: {result}"[:80]
+    parts = [f"{len(executed)} executed"]
+    denied = getattr(result, "denied", None) or []
+    blocked = getattr(result, "blocked", None) or []
+    if denied:
+        parts.append(f"{len(denied)} denied")
+    if blocked:
+        parts.append(f"{len(blocked)} blocked")
+    stopped = getattr(result, "stopped_by", None)
+    if stopped:
+        parts.append(f"stopped: {stopped}")
+    if not executed and not denied and not blocked:
+        err = _error_detail(result)
+        if err:
+            parts.append(err)
+    return f"Done ({' · '.join(parts)})"
+
+
+def _log_result(instruction: str, result) -> None:
+    """Append one diagnostic line per GUI run to stdout (the launcher
+    redirects stdout to app.log) with the full outcome."""
+    if isinstance(result, str):
+        print(f"[gui] {instruction!r} -> {result}", flush=True)
+        return
+    events = [f"{getattr(e, 'kind', '')}:{getattr(e, 'text', '')}"
+              for e in (getattr(result, "events", None) or [])
+              if getattr(e, "kind", "") in
+              ("provider-error", "action-failed", "error", "deadline",
+               "provider-timeout", "repeat-limit", "usage-limit",
+               "no-frame", "planner-done", "blocked", "denied-risky")]
+    print(f"[gui] {instruction!r} -> "
+          f"executed={getattr(result, 'executed', None)} "
+          f"denied={getattr(result, 'denied', None)} "
+          f"blocked={getattr(result, 'blocked', None)} "
+          f"stopped_by={getattr(result, 'stopped_by', None)} "
+          f"events={events}", flush=True)
 
 
 def _make_root(tk, parent=None):
@@ -152,7 +209,8 @@ class ControlWindow:
     _ACCENT = "#2563EB"
     _DANGER = "#F87171"
 
-    def __init__(self, controller: GuiController, parent=None):
+    def __init__(self, controller: GuiController, parent=None,
+                 listen_mode: str | None = None):
         try:
             import tkinter as tk
         except Exception as exc:
@@ -164,6 +222,13 @@ class ControlWindow:
         self._widget = None
         self._status_text = "● Ready"
         self.root = _make_root(tk, parent)
+        if parent is None:
+            # Standalone control panel must not disappear behind other
+            # windows (user-reported: panel buried under terminal).
+            try:
+                self.root.attributes("-topmost", True)
+            except Exception:
+                pass
         if hasattr(self.root, "title"):
             self.root.title("OpenSkydive")
         # App icon (generated asset in repo-root assets/): best-effort.
@@ -250,6 +315,68 @@ class ControlWindow:
                  font=("DejaVu Sans", 8), anchor="w").place(x=22, y=214, width=496, height=14)
         self._was_running = False
         self._was_listening = False
+        self._poll_scheduled = False
+        self._listen_watcher = None
+        self._voice_listener = None
+        if parent is None and listen_mode:
+            self._start_voice(listen_mode)
+        # Status polling runs for the lifetime of the window so a
+        # Ctrl+Space toggle after a finished run updates the panel
+        # (was: polling stopped at Done, listening state went stale).
+        self._schedule_poll()
+
+    # -- voice input (Ctrl+Space listening -> STT -> instruction) -------
+    def _start_voice(self, listen_mode: str) -> None:
+        """Start the global Ctrl+Space listen watcher + mic/STT
+        listener for standalone GUI sessions (best-effort: absent
+        X11 grab or recorder just leaves text entry working)."""
+        session = getattr(self.controller, "session", None)
+        if session is None or getattr(session, "start_listening", None) is None:
+            return
+        try:
+            from .globalkey import start_listen_watcher
+            self._listen_watcher = start_listen_watcher(
+                session, mode=listen_mode)
+        except Exception:
+            self._listen_watcher = None
+        try:
+            from .gui_voice import GuiVoiceListener
+            self._voice_listener = GuiVoiceListener(
+                session, self._on_voice_transcript,
+                busy=lambda: bool(getattr(self.controller, "running", False)),
+                log=lambda m: print(f"[gui-voice] {m}", flush=True))
+            self._voice_listener.start()
+        except Exception as exc:
+            self._voice_listener = None
+            try:
+                print(f"[gui-voice] listener unavailable: {exc}", flush=True)
+            except Exception:
+                pass
+
+    def _on_voice_transcript(self, text: str) -> None:
+        """Called from the listener thread; marshal onto the Tk thread."""
+        after = getattr(getattr(self, "root", None), "after", None)
+        if callable(after):
+            after(0, lambda: self._submit_voice_text(text))
+        else:
+            self._submit_voice_text(text)
+
+    def _submit_voice_text(self, text: str) -> bool:
+        """Tk-thread slot: put a spoken transcript in the entry and
+        run it through the normal instruction flow (ignored while a
+        run is already active)."""
+        if getattr(self.controller, "running", False):
+            return False
+        text = (text or "").strip()
+        if not text:
+            return False
+        try:
+            self._entry.delete(0, "end")
+            self._entry.insert(0, text)
+        except Exception:
+            pass
+        self._on_run()
+        return True
 
     # -- handlers (main thread only) ------------------------------------
     def _set_status(self, text: str, fg: str) -> None:
@@ -300,9 +427,20 @@ class ControlWindow:
             self.controller.start_worker()
             self._was_running = True
             self._sync_widget()
-            self.root.after(100, self._poll_status)
+            self._schedule_poll()
+
+    def _schedule_poll(self) -> None:
+        if getattr(self, "_poll_scheduled", False):
+            return
+        root = getattr(self, "root", None)
+        after = getattr(root, "after", None)
+        if not callable(after):
+            return
+        self._poll_scheduled = True
+        after(100, self._poll_status)
 
     def _poll_status(self) -> None:
+        self._poll_scheduled = False
         session = getattr(self.controller, "session", None)
         persistent = bool(getattr(session, "listening_active", False))
         listening = persistent or \
@@ -342,8 +480,9 @@ class ControlWindow:
             self._was_listening = False
             self._set_status("● Ready", "#34D399")
         self._sync_widget()
-        if reschedule:
-            self.root.after(100, self._poll_status)
+        # Continuous polling: listening can toggle at any time (even
+        # after a finished run) and must refresh the UI.
+        self._schedule_poll()
 
     def _on_stop(self) -> None:
         self.controller.stop()
@@ -361,6 +500,18 @@ class ControlWindow:
         self.root.mainloop()
 
     def close(self) -> None:
+        try:
+            watcher = getattr(self, "_listen_watcher", None)
+            if watcher is not None:
+                watcher.stop_watching()
+        except Exception:
+            pass
+        try:
+            listener = getattr(self, "_voice_listener", None)
+            if listener is not None:
+                listener.stop()
+        except Exception:
+            pass
         widget = getattr(self, "_widget", None)
         if widget is not None:
             try:
@@ -374,12 +525,16 @@ class ControlWindow:
             pass
 
 
-def run_gui(session, parent=None):
+def run_gui(session, parent=None, listen_mode=None):
     """Open the control window for `session` and return it.
     Standalone (no parent): runs its mainloop (blocking). With
     `parent`: embeds as a Toplevel and returns after building —
-    the host's mainloop drives it from there."""
-    window = ControlWindow(GuiController(session), parent=parent)
+    the host's mainloop drives it from there. `listen_mode` (standalone
+    only): "toggle"/"ptt" enables the global Ctrl+Space voice listener."""
+    kwargs = {"parent": parent}
+    if parent is None and listen_mode:
+        kwargs["listen_mode"] = listen_mode
+    window = ControlWindow(GuiController(session), **kwargs)
     if parent is None:
         window.mainloop()
     return window
