@@ -187,6 +187,26 @@ class TestCli(unittest.TestCase):
         self.assertIn("audio stream:", out)
         self.assertIn("unavailable", out)
 
+    def test_voice_audio_stream_segments_realtime_audio(self):
+        # Realtime loop: a finite recorder emitting 3 s of PCM with a
+        # 1 s segment size must drive THREE per-segment session steps
+        # (fresh frame + segment each), not one whole-recording step.
+        # D1 endpoint is unreachable here, so segments run but nothing
+        # executes (exit 1) — what is asserted is segment consumption.
+        import os
+        emit = ("python3 -c 'import sys;"
+                "sys.stdout.buffer.write(b\"\\x01\\x00\"*48000)'")
+        with patch.dict(os.environ,
+                        {"OPENSKYDIVE_RECORD_STREAM_CMD": emit,
+                         "OPENSKYDIVE_D1_URL": "http://127.0.0.1:9/v1/systemone",
+                         "OPENSKYDIVE_PROVIDER_TIMEOUT": "3"}):
+            code, out, err = run(["--voice-audio-stream",
+                                  "--backend", "d1-omni",
+                                  "--display-backend", "synthetic",
+                                  "--voice-audio-segment-s", "1"])
+        self.assertEqual(code, 1, err)
+        self.assertEqual(out.count("audio segment"), 3, out)
+
     def test_voice_audio_stream_bad_recorder_is_clear_error(self):
         import os
         with patch.dict(os.environ,
