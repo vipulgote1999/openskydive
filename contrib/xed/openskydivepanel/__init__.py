@@ -140,6 +140,7 @@ class OpenSkydivePanelPlugin(GObject.Object, Xed.WindowActivatable):
         panel.add_item(self._box, "OpenSkydive", self._icon_name())
         panel.activate_item(self._box)
         panel.show()
+        self._widen_sidebar()
         self._log(f"side panel items={panel.get_n_items()} "
                   f"box_visible={self._box.get_visible()}")
 
@@ -162,6 +163,7 @@ class OpenSkydivePanelPlugin(GObject.Object, Xed.WindowActivatable):
                 pass
             self._poll_id = None
         self._terminate_child()
+        self._restore_sidebar()
         try:
             panel = self.window.get_side_panel()
             panel.remove_item(self._box)
@@ -171,6 +173,46 @@ class OpenSkydivePanelPlugin(GObject.Object, Xed.WindowActivatable):
             self._box.destroy()
         except Exception:
             pass
+
+    # -- sidebar width ---------------------------------------------------
+    # The embedded Tk panel is 540px wide; xed's default sidebar is
+    # 200px and clips it. Widen via the same dconf key xed persists
+    # (/org/x/editor/state/window/side-panel-size), remembering the
+    # user's width and restoring it on deactivate. Best-effort: any
+    # failure leaves the sidebar as-is (panel still usable clipped).
+
+    _SIDEBAR_KEY = "/org/x/editor/state/window/side-panel-size"
+    _SIDEBAR_TARGET = 560
+
+    def _dconf(self, *args):
+        import shutil
+        import subprocess
+        if not shutil.which("dconf"):
+            return None
+        try:
+            r = subprocess.run(["dconf", *args], capture_output=True,
+                               text=True, timeout=5)
+            return r.stdout.strip() if r.returncode == 0 else None
+        except Exception:
+            return None
+
+    def _widen_sidebar(self):
+        self._prev_sidebar = self._dconf("read", self._SIDEBAR_KEY)
+        try:
+            cur = int(self._prev_sidebar) if self._prev_sidebar else 0
+        except ValueError:
+            cur = 0
+        if cur < self._SIDEBAR_TARGET:
+            self._dconf("write", self._SIDEBAR_KEY,
+                        str(self._SIDEBAR_TARGET))
+            self._log(f"sidebar widened {cur or '?'} -> "
+                      f"{self._SIDEBAR_TARGET} (restored on deactivate)")
+
+    def _restore_sidebar(self):
+        prev = getattr(self, "_prev_sidebar", None)
+        if prev:
+            self._dconf("write", self._SIDEBAR_KEY, prev)
+            self._log(f"sidebar restored -> {prev}")
 
     # -- icon ------------------------------------------------------------
     def _icon_name(self) -> str:
