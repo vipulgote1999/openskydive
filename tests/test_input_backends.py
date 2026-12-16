@@ -56,6 +56,10 @@ class TestInputBackends(unittest.TestCase):
         self.assertEqual(_app_candidates("code")[0], "code")
         self.assertEqual(_app_candidates("google-chrome.desktop")[0],
                          "google-chrome")
+        self.assertEqual(_app_candidates("xed")[0], "org.x.editor")
+        self.assertEqual(_app_candidates("Text Editor")[0], "org.x.editor")
+        self.assertEqual(_app_candidates("Calculator")[0],
+                         "org.gnome.Calculator")
 
     def test_x11_open_app_tries_candidates_until_success(self):
         import os, shutil
