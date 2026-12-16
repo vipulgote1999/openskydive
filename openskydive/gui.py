@@ -244,10 +244,12 @@ class ControlWindow:
             pass
 
 
-def run_gui(session, parent=None) -> None:
-    """Open the control window for `session` and run its mainloop.
-    With `parent`, embeds as a Toplevel and returns after building
-    (the host's mainloop drives it from there)."""
+def run_gui(session, parent=None):
+    """Open the control window for `session` and return it.
+    Standalone (no parent): runs its mainloop (blocking). With
+    `parent`: embeds as a Toplevel and returns after building —
+    the host's mainloop drives it from there."""
     window = ControlWindow(GuiController(session), parent=parent)
     if parent is None:
         window.mainloop()
+    return window
