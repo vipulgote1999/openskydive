@@ -351,6 +351,41 @@ class TestSession(unittest.TestCase):
                          ["click", "type"])
         self.assertEqual(r.steered, ["type hello"])
 
+    def test_repeat_limit_stops_looping_provider(self):
+        # Termination backstop (live deepseek looped identical clicks
+        # until the deadline): after max_identical_repeats identical
+        # consecutive executions, stop with reason repeat-limit.
+        class AlwaysClick:
+            name = "always-click"
+
+            def plan(self, instruction, frame, history):
+                return [Action("click", {"x": 42, "y": 77}, "always-click")]
+
+        s, _ = make_session(provider=AlwaysClick(), max_identical_repeats=3)
+        r = s.run_instruction("click at 42,77")
+        self.assertEqual(r.stopped_by, "repeat-limit")
+        self.assertEqual(len(r.executed), 3)
+        self.assertIn("repeat-limit", [e.kind for e in r.events])
+
+    def test_two_identical_clicks_do_not_trip_repeat_limit(self):
+        # Legitimate repetition under the cap completes normally.
+        class ClickTwice:
+            name = "click-twice"
+
+            def __init__(self):
+                self.calls = 0
+
+            def plan(self, instruction, frame, history):
+                self.calls += 1
+                if self.calls <= 2:
+                    return [Action("click", {"x": 42, "y": 77}, "click-twice")]
+                return []
+
+        s, _ = make_session(provider=ClickTwice(), max_identical_repeats=3)
+        r = s.run_instruction("click twice")
+        self.assertIsNone(r.stopped_by)
+        self.assertEqual(len(r.executed), 2)
+
     def test_streaming_reperception_between_steps(self):
         seen_seqs = []
 
@@ -394,7 +429,10 @@ class TestSession(unittest.TestCase):
                 _time.sleep(0.05)
                 return [Action("click", {"x": 10, "y": 10}, "slow")]
 
-        s, _ = make_session(provider=SlowProvider(), max_seconds=0.25)
+        # Repeat-limit disabled: this test isolates the deadline path
+        # (identical clicks would otherwise trip repeat-limit first).
+        s, _ = make_session(provider=SlowProvider(), max_seconds=0.25,
+                            max_identical_repeats=0)
         r = s.run_instruction("click forever")
         self.assertEqual(r.stopped_by, "deadline")
         self.assertGreaterEqual(len(r.executed), 1)
