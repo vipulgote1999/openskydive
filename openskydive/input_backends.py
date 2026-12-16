@@ -25,16 +25,20 @@ from .actions import Action
 from .frames import BackendUnavailable
 
 
-def _run(argv: list[str], stdin_text: str | None = None) -> None:
+def _run(argv: list[str], stdin_text: str | None = None,
+         timeout: float = 10) -> None:
     try:
         if stdin_text is None:
             subprocess.run(argv, text=True, check=True, stdin=subprocess.DEVNULL,
-                           capture_output=True, timeout=10)
+                           capture_output=True, timeout=timeout)
         else:
             subprocess.run(argv, input=stdin_text, text=True, check=True,
-                           capture_output=True, timeout=10)
+                           capture_output=True, timeout=timeout)
     except FileNotFoundError as exc:
         raise BackendUnavailable(f"required tool not found: {argv[0]}") from exc
+    except subprocess.TimeoutExpired as exc:
+        raise BackendUnavailable(
+            f"{argv[0]} timed out after {timeout}s") from exc
     except subprocess.CalledProcessError as exc:
         raise BackendUnavailable(
             f"{argv[0]} failed ({exc.returncode}): {(exc.stderr or '').strip()[:200]}"
@@ -75,7 +79,11 @@ def _gtk_launch(app) -> None:
     errors = []
     for cand in candidates:
         try:
-            _run(["gtk-launch", cand])
+            # Cold starts (LibreOffice first launch) exceed the usual
+            # 10 s tool timeout; launching is allowed longer and on
+            # timeout the app may still be starting — session treats
+            # BackendUnavailable as a recoverable action failure.
+            _run(["gtk-launch", cand], timeout=30)
             return
         except BackendUnavailable as exc:
             errors.append(str(exc))
