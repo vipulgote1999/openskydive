@@ -548,6 +548,56 @@ def run_live_x11_http_session_benchmark() -> dict:
             server.kill()
 
 
+def run_dexter_session_benchmark() -> dict:
+    """Full AgentSession loop through DexterProvider over the shipped
+    dexter_bridge subprocess (simulated manipulator gestures)."""
+    import os
+    import sys
+    from pathlib import Path
+
+    from .providers import DexterProvider
+
+    root = Path(__file__).resolve().parent.parent
+    bridge = root / "scripts" / "dexter_bridge.py"
+    prev = os.environ.get("OPENSKYDIVE_DEXTER_CMD")
+    os.environ["OPENSKYDIVE_DEXTER_CMD"] = f"{sys.executable} {bridge}"
+    try:
+        provider = DexterProvider()
+        backend = SyntheticInputBackend()
+        session = AgentSession(
+            SyntheticFrameSource(320, 200), backend, provider,
+            guard=SafetyGuard(), overlay=HeadlessOverlay(),
+            config=SessionConfig(fps=50, frame_wait_timeout=0.05,
+                                 max_steps=3))
+        t0 = time.perf_counter()
+        result = session.run_instruction("click at 100, 80")
+        elapsed = time.perf_counter() - t0
+        ok = any(a.kind in ("move", "click") and a.args.get("x") == 100
+                 and a.args.get("y") == 80 for a in backend.executed)
+        return {"mode": "dexter-session",
+                "passed": bool(ok and result.executed),
+                "elapsed_s": round(elapsed, 3),
+                "step_median_ms": _step_median_ms(result),
+                "frames_consumed": result.frames_consumed,
+                "executed": result.executed}
+    finally:
+        if prev is None:
+            os.environ.pop("OPENSKYDIVE_DEXTER_CMD", None)
+        else:
+            os.environ["OPENSKYDIVE_DEXTER_CMD"] = prev
+
+
+def format_dexter_session_report(report: dict) -> str:
+    verdict = "PASS" if report["passed"] else "FAIL"
+    return "\n".join([
+        f"OpenSkydive dexter-session benchmark ({report['mode']})",
+        f"{verdict} dexter-session-loop: elapsed={report['elapsed_s']}s "
+        f"step_median={report['step_median_ms']}ms "
+        f"frames={report['frames_consumed']} executed={report['executed']}",
+        f"ALL PASS: {report['passed']}",
+    ])
+
+
 def format_live_x11_http_session_report(report: dict) -> str:
     verdict = "PASS" if report["passed"] else "FAIL"
     return "\n".join([

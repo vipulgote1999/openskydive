@@ -14,14 +14,16 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from openskydive.benchmark import (
-    format_live_portal_http_session_report, format_live_report,
-    format_live_session_report, format_live_x11_http_session_report,
-    format_live_x11_session_report, format_report, run_benchmark,
+    format_dexter_session_report, format_live_portal_http_session_report,
+    format_live_report, format_live_session_report,
+    format_live_x11_http_session_report, format_live_x11_session_report,
+    format_report, run_benchmark, run_dexter_session_benchmark,
     run_live_benchmark, run_live_portal_http_session_benchmark,
     run_live_session_benchmark, run_live_wayland_benchmark,
     run_live_x11_http_session_benchmark, run_live_x11_session_benchmark,
 )
 from openskydive.frames import BackendUnavailable
+from openskydive.providers import ProviderError
 
 
 def main() -> int:
@@ -34,11 +36,21 @@ def main() -> int:
                         help="run live X11 AgentSession loop (DISPLAY + xdotool + xterm)")
     parser.add_argument("--live-x11-http-session", action="store_true",
                         help="run live X11 session driven by fixture HTTP provider")
+    parser.add_argument("--dexter-session", action="store_true",
+                        help="run AgentSession loop via DexterProvider + shipped bridge")
     parser.add_argument("--live-session", action="store_true",
                         help="run live portal AgentSession loop (full sway/portal stack)")
     parser.add_argument("--live-portal-http-session", action="store_true",
                         help="run live portal session driven by fixture HTTP provider")
     args = parser.parse_args()
+    if args.dexter_session:
+        try:
+            report = run_dexter_session_benchmark()
+        except (BackendUnavailable, ProviderError) as exc:
+            print(f"dexter session benchmark unavailable: {exc}")
+            return 2
+        print(format_dexter_session_report(report))
+        return 0 if report["passed"] else 1
     if args.live_x11_http_session:
         try:
             report = run_live_x11_http_session_benchmark()

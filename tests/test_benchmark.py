@@ -108,5 +108,15 @@ class TestBenchmark(unittest.TestCase):
         self.assertIn("PASS x11-http-session-loop", text)
 
 
+    def test_dexter_session_benchmark_runs_bridge(self):
+        from openskydive.benchmark import (
+            format_dexter_session_report, run_dexter_session_benchmark)
+        report = run_dexter_session_benchmark()
+        self.assertTrue(report["passed"], report)
+        text = format_dexter_session_report(report)
+        self.assertIn("dexter-session", text)
+        self.assertIn("PASS dexter-session-loop", text)
+
+
 if __name__ == "__main__":
     unittest.main()

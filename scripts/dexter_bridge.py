@@ -23,7 +23,7 @@ import sys
 
 def simulated(instruction: str) -> dict:
     low = instruction.lower()
-    m = re.search(r"click at (\d+)[ ,](\d+)", low)
+    m = re.search(r"click at (\d+)\s*[, ]\s*(\d+)", low)
     if m:
         x, y = int(m.group(1)), int(m.group(2))
         gestures = [{"gesture": "move", "x": x, "y": y},
