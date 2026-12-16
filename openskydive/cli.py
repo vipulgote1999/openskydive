@@ -82,6 +82,7 @@ def build_session(args):
     notices.append(f"tier: {tier_name} (fps={fps:g})")
     config = SessionConfig(
         fps=fps, cursor_speed=args.cursor_speed,
+        stream_frames=max(1, int(getattr(args, "stream_frames", 8))),
         retain_frames=args.retain_frames,
         output_dir=Path(args.output_dir),
         takeover_pause_timeout=args.takeover_timeout,
@@ -346,6 +347,8 @@ def main(argv=None) -> int:
                    help="speed tier preset for fps/provider timeout (local analogue of Skydive Default/Fastest)")
     p.add_argument("--usage-limit-s", type=float, default=None,
                    help="cumulative session seconds budget across instructions; stops with reason 'usage-limit' when exhausted")
+    p.add_argument("--stream-frames", type=int, default=8,
+                   help="recent frames sent per plan_stream call (1=latest only, default 8; more frames = slower live-model calls)")
     p.add_argument("--cursor-speed", type=float, default=1.0)
     p.add_argument("--model", help="override provider model (OpenAI-compatible)")
     p.add_argument("--base-url", help="override provider base URL")
