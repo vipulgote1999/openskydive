@@ -32,8 +32,38 @@ import urllib.request
 from dataclasses import dataclass
 from typing import Any, Callable, Protocol
 
+from . import logging_utils as _logging_utils
 from .frames import frame_png
 from .redact import redact
+
+
+def _logging_active() -> bool:
+    try:
+        return _logging_utils.get_logging_state() is not None
+    except Exception:
+        return False
+
+
+def _remember_secret(value) -> None:
+    try:
+        if isinstance(value, str) and len(value) >= 8:
+            _logging_utils.remember_secret(value)
+    except Exception:
+        pass
+
+
+def _safe_log_endpoint(url, secret: str = "") -> str:
+    try:
+        text = str(url)
+        text = re.sub(r"(?i)(://)[^/@?#]*@", r"\1[redacted]@", text)
+        if "?" in text:
+            text = text.split("?", 1)[0] + "?[redacted]"
+        if "#" in text:
+            text = text.split("#", 1)[0] + "#[redacted]"
+        extra = (secret,) if isinstance(secret, str) and len(secret) >= 8 else ()
+        return _logging_utils.redact(text, extra)
+    except Exception:
+        return _logging_utils.redact(str(url))
 
 __all__ = [
     "HeuristicVerifier",
@@ -168,6 +198,49 @@ class HeuristicVerifier:
 
         def done(result: VerificationResult) -> VerificationResult:
             result.latency_ms = (time.perf_counter() - start) * 1000.0
+            if _logging_active():
+                try:
+                    event_kinds = None
+                    if result_events is not None:
+                        try:
+                            event_kinds = [_event_kind(e) for e in result_events]
+                        except Exception:
+                            event_kinds = None
+                    state = {
+                        "events_supplied": result_events is not None,
+                        "event_kinds": event_kinds,
+                        "history_tail": [
+                            str(h) for h in list(history or [])[-10:]
+                        ],
+                        "attempts": attempts,
+                        "instruction": instruction,
+                        "has_frame": frame is not None,
+                    }
+                    questions = [{
+                        "kind": "completion",
+                        "instruction": instruction,
+                        "attempts": attempts,
+                    }]
+                    answers = {
+                        "verified": result.verified,
+                        "reason": result.reason,
+                        "confidence": result.confidence,
+                    }
+                    _logging_utils.log_decision(
+                        "verifier.heuristic",
+                        questions=questions,
+                        state=state,
+                        answers=answers,
+                        probability=result.confidence,
+                        reason=result.reason,
+                        duration_ms=result.latency_ms,
+                        backend=self.name,
+                        model=None,
+                        status="ok",
+                        extra={"attempts": attempts},
+                    )
+                except Exception:
+                    pass
             return result
 
         if result_events is not None:
@@ -255,10 +328,16 @@ Transport = Callable[[dict[str, Any]], Any]
 _SYSTEM_PROMPT = (
     "You are a strict task-completion verifier. You receive the user's "
     "instruction, the actions executed so far, and the latest screenshot. "
-    "Decide whether the instruction's requested result is actually visible "
-    "on screen. Use the screenshot as evidence of the outcome; do not trust "
-    "'planner done' alone. If the target or expected result is not visible, "
-    "answer verified false. Reply with ONLY a JSON object of the form "
+    "Decide whether the instruction's requested final result is actually "
+    "achieved and visible on screen. Use the screenshot as evidence of the "
+    "outcome; do not trust 'planner done' alone. Merely opening an app, "
+    "browser, website or URL does not complete a task that asks to search, "
+    "navigate, play or otherwise reach a result: require the final outcome "
+    "(for example, the requested video is actually playing, or the requested "
+    "content/page state is visible). failed actions, blocked/preview events "
+    "and dry-run previews are not evidence that the task completed. If the "
+    "target or expected result is not visible, answer verified false. Reply "
+    "with ONLY a JSON object of the form "
     '{"verified": true or false, "reason": "<one short sentence>", '
     '"confidence": <number from 0.0 to 1.0>}.'
 )
@@ -395,6 +474,7 @@ class OpenAICompatibleVerifier:
         self.timeout = timeout
         self._transport = transport
         self.max_image_width = int(max_image_width) if max_image_width else 0
+        _remember_secret(self.api_key)
 
     @property
     def backend(self) -> str:
@@ -439,9 +519,12 @@ class OpenAICompatibleVerifier:
         }
         executed_recent: list[str] = []
         preview_recent: list[str] = []
+        failed_recent: list[str] = []
         for entry in recent:
             if entry in preview_actions:
                 preview_recent.append(entry)
+            elif _FAILURE_HISTORY_RE.search(entry):
+                failed_recent.append(entry)
             else:
                 executed_recent.append(entry)
 
@@ -450,6 +533,11 @@ class OpenAICompatibleVerifier:
             lines.extend(f"- {entry}" for entry in executed_recent)
         else:
             lines.append("- (none)")
+        if failed_recent:
+            lines.append(
+                "Failed action attempts in history (NOT evidence of completed actions):"
+            )
+            lines.extend(f"- {entry}" for entry in failed_recent)
         if preview_recent:
             lines.append(
                 "Dry-run previewed actions (NOT executed; no desktop input sent):"
@@ -536,29 +624,83 @@ class OpenAICompatibleVerifier:
                 "(set it or choose the heuristic verifier)"
             )
 
+        active = _logging_active()
+        call_id = _logging_utils.new_call_id() if active else None
         start = time.perf_counter()
         payload = self._build_payload(instruction, frame, history, result_events)
+        reply_for_log = None
+        parsed_dict = None
+        error_for_log = None
         try:
-            if self._transport is not None:
-                reply = self._transport(payload)
-            else:
-                reply = self._post(payload)
-        except VerificationError:
-            raise
-        except Exception as exc:
-            message = redact(str(exc), extra=(self.api_key,))
-            raise VerificationError(
-                f"verifier request failed: {type(exc).__name__}: {message}"
-            ) from exc
+            try:
+                if self._transport is not None:
+                    reply = self._transport(payload)
+                else:
+                    reply = self._post(payload)
+            except VerificationError as exc:
+                error_for_log = redact(str(exc), extra=(self.api_key,))
+                raise
+            except Exception as exc:
+                message = redact(str(exc), extra=(self.api_key,))
+                error_for_log = (
+                    f"verifier request failed: {type(exc).__name__}: {message}"
+                )
+                raise VerificationError(
+                    f"verifier request failed: {type(exc).__name__}: {message}"
+                ) from exc
+            reply_for_log = reply
 
-        try:
-            parsed = parse_verifier_reply(reply)
-        except VerificationError as exc:
-            message = redact(str(exc), extra=(self.api_key,))
-            raise VerificationError(message) from exc
-        parsed.backend = self.backend
-        parsed.latency_ms = (time.perf_counter() - start) * 1000.0
-        return parsed
+            try:
+                parsed = parse_verifier_reply(reply)
+            except VerificationError as exc:
+                message = redact(str(exc), extra=(self.api_key,))
+                error_for_log = message
+                raise VerificationError(message) from exc
+            parsed.backend = self.backend
+            parsed.latency_ms = (time.perf_counter() - start) * 1000.0
+            parsed_dict = {
+                "verified": parsed.verified,
+                "reason": parsed.reason,
+                "confidence": parsed.confidence,
+                "backend": parsed.backend,
+                "latency_ms": parsed.latency_ms,
+            }
+            return parsed
+        finally:
+            if active:
+                try:
+                    response_log = {
+                        "reply": reply_for_log,
+                        "verified": (parsed_dict or {}).get("verified"),
+                        "reason": (parsed_dict or {}).get("reason"),
+                        "confidence": (parsed_dict or {}).get("confidence"),
+                        "verdict": parsed_dict,
+                    }
+                    _logging_utils.log_model_call(
+                        "verifier.openai-compatible",
+                        model=self.model,
+                        backend="openai-compatible",
+                        endpoint=_safe_log_endpoint(
+                            self.base_url.rstrip("/")
+                            + "/chat/completions",
+                            self.api_key),
+                        request=payload,
+                        response=response_log,
+                        duration_ms=(time.perf_counter() - start) * 1000.0,
+                        status="error" if error_for_log is not None else "ok",
+                        error=error_for_log,
+                        extra={
+                            "attempts": attempts,
+                            "timeout": self.timeout,
+                            "max_image_width": self.max_image_width,
+                            "transport": ("injected"
+                                          if self._transport is not None
+                                          else "urllib"),
+                        },
+                        call_id=call_id,
+                    )
+                except Exception:
+                    pass
 
 
 # ---------------------------------------------------------------------------

@@ -571,5 +571,57 @@ class TestResolveVerifier(unittest.TestCase):
                 )
 
 
+class TestVerifierFailureAndResultCriteria(unittest.TestCase):
+    def test_heuristic_rejects_failed_marker_in_history(self):
+        v = HeuristicVerifier()
+        r = v.verify(
+            "play a video",
+            history=["open_url url='https://www.youtube.com'",
+                     "FAILED: open_app app='Chrome' — gtk-launch failed"],
+        )
+        self.assertFalse(r.verified)
+        self.assertIn("failure in action history", r.reason)
+        self.assertIn("FAILED", r.reason)
+
+    def test_payload_separates_failed_history_and_requires_actual_result(self):
+        captured = {}
+        def transport(payload):
+            captured["payload"] = payload
+            return {"choices": [{"message": {"content": json.dumps(
+                {"verified": False, "reason": "video not playing",
+                 "confidence": 0.2})}}]}
+
+        verifier = OpenAICompatibleVerifier("k", transport=transport)
+        r = verifier.verify(
+            "Open Chrome, navigate to YouTube and play a video",
+            frame=None,
+            history=[
+                "open_url url='https://www.youtube.com'",
+                "FAILED: open_app app='Chrome' — gtk-launch failed",
+            ],
+            result_events=[
+                {"kind": "action-failed",
+                 "text": "gtk-launch failed",
+                 "action": "open_app app='Chrome'"},
+                {"kind": "planner-done", "text": "done"},
+            ],
+        )
+        self.assertFalse(r.verified)
+        payload = captured["payload"]
+        system = payload["messages"][0]["content"]
+        self.assertIn("Merely opening", system)
+        self.assertIn("video is actually playing", system)
+        self.assertIn("dry-run previews are not evidence", system)
+        text = payload["messages"][1]["content"]
+        executed_part, sep, failed_part = text.partition(
+            "Failed action attempts in history (NOT evidence of completed actions):")
+        self.assertTrue(sep)
+        self.assertIn("open_url url='https://www.youtube.com'", executed_part)
+        self.assertNotIn("FAILED: open_app", executed_part)
+        self.assertIn("FAILED: open_app app='Chrome'", failed_part)
+        self.assertIn("action-failed: gtk-launch failed", failed_part)
+        self.assertIn("Planner reported done", failed_part)
+
+
 if __name__ == "__main__":
     unittest.main()
