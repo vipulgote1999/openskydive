@@ -237,9 +237,15 @@ def _dims_context(frame: Frame, factor: float) -> str | None:
         return None
     sent_w = int(round(frame.width / factor))
     sent_h = int(round(frame.height / factor))
-    return (f"Image shown at {sent_w}x{sent_h} (original frame "
-            f"{frame.width}x{frame.height}); return coordinates in "
-            "the shown image's pixels.")
+    return (f"Image shown at {sent_w}x{sent_h} (downscaled {factor:.3g}x "
+            f"from original frame {frame.width}x{frame.height}); return "
+            "coordinates in the SHOWN image's pixels. If the instruction "
+            "or user gives screen coordinates (e.g. 'click at X,Y'), "
+            f"those are ORIGINAL screen pixels: divide by {factor:.3g} "
+            f"before answering (e.g. original "
+            f"({frame.width // 2},{frame.height // 2}) -> shown "
+            f"({int((frame.width // 2) / factor)},"
+            f"{int((frame.height // 2) / factor)})).")
 
 
 def _done_context(history) -> str | None:
@@ -625,6 +631,16 @@ class DexterProvider:
         self._stream_frames: list[Frame] | None = None
         self._prev_png: bytes | None = None  # in-memory only (200 ms-earlier frame)
 
+    def set_pointer_norm(self, nx: float, ny: float) -> None:
+        """Real cursor position (normalized 0..1) from the session —
+        feeds the observation state sent to Dexter (previously it
+        always saw the initial (0.5, 0.5))."""
+        try:
+            self._cursor_norm = (min(max(float(nx), 0.0), 1.0),
+                                 min(max(float(ny), 0.0), 1.0))
+        except (TypeError, ValueError):
+            pass
+
     def _command_transport(self, instruction: str, png: bytes) -> dict:
         """Bridge to a real Dexter client process (OPENSKYDIVE_DEXTER_CMD):
         JSON {instruction, frame_png_b64, prev_frame_png_b64} on stdin,
@@ -990,7 +1006,9 @@ class HybridProvider:
         self.errors: list[str] = []
 
     def _route(self, instruction):
-        if self.llm is not None and _LLM_RE.search(instruction or ""):
+        text = instruction or ""
+        if self.llm is not None and (_LLM_RE.search(text)
+                                     or _COORD_INSTRUCTION_RE.search(text)):
             return self.llm, self.realtime
         if self.realtime is not None:
             return self.realtime, self.llm
@@ -1052,6 +1070,12 @@ class HybridProvider:
 
 _POINTER_KINDS = {"move", "click", "double_click", "right_click",
                   "drag", "scroll"}
+
+# User-spoken literal screen coordinates ("click at 960,540"): those
+# pointer steps must keep the planner's scaled coordinates instead of
+# being handed to Dexter (which ignores literal coordinates and
+# grounds semantically, often to a different location).
+_COORD_INSTRUCTION_RE = re.compile(r"\b\d{1,4}\s*,\s*\d{1,4}\b")
 
 
 def _pointer_instruction(step: Action, instruction: str) -> str:
@@ -1129,7 +1153,11 @@ class PlannedHybridProvider:
         step = self._plan.popleft()
         if not self._plan:
             self._exhausted = True
-        if step.kind in _POINTER_KINDS and self.realtime is not None:
+        explicit_coords = (
+            "x" in step.args and "y" in step.args
+            and bool(_COORD_INSTRUCTION_RE.search(instruction or "")))
+        if (step.kind in _POINTER_KINDS and self.realtime is not None
+                and not explicit_coords):
             try:
                 grounded = self._delegate(
                     self.realtime, _pointer_instruction(step, instruction),
@@ -1138,17 +1166,18 @@ class PlannedHybridProvider:
                 self.errors.append(f"dexter grounding failed: {exc}")
                 return [step]  # planned coordinates as fallback
             if grounded:
-                self._dexter_pending.extend(grounded[1:])
                 # Live bug: Dexter sometimes grounds a planned click
                 # to a motion-only chunk (move, no press). Without
                 # the planned click the session just moves and stops
-                # ("Done" with nothing happening). Queue the planned
-                # click as a coordinates fallback after the motion.
+                # ("Done" with nothing happening). The planned click
+                # has the correct rescaled coordinates, so use it
+                # directly and skip the stray motion.
                 press_kinds = {"click", "double_click", "right_click"}
                 if (step.kind in press_kinds
                         and not any(a.kind in press_kinds
                                     for a in grounded)):
-                    self._dexter_pending.append(step)
+                    return [step]
+                self._dexter_pending.extend(grounded[1:])
                 return [grounded[0]]
         return [step]
 
