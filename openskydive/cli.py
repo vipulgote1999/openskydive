@@ -126,11 +126,18 @@ def _run_instruction(session, instruction: str, mode: str, global_esc: bool = Tr
     started = False
     grabber = start_global_watcher(session) if global_esc else None
     toggler = start_toggle_watcher(session) if toggle_shortcut else None
+    # Lines typed while the task runs steer it between steps (F3);
+    # unclaimed leftovers remain queued for the REPL afterwards.
+    prev_inbox = getattr(session, "steer_inbox", None)
+    if inbox is not None:
+        session.steer_inbox = inbox
     try:
         if sys.stdin.isatty():
             started = watcher.start_watching()
         return session.run_instruction(instruction, input_mode=mode)
     finally:
+        if inbox is not None:
+            session.steer_inbox = prev_inbox
         if started:
             watcher.stop_watching()
         if grabber is not None:
@@ -246,7 +253,8 @@ def run_demo(args) -> int:
 
 def run_repl(args, session, speech_input) -> int:
     print("OpenSkydive REPL. Type an instruction, or: /voice /stop /resume "
-          "/speed <0.1-10> /demo /quit (Esc Esc also stops).")
+          "/speed <0.1-10> /demo /quit (Esc Esc also stops; lines typed "
+          "while a task runs steer it mid-task).")
     inbox: queue.Queue = queue.Queue()
     repl_results = []
     while True:
