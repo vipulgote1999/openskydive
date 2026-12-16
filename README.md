@@ -62,7 +62,7 @@ X11 → synthetic and tells you which it chose.
 | provider `openai-compatible` | Any OpenAI-compatible `/chat/completions` endpoint, your key in `OPENAI_API_KEY` |
 | provider `realtime-audio` | Experimental realtime-audio adapter (audio chunks → function-call actions; needs `websockets` + API key + `OPENSKYDIVE_REALTIME_URL`, fake-transport proven incl. audio session steps, chunk-source streaming + `--voice-audio-stream` CLI) |
 | provider `fallback` | Tries configured real backends in order (OpenAI-compatible/Dexter), then mock — a failing backend never kills the step |
-| provider `dexter` | Steelman Labs **Dexter-1 0.8B** (Apache-2.0) VLA manipulator server — see [`docs/DEXTER.md`](docs/DEXTER.md); weights (4.4 GB) are never bundled, needs a GPU-class server + `websockets` |
+| provider `dexter` | Steelman Labs **Dexter-1 0.8B** (Apache-2.0) VLA manipulator server, spoken via its real binary `vla_protocol` — see [`docs/DEXTER.md`](docs/DEXTER.md); weights (4.4 GB) are never bundled, serve them with the upstream server (`pip install openskydive[dexter]` for the client deps) |
 
 Voice: set `OPENSKYDIVE_STT_CMD` to your speech-to-text command
 (e.g. whisper.cpp) and use `--voice` or `/voice` (or `--voice-stream` with
