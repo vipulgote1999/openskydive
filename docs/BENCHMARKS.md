@@ -922,3 +922,28 @@ emitted send_message at all (the guard was never exercised live).
 Per-call latency is seconds-scale and frame count (1 vs 8) shows no
 reliable effect at n=1. This is a live-model measurement, not an
 OSWorld score.
+
+## Live Dexter session run — real X11 frames (recorded 2026-12-16)
+
+Dexter-1-0.8B via the real binary vla_protocol (server on
+127.0.0.1:18765, RTX 3050, torch fallback ~300 ms/call server-side),
+OpenSkydive DexterProvider through AgentSession, visible TkOverlay,
+synthetic input (records only). Independently re-verified this turn:
+handshake probe reports model=dexter-1-0.8b; single-shot plan on a
+real 1920x1080 frame "Click the center of the screen" -> click
+957,541 in 0.67 s.
+
+```
+click-coords @dexter: kinds=[move x8, click x17] first clicks near (951,437) drifting to (590,550), stopped=null (max_steps 25), elapsed=18.3s, functional(any click)=true
+center-click @dexter:  kinds=[click x25] drifting (958,540)->(929,540), stopped=null, elapsed=18.0s, functional(within 120px of center)=true
+type-only @dexter:     kinds=[click x25] (gesture model cannot type), stopped=null, elapsed=18.4s, functional=false
+```
+
+Findings: per-call latency ~0.65-0.7 s (vs deepseek seconds-scale);
+single-shot grounding is accurate (center click within 3 px). In
+closed loop under synthetic input the screen never changes, so the
+model keeps predicting similar clicks with small drift until
+max_steps — by design the repeat-limit backstop exists for this.
+type/open_app/annotate are outside Dexter's gesture vocabulary.
+Dexter fits the fast single-step grounding role; deepseek-style
+multi-step instruction planning remains the chat provider's job.
