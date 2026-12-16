@@ -548,6 +548,45 @@ def run_live_x11_http_session_benchmark() -> dict:
             server.kill()
 
 
+def run_fallback_session_benchmark() -> dict:
+    """Full AgentSession loop through FallbackProvider whose primary
+    HTTP provider always fails (mock last-resort executes)."""
+    from .providers import (FallbackProvider, MockProvider,
+                            OpenAICompatibleProvider, ProviderError)
+
+    def boom(payload):
+        raise ProviderError("fixture provider down")
+
+    provider = FallbackProvider([
+        OpenAICompatibleProvider("k", transport=boom), MockProvider()])
+    backend = SyntheticInputBackend()
+    session = AgentSession(
+        SyntheticFrameSource(320, 200), backend, provider,
+        guard=SafetyGuard(), overlay=HeadlessOverlay(),
+        config=SessionConfig(fps=50, frame_wait_timeout=0.05, max_steps=3))
+    t0 = time.perf_counter()
+    result = session.run_instruction("click at 100, 80")
+    elapsed = time.perf_counter() - t0
+    ok = any(a.kind == "click" for a in backend.executed)
+    return {"mode": "fallback-session",
+            "passed": bool(ok and result.executed),
+            "elapsed_s": round(elapsed, 3),
+            "step_median_ms": _step_median_ms(result),
+            "frames_consumed": result.frames_consumed,
+            "executed": result.executed}
+
+
+def format_fallback_session_report(report: dict) -> str:
+    verdict = "PASS" if report["passed"] else "FAIL"
+    return "\n".join([
+        f"OpenSkydive fallback-session benchmark ({report['mode']})",
+        f"{verdict} fallback-session-loop: elapsed={report['elapsed_s']}s "
+        f"step_median={report['step_median_ms']}ms "
+        f"frames={report['frames_consumed']} executed={report['executed']}",
+        f"ALL PASS: {report['passed']}",
+    ])
+
+
 def run_realtime_session_benchmark() -> dict:
     """Audio-step session through RealtimeAudioProvider with an
     in-process fake transport (function-call click response)."""

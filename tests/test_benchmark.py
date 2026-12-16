@@ -128,5 +128,15 @@ class TestBenchmark(unittest.TestCase):
         self.assertIn("PASS realtime-session-loop", text)
 
 
+    def test_fallback_session_benchmark_runs(self):
+        from openskydive.benchmark import (
+            format_fallback_session_report, run_fallback_session_benchmark)
+        report = run_fallback_session_benchmark()
+        self.assertTrue(report["passed"], report)
+        text = format_fallback_session_report(report)
+        self.assertIn("fallback-session", text)
+        self.assertIn("PASS fallback-session-loop", text)
+
+
 if __name__ == "__main__":
     unittest.main()
