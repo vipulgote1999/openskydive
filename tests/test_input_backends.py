@@ -137,6 +137,38 @@ class TestX11DragIncremental(unittest.TestCase):
             self.assertGreaterEqual(lines.count("mousemove"), 7)
             self.assertLess(lines.index("mousedown"), lines.index("mouseup"))
 
+    def test_drag_alt_opt_in_wraps_with_alt_key(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            record = os.path.join(d, "record.txt")
+            bin_dir = os.path.join(d, "bin")
+            os.makedirs(bin_dir)
+            script = os.path.join(bin_dir, "xdotool")
+            with open(script, "w") as fh:
+                fh.write("#!/bin/sh\n"
+                         f"printf '%s\n' \"$@\" >> {record}\n")
+            os.chmod(script, 0o755)
+            saved = (os.environ.get("PATH"), os.environ.get("DISPLAY"),
+                     os.environ.get("OPENSKYDIVE_X11_DRAG_ALT"))
+            os.environ["PATH"] = bin_dir + os.pathsep + (saved[0] or "")
+            os.environ["DISPLAY"] = ":99"
+            os.environ["OPENSKYDIVE_X11_DRAG_ALT"] = "1"
+            try:
+                from openskydive.input_backends import X11InputBackend
+                X11InputBackend().drag(100, 100, 220, 180)
+            finally:
+                for key, val in zip(
+                        ("PATH", "DISPLAY", "OPENSKYDIVE_X11_DRAG_ALT"),
+                        saved):
+                    if val is None:
+                        os.environ.pop(key, None)
+                    else:
+                        os.environ[key] = val
+            lines = open(record).read().splitlines()
+            self.assertIn("alt", lines)
+            self.assertLess(lines.index("keydown"), lines.index("mousedown"))
+            self.assertLess(lines.index("mouseup"), lines.index("keyup"))
+
 
 class TestSwayDragFallback(unittest.TestCase):
     def test_sway_ipc_drag_moves_container_by_delta(self):
