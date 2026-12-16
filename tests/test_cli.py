@@ -48,6 +48,13 @@ class TestCli(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertIn("executed click", out)
 
+    def test_stream_frames_flag_accepted(self):
+        code, out, _ = run(["--display-backend", "synthetic", "--backend", "mock",
+                            "--stream-frames", "3",
+                            "--instruction", "click at 42,77"])
+        self.assertEqual(code, 0)
+        self.assertIn("executed click", out)
+
     def test_demo_exit_zero(self):
         code, out, _ = run(["--demo"])
         self.assertEqual(code, 0)
