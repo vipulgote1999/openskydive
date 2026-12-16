@@ -58,6 +58,7 @@ class SessionConfig:
     usage_limit_s: float | None = None  # cumulative session budget (F13 local analogue)
     max_steers: int = 10             # mid-task steering segments per instruction (F3)
     interruptible_plans: bool = True  # run plans on the chunked-join thread so steers can abandon them (F3)
+    max_identical_repeats: int = 3   # stop after N identical consecutive executions (loop backstop); <=0 disables
     provider_timeout_s: float | None = None  # per-plan-call hang budget
     stream_frames: int = 8               # recent frames sent to plan_stream providers (F1)
     first_frame_timeout: float = 2.0     # initial frame wait (slow sources: portal)
@@ -483,6 +484,8 @@ class AgentSession:
             self._event(result, "perceived",
                         f"frame seq={current.seq} source={current.source}")
             steps = 0
+            last_desc: str | None = None
+            repeat_count = 0
             while steps < self.config.max_steps:
                 if self._stop.is_set():
                     result.stopped_by = "stop"
@@ -516,6 +519,8 @@ class AgentSession:
                         seen.append(f"user: {nxt}")
                         self._event(result, "steer", nxt)
                         steps = 0
+                        last_desc = None
+                        repeat_count = 0
                 if self._takeover_detected():
                     abort = self._wait_out_takeover(result)
                     if abort:
@@ -544,6 +549,7 @@ class AgentSession:
                     break
                 action = actions[0]  # one step, then re-perceive
                 preempted = False
+                repeat_hit = False
                 try:
                     self.guard.authorize(action)
                 except ActionBlocked as exc:
@@ -585,6 +591,17 @@ class AgentSession:
                     result.executed.append(action.describe())
                     self.history.append(action.describe())
                     seen.append(action.describe())
+                    # Repeat backstop: identical consecutive executions
+                    # (a looping live model) stop deterministically
+                    # instead of burning steps until max_steps/deadline.
+                    if action.describe() == last_desc:
+                        repeat_count += 1
+                    else:
+                        last_desc = action.describe()
+                        repeat_count = 1
+                    if (self.config.max_identical_repeats > 0
+                            and repeat_count >= self.config.max_identical_repeats):
+                        repeat_hit = True
                     if self.config.announce_actions and action.kind != "speak":
                         self._speak(result, action.describe())
                 pump = getattr(self.overlay, "pump", None)
@@ -594,6 +611,12 @@ class AgentSession:
                     except Exception:
                         pass
                 steps += 1
+                if repeat_hit:
+                    result.stopped_by = "repeat-limit"
+                    self._event(result, "repeat-limit",
+                                f"stopped after {repeat_count} identical "
+                                f"consecutive actions: {last_desc}")
+                    break
                 if steps >= self.config.max_steps:
                     self._event(result, "max-steps", f"stopped after {steps} steps")
                     break
