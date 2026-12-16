@@ -201,14 +201,26 @@ class OpenSkydivePanelPlugin(GObject.Object, Xed.WindowActivatable):
         # live sidebar width. The dconf key alone only applies to
         # NEW windows (live-verified: writing it mid-run did not
         # move the existing paned), so set the paned position too.
+        # Walk the full ancestor chain (the paned can sit deeper
+        # than a dozen levels), preferring a HORIZONTAL paned.
         w = self.window.get_side_panel()
-        for _ in range(12):
+        chain = []
+        found = None
+        for _ in range(40):
             if w is None:
-                return None
-            if isinstance(w, Gtk.Paned):
-                return w
+                break
+            chain.append(type(w).__name__)
+            if isinstance(w, Gtk.Paned) and found is None:
+                try:
+                    if w.get_orientation() == Gtk.Orientation.HORIZONTAL:
+                        found = w
+                except Exception:
+                    found = w
             w = w.get_parent()
-        return None
+        if found is None and not getattr(self, "_paned_logged", False):
+            self._paned_logged = True
+            self._log(f"no horizontal paned found; chain={chain}")
+        return found
 
     def _widen_sidebar(self):
         self._prev_sidebar = self._dconf("read", self._SIDEBAR_KEY)
