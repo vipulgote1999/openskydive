@@ -145,6 +145,26 @@ class TestLiveTkOverlayTransparency(unittest.TestCase):
                 region_same(before, created, 0, w, 0, h - 120),
                 "overlay window covers desktop pixels outside drawings")
 
+            # Per-glyph caption shaping: glyphs visible, but the
+            # inter-word space column stays transparent (desktop
+            # pixels identical) — whole-string bbox shaping would
+            # paint the canvas background across the entire band.
+            ov.show_text("WWWW WWWW")
+            ov.pump()
+            time.sleep(0.5)
+            ov.pump()
+            captioned = src.grab(15)
+            band_changed = any(
+                px(before, x, y) != px(captioned, x, y)
+                for x in range(12, 220) for y in range(26, 40))
+            self.assertTrue(band_changed, "caption glyphs not visible")
+            gap_columns = [
+                x for x in range(12, 220)
+                if all(px(before, x, y) == px(captioned, x, y)
+                       for y in range(26, 40))]
+            self.assertTrue(gap_columns,
+                            "no transparent inter-word gap column in caption")
+
             ov.annotate(200, 200, 30, "here")
             ov.pump()
             time.sleep(0.5)
