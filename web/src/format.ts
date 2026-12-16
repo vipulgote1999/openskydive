@@ -68,6 +68,45 @@ export function formatClock(tsSeconds: number): string {
   return d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
 }
 
+function eventFlag(ev: SessionEvent, keys: string[]): boolean | null {
+  const args = ev.args;
+  if (!args || typeof args !== "object") return null;
+  for (const key of keys) {
+    if (!(key in args)) continue;
+    const value = args[key];
+    if (typeof value === "boolean") return value;
+    if (typeof value === "number") return value !== 0;
+    if (typeof value === "string") {
+      const normalized = value.trim().toLowerCase();
+      if (["true", "yes", "ok", "okay", "1", "pass", "passed", "success", "verified"].includes(normalized)) {
+        return true;
+      }
+      if (["false", "no", "0", "fail", "failed", "error", "unverified"].includes(normalized)) {
+        return false;
+      }
+    }
+  }
+  return null;
+}
+
+function verificationStatus(ev: SessionEvent): boolean | null {
+  const flag = eventFlag(ev, ["verified", "ok", "success", "passed"]);
+  if (flag !== null) return flag;
+  const text = (ev.text || "").trim();
+  if (!text) return null;
+  // Session verify events lead with an explicit status:
+  //   "attempt N: verified (...) — <reason>"
+  //   "attempt N: not verified (...) — <reason>"
+  // Parse only that prefix; the reason may contain "error", "failed", "no", etc.
+  const attempt = /^\s*attempt\s+\d+\s*:\s*(not\s+verified|verified)\b/i.exec(
+    text,
+  );
+  if (attempt) return !/^not\b/i.test(attempt[1]);
+  const leading = /^\s*(not\s+verified|verified)\b/i.exec(text);
+  if (leading) return !/^not\b/i.test(leading[1]);
+  return null;
+}
+
 export function presentEvent(ev: SessionEvent): EventPresentation {
   const parsed = parseAction(ev.action);
   switch (ev.kind) {
@@ -89,13 +128,21 @@ export function presentEvent(ev: SessionEvent): EventPresentation {
         tone: "warn",
         glyph: "shield",
       };
-    case "denied-risky":
+    case "denied-risky": {
+      const text = (ev.text || "").trim();
+      const lower = text.toLowerCase();
+      const timedOut = /\btimed?\s*out\b|\btimeout\b|auto[- ]?den/.test(lower);
+      const awaiting =
+        !timedOut &&
+        /\b(needs?|requires?|awaiting|pending|waiting\s+for)\b.*\bapproval\b/.test(lower) &&
+        !/\b(not\s+confirmed|denied|deny|refus|declin|reject)\b/.test(lower);
       return {
-        label: "Needs your approval",
-        detail: ev.action || ev.text,
+        label: timedOut ? "Approval timed out" : awaiting ? "Needs approval" : "Action denied",
+        detail: ev.action || text || "Risky action was not run.",
         tone: "warn",
         glyph: "shield",
       };
+    }
     case "action-failed":
       return {
         label: "Action failed",
@@ -122,9 +169,48 @@ export function presentEvent(ev: SessionEvent): EventPresentation {
     case "speak":
       return {
         label: "Spoke",
-        detail: ev.action.replace(/^speak\s*/, "").replace(/^text=/, "") || ev.text,
+        detail: (ev.action || "").replace(/^speak\s*/, "").replace(/^text=/, "") || ev.text,
         tone: "info",
         glyph: "volume",
+      };
+    case "verify":
+    case "verification": {
+      const verified = verificationStatus(ev);
+      if (verified === null) {
+        return {
+          label: "Verification update",
+          detail: ev.text || "Verification status update.",
+          tone: "info",
+          glyph: "sparkle",
+        };
+      }
+      return verified
+        ? {
+            label: "Task verified",
+            detail: ev.text || "Result confirmed from the screen.",
+            tone: "done",
+            glyph: "check",
+          }
+        : {
+            label: "Not verified",
+            detail: ev.text || "The result could not be confirmed.",
+            tone: "warn",
+            glyph: "alert",
+          };
+    }
+    case "verify-error":
+      return {
+        label: "Verifier error",
+        detail: ev.text || "The verifier could not check the result.",
+        tone: "warn",
+        glyph: "alert",
+      };
+    case "unverified":
+      return {
+        label: "Not verified",
+        detail: ev.text || "The result could not be confirmed.",
+        tone: "warn",
+        glyph: "alert",
       };
     case "planner-done":
       return { label: "Plan complete", detail: "No further actions needed.", tone: "done", glyph: "check" };
