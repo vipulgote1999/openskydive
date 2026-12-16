@@ -160,6 +160,16 @@ class TestRealtimeAudioProvider(unittest.TestCase):
                          [("click", {"x": 7, "y": 8})])
         self.assertEqual(sent[0]["type"], "conversation.item.create")
 
+    def test_timeout_from_env(self):
+        import os
+        from openskydive.providers import RealtimeAudioProvider
+        with patch.dict(os.environ, {"OPENSKYDIVE_PROVIDER_TIMEOUT": "7.5"}):
+            self.assertEqual(
+                RealtimeAudioProvider(transport=lambda e: []).timeout, 7.5)
+        with patch.dict(os.environ, {"OPENSKYDIVE_PROVIDER_TIMEOUT": "bogus"}):
+            self.assertEqual(
+                RealtimeAudioProvider(transport=lambda e: []).timeout, 30.0)
+
     def test_plan_from_audio_sends_chunks_and_skips_bad_args(self):
         sent = []
 

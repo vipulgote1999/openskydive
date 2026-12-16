@@ -345,6 +345,10 @@ class RealtimeAudioProvider:
     def __init__(self, transport=None, url: str | None = None):
         self.transport = transport
         self.url = url or os.environ.get("OPENSKYDIVE_REALTIME_URL", "")
+        try:
+            self.timeout = float(os.environ.get("OPENSKYDIVE_PROVIDER_TIMEOUT", "30"))
+        except ValueError:
+            self.timeout = 30.0
 
     def _ws_transport(self, events: list[dict]) -> list[dict]:
         try:
@@ -363,12 +367,12 @@ class RealtimeAudioProvider:
         async def _call():
             out = []
             with ws_client.connect(
-                    self.url, timeout=10,
+                    self.url, timeout=self.timeout,
                     additional_headers={"Authorization": f"Bearer {key}"}) as ws:
                 for ev in events:
                     ws.send(json.dumps(ev))
                 while True:
-                    data = json.loads(ws.recv(timeout=30))
+                    data = json.loads(ws.recv(timeout=self.timeout))
                     out.append(data)
                     if data.get("type") == "response.done":
                         break
