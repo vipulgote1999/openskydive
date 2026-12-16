@@ -267,6 +267,12 @@ class TestParseSpeed(unittest.TestCase):
             with self.assertRaises(ValueError):
                 parse_speed(bad)
 
+    def test_parse_speed_rejects_non_finite_values(self):
+        for bad in ("nan", "NaN", "inf", "-inf", "Infinity",
+                    float("nan"), float("inf"), float("-inf")):
+            with self.assertRaises(ValueError, msg=repr(bad)):
+                parse_speed(bad)
+
 
 class TestGuiController(unittest.TestCase):
     def test_submit_runs_instruction_and_clears_running(self):
