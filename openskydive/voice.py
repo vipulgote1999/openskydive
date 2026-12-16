@@ -91,17 +91,24 @@ class CommandSpeechInput:
 
 class MicSpeechInput:
     """Record with an external recorder, transcribe with an external STT
-    command, delete the audio immediately (F12: never retained).
+    command (or a callable backend such as :func:`hex_stt.transcribe`),
+    then delete the audio (success, failure, or timeout; F12: never
+    retained).
 
     recorder argv template uses ``{out}`` for the temp WAV path;
     stt argv template uses ``{audio}`` (appended if no placeholder).
-    Default recorder: ``arecord`` when present, else OPENSKYDIVE_RECORD_CMD.
+    Recorder precedence: ``OPENSKYDIVE_RECORD_CMD`` when set, else
+    ``arecord`` when present.
     """
 
     name = "mic-stt"
 
-    def __init__(self, recorder_argv: list[str], stt_argv: list[str]):
-        self.recorder_argv, self.stt_argv = recorder_argv, stt_argv
+    def __init__(self, recorder_argv: list[str],
+                 stt_argv: list[str] | None = None, *,
+                 transcriber=None):
+        self.recorder_argv = recorder_argv
+        self.stt_argv = stt_argv or []
+        self._transcriber = transcriber
         self.last_audio_path: str | None = None
 
     def transcribe(self) -> str | None:
@@ -114,11 +121,15 @@ class MicSpeechInput:
             r = subprocess.run(rec, capture_output=True, timeout=30)
             if r.returncode != 0 or not os.path.exists(path) or os.path.getsize(path) == 0:
                 return None
-            stt = [a.replace("{audio}", path) for a in self.stt_argv]
-            if not any("{audio}" in a for a in self.stt_argv):
-                stt = stt + [path]
-            r = subprocess.run(stt, capture_output=True, text=True, timeout=60)
-            text = (r.stdout or "").strip()
+            if self._transcriber is not None:
+                text = self._transcriber(path)
+            else:
+                stt = [a.replace("{audio}", path) for a in self.stt_argv]
+                if not any("{audio}" in a for a in self.stt_argv):
+                    stt = stt + [path]
+                r = subprocess.run(stt, capture_output=True, text=True, timeout=60)
+                text = r.stdout or ""
+            text = (text or "").strip()
             return text or None
         except Exception:
             return None
@@ -129,35 +140,79 @@ class MicSpeechInput:
                 pass
 
 
+def _resolve_recorder(rec_raw: str | None) -> tuple[list[str], str | None]:
+    """Return ``(recorder_argv, warning)`` for the configured recorder.
+
+    An explicit ``OPENSKYDIVE_RECORD_CMD`` is preferred when set. If it is
+    malformed or parses to an empty argv, fall back to ``arecord`` when
+    available with a warning, otherwise return a clear invalid-command
+    warning instead of silently disabling recording.
+    """
+    if rec_raw:
+        rec_cmd = rec_raw.strip()
+        argv: list[str] = []
+        if rec_cmd:
+            try:
+                argv = shlex.split(rec_cmd)
+            except ValueError:
+                argv = []
+        if argv and argv[0].strip():
+            return argv, None
+        if shutil.which("arecord"):
+            return (["arecord", "-f", "cd", "-t", "wav", "{out}"],
+                    "invalid OPENSKYDIVE_RECORD_CMD; falling back to arecord")
+        return [], (
+            "invalid OPENSKYDIVE_RECORD_CMD (provide a valid command with "
+            "an {out} placeholder, or install arecord)")
+    if shutil.which("arecord"):
+        return ["arecord", "-f", "cd", "-t", "wav", "{out}"], None
+    return [], None
+
+
 def resolve_speech_input():
+    unavailable_note = ("speech input unavailable (set OPENSKYDIVE_STT_CMD "
+                      "to your STT command, e.g. whisper-cli); text input still works")
     cmd = os.environ.get("OPENSKYDIVE_STT_CMD", "").strip()
+    rec_raw = os.environ.get("OPENSKYDIVE_RECORD_CMD")
+    if rec_raw == "":
+        rec_raw = None
     if cmd:
         try:
             argv = shlex.split(cmd)
         except ValueError:
             argv = []
         if argv:
-            rec_cmd = os.environ.get("OPENSKYDIVE_RECORD_CMD", "").strip()
-            if "{audio}" in cmd or rec_cmd:
-                if rec_cmd:
-                    try:
-                        rec_argv = shlex.split(rec_cmd)
-                    except ValueError:
-                        rec_argv = []
-                elif shutil.which("arecord"):
-                    rec_argv = ["arecord", "-f", "cd", "-t", "wav", "{out}"]
-                else:
-                    rec_argv = []
+            if "{audio}" in cmd or rec_raw:
+                rec_argv, rec_warning = _resolve_recorder(rec_raw)
                 if rec_argv:
-                    return MicSpeechInput(rec_argv, argv), (
-                        f"mic speech input (recorder {rec_argv[0]}, STT {argv[0]}); "
-                        "audio deleted after transcription")
+                    notice = (
+                        f"mic speech input (recorder {rec_argv[0]}, "
+                        f"STT {argv[0]}); audio deleted after transcription")
+                    if rec_warning:
+                        notice += f"; warning: {rec_warning}"
+                    return MicSpeechInput(rec_argv, argv), notice
+                if rec_warning:
+                    return NullSpeechInput(), (
+                        f"speech input unavailable: {rec_warning}")
                 return NullSpeechInput(), (
                     "speech input needs a recorder: install arecord or set "
                     "OPENSKYDIVE_RECORD_CMD (with {out} placeholder)")
             return CommandSpeechInput(argv), f"speech input via OPENSKYDIVE_STT_CMD ({argv[0]})"
-    return NullSpeechInput(), ("speech input unavailable (set OPENSKYDIVE_STT_CMD "
-                               "to your STT command, e.g. whisper-cli); text input still works")
+        return NullSpeechInput(), unavailable_note
+    # No explicit STT command: auto-select the local Hex backend when
+    # available (parakeet selected in Hex) and a recorder exists.
+    from . import hex_stt
+    rec_argv, rec_warning = _resolve_recorder(rec_raw)
+    if hex_stt.is_available() and rec_argv:
+        notice = (
+            f"mic speech input (recorder {rec_argv[0]}, "
+            f"STT {hex_stt.backend_label()}); audio deleted after transcription")
+        if rec_warning:
+            notice += f"; warning: {rec_warning}"
+        return MicSpeechInput(rec_argv, transcriber=hex_stt.transcribe), notice
+    if rec_warning:
+        return NullSpeechInput(), f"speech input unavailable: {rec_warning}"
+    return NullSpeechInput(), unavailable_note
 
 
 _ACTIONABLE_RE = re.compile(
