@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import queue
 import sys
@@ -22,6 +23,7 @@ from .overlay import resolve_overlay
 from .globalkey import start_global_watcher, start_listen_watcher, start_toggle_watcher
 from .keywatch import KeyWatcher
 from .providers import ProviderError, resolve_provider
+from .redact import redact
 from .safety import (
     SafetyGuard, allowing_confirmer, denying_confirmer, interactive_confirmer,
 )
@@ -57,13 +59,34 @@ def build_session(args):
     notices.append(f"input: {note}")
     provider, note = resolve_provider(args.backend)
     notices.append(f"provider: {note}")
-    decider_spec = (getattr(args, "decider", None)
-                    or os.environ.get("OPENSKYDIVE_DECIDER", "off")).strip()
+    decider_raw = getattr(args, "decider", None)
+    if decider_raw is None:
+        decider_raw = os.environ.get("OPENSKYDIVE_DECIDER", "off")
+    decider_spec = decider_raw.strip()
+    if decider_spec == "":
+        raise ValueError("decider spec must not be empty (use 'off' to disable)")
     decider = None
-    if decider_spec and decider_spec.lower() != "off":
+    if decider_spec.lower() != "off":
         from .decide import resolve_decider
         decider = resolve_decider(decider_spec)
-        notices.append(f"decider: {getattr(decider, 'name', decider_spec)}")
+        notices.append(
+            f"decider: {getattr(decider, 'backend', None) or getattr(decider, 'name', decider_spec)}")
+    verify_raw = getattr(args, "verify", None)
+    if verify_raw is None:
+        verify_raw = os.environ.get("OPENSKYDIVE_VERIFIER", "off")
+    verify_spec = verify_raw.strip()
+    if verify_spec == "":
+        raise ValueError("verifier spec must not be empty (use 'off' to disable)")
+    verifier = None
+    if verify_spec.lower() != "off":
+        from .verify import resolve_verifier
+        verifier = resolve_verifier(verify_spec)
+        if verifier is not None:
+            notices.append(
+                f"verifier: {getattr(verifier, 'backend', None) or getattr(verifier, 'name', verify_spec)}")
+    max_re_raw = getattr(args, "max_re_verifications", 2)
+    max_re_verifications = (2 if max_re_raw is None
+                            else max(0, int(max_re_raw)))
     if getattr(args, "model", None) and hasattr(provider, "model"):
         provider.model = args.model
     if getattr(args, "base_url", None) and hasattr(provider, "base_url"):
@@ -107,6 +130,8 @@ def build_session(args):
         mode=getattr(args, "mode", "drive") or "drive",
         instant_commands=getattr(args, "instant_commands", True),
         decider=decider,
+        verifier=verifier,
+        max_re_verifications=max_re_verifications,
         confirm_via_ui=bool(
             getattr(args, "gui", False)
             and getattr(args, "gui_backend", "web") == "web"
@@ -228,24 +253,81 @@ def _set_listening(session, level) -> None:
         setter(level)
 
 
-def _addressed_to_agent(session, text: str) -> bool:
-    """Optional fast decision check for voice transcripts. Returns True
-    when no decider is configured (legacy behavior) or the probability is
-    >= 0.5; failures fail open so a flaky decider never swallows a request."""
+def _valid_probability(value) -> bool:
+    return (
+        not isinstance(value, bool)
+        and isinstance(value, (int, float))
+        and math.isfinite(float(value))
+        and 0.0 <= float(value) <= 1.0
+    )
+
+
+def _addressed_to_agent(session, text: str, cache: dict | None = None) -> bool:
+    """Optional fast decision check for voice transcripts.
+
+    Asks the configured decider for both ``addressed_to_agent`` and
+    ``intent_complete`` in one call.  Returns True when no decider is
+    configured (legacy behavior) or both probabilities are valid and
+    >= 0.5; a valid low probability blocks the partial.  Missing, malformed
+    or out-of-range answers and decider exceptions fail open so a flaky
+    decider never swallows a request, and failures are never cached.
+
+    When ``cache`` is provided, a successful complete verdict is memoized
+    under the exact ``text`` key so repeated identical partials do not
+    re-call the decider within an utterance.
+    """
+    if cache is not None and text in cache:
+        return bool(cache[text])
     decider = getattr(getattr(session, "config", None), "decider", None)
     if decider is None or not text:
         return True
     try:
         import asyncio
-        from .decide import addressed_to_agent
-        answer = asyncio.run(decider.decide(
-            [addressed_to_agent()], text=text,
+        from .decide import addressed_to_agent, intent_complete
+        answers = asyncio.run(decider.decide(
+            [addressed_to_agent(), intent_complete()], text=text,
             state={"mode": getattr(session.config, "mode", "drive")}))
-        if not answer:
+        if isinstance(answers, (str, bytes, bytearray)) or answers is None:
+            normalized = []
+        elif isinstance(answers, list):
+            normalized = answers
+        else:
+            try:
+                normalized = list(answers)
+            except TypeError:
+                normalized = []
+        values = {}
+        duplicates = []
+        for answer in normalized:
+            name = getattr(answer, "name", None)
+            if name in ("addressed_to_agent", "intent_complete"):
+                if name in values:
+                    if name not in duplicates:
+                        duplicates.append(name)
+                else:
+                    values[name] = getattr(answer, "probability", None)
+        problems = []
+        for name in ("addressed_to_agent", "intent_complete"):
+            if name in duplicates:
+                problems.append(f"duplicate answer for {name!r}")
+            elif name not in values:
+                problems.append(f"missing answer for {name!r}")
+            elif not _valid_probability(values[name]):
+                problems.append(f"invalid probability for {name!r}")
+        if problems:
+            detail = redact("; ".join(problems))
+            print(f"openskydive: decider check failed ({detail}); "
+                  "allowing voice request", file=sys.stderr)
             return True
-        p = answer[0].probability
-        return p is None or float(p) >= 0.5
-    except Exception:
+        verdict = (float(values["addressed_to_agent"]) >= 0.5
+                   and float(values["intent_complete"]) >= 0.5)
+        if cache is not None:
+            cache[text] = verdict
+        return verdict
+    except Exception as exc:
+        detail = redact(f"{type(exc).__name__}: {exc}")
+        print(f"openskydive: decider check failed ({detail}); "
+              "allowing voice request", file=sys.stderr)
         return True
 
 
@@ -260,6 +342,7 @@ def _run_voice_stream(session, stream, global_esc: bool = True,
     partial_results = []
     final_result = None
     last_acted = ""
+    decision_cache: dict[str, bool] = {}
     stream.start()
     try:
         while True:
@@ -268,7 +351,7 @@ def _run_voice_stream(session, stream, global_esc: bool = True,
                 break
             _set_listening(session, 0.6)
             if (partial != last_acted and is_actionable_partial(partial)
-                    and _addressed_to_agent(session, partial)):
+                    and _addressed_to_agent(session, partial, decision_cache)):
                 last_acted = partial
                 saved = session.config.max_steps
                 session.config.max_steps = 1
@@ -286,14 +369,15 @@ def _run_voice_stream(session, stream, global_esc: bool = True,
         stream.close()
         _set_listening(session, None)
     final = stream.last_partial or last_acted
-    if final and final != last_acted and _addressed_to_agent(session, final):
+    if (final and final != last_acted
+            and _addressed_to_agent(session, final, decision_cache)):
         final_result = _run_instruction(session, final, "voice", global_esc,
                                    toggle_shortcut=toggle_shortcut,
                                    listen_shortcut=listen_shortcut,
                                    listen_ptt=listen_ptt)
         _print_result(final_result)
     elif (final and not partial_results
-          and _addressed_to_agent(session, final)):
+          and _addressed_to_agent(session, final, decision_cache)):
         final_result = _run_instruction(session, final, "voice", global_esc,
                                    toggle_shortcut=toggle_shortcut,
                                    listen_shortcut=listen_shortcut,
@@ -543,10 +627,14 @@ def main(argv=None) -> int:
                    help="match simple commands (scroll, click, type, open, "
                         "press keys, again) locally without a model call "
                         "(default on)")
-    p.add_argument("--decider", choices=["off", "local", "openai-compatible"],
-                   default=None,
+    p.add_argument("--decider", default=None,
                    help="optional fast decision backend for voice addressing "
-                        "checks (default: OPENSKYDIVE_DECIDER or off)")
+                        "checks: off|local|openai-compatible[:model]|ollaya[:model] "
+                        "(default: OPENSKYDIVE_DECIDER or off)")
+    p.add_argument("--verify", dest="verify", default=None,
+                   help="task-completion verifier: off|heuristic|local|openai-compatible[:model] (default: OPENSKYDIVE_VERIFIER or off)")
+    p.add_argument("--max-re-verifications", type=int, default=2,
+                   help="planner retries after a failed completion verification (default 2; 0 = one attempt)")
     p.add_argument("--model", help="override provider model (OpenAI-compatible)")
     p.add_argument("--base-url", help="override provider base URL")
     p.add_argument("--global-esc", action=argparse.BooleanOptionalAction, default=True,
