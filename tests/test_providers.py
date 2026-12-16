@@ -118,6 +118,37 @@ class TestOpenAICompatibleProvider(unittest.TestCase):
         with self.assertRaises(ProviderError):
             provider.plan_stream("click", [], [])
 
+    def test_plan_downscales_wide_frames_and_rescales_coords(self):
+        # Latency tuning (live 1920px frames were seconds-scale):
+        # provider downscales to image_max_width and scales returned
+        # coordinates back to the original frame space.
+        import struct as _struct
+
+        def transport(payload):
+            msg = payload["messages"][-1]["content"]
+            img = [c for c in msg if c["type"] == "image_url"][0]
+            captured["url"] = img["image_url"]["url"]
+            return {"choices": [{"message": {"content":
+                    '{"actions":[{"kind":"click","x":21,"y":38}]}'}}]}
+
+        captured = {}
+        wide = SyntheticFrameSource(320, 200).grab(0)
+        provider = OpenAICompatibleProvider("k", transport=transport,
+                                            image_max_width=160)
+        acts = provider.plan("click at 42,77", wide, [])
+        import base64 as _b64
+        png = _b64.b64decode(captured["url"].split(",", 1)[1])
+        dw, dh = _struct.unpack(">II", png[16:24])
+        self.assertEqual((dw, dh), (160, 100))
+        self.assertEqual(acts[0].args["x"], 42)   # 21 * (320/160)
+        self.assertEqual(acts[0].args["y"], 76)
+
+    def test_system_prompt_has_grounding_guidance(self):
+        from openskydive.providers import _SYSTEM
+        low = _SYSTEM.lower()
+        self.assertIn("newest frame", low)
+        self.assertIn("not visible", low)
+
     def test_malformed_action_entries_are_skipped_not_fatal(self):
         # Live deepseek at stream_frames=1 returned {"wait": 2}
         # (no "kind") — one malformed entry must not kill the whole
