@@ -376,6 +376,61 @@ class TestLiveTkControlWindow(unittest.TestCase):
             win.close()
 
 
+@unittest.skipUnless(LIVE and HAVE_TK, "live Tk floating widget test needs display + tkinter")
+class TestLiveFloatingWidget(unittest.TestCase):
+    def test_widget_top_center_ticks_and_drags(self):
+        import tkinter as tk
+        from types import SimpleNamespace
+
+        from openskydive.widget import TOP_PAD, FloatingStatusWidget
+
+        root = tk.Tk()
+        widget = None
+        try:
+            root.withdraw()
+            widget = FloatingStatusWidget(root)
+            root.update_idletasks()
+            root.update()
+            self.assertTrue(widget.top.attributes("-topmost"))
+            self.assertEqual(widget.top.winfo_rooty(), TOP_PAD)
+            sw = root.winfo_screenwidth()
+            center = widget.top.winfo_rootx() + widget.width / 2
+            self.assertLessEqual(abs(center - sw / 2), 2)
+            widget.set_status("● Running…", busy=True)
+            widget.tick()
+            widget.tick()
+            root.update()
+            x0, y0 = widget.top.winfo_rootx(), widget.top.winfo_rooty()
+            widget._on_press(SimpleNamespace(x_root=x0 + 30, y_root=y0 + 10))
+            widget._on_motion(SimpleNamespace(x_root=x0 + 130,
+                                              y_root=y0 + 110))
+            root.update()
+            self.assertTrue(widget.user_moved)
+            self.assertEqual(
+                (widget.top.winfo_rootx(), widget.top.winfo_rooty()),
+                (x0 + 100, y0 + 100))
+        finally:
+            if widget is not None:
+                widget.close()
+            root.destroy()
+
+    def test_tk_overlay_carries_floating_widget(self):
+        from openskydive.overlay import TkOverlay
+
+        ov = TkOverlay()
+        try:
+            self.assertIsNotNone(ov._widget)
+            ov.set_listening(0.5)
+            ov.pump()
+            self.assertEqual(ov._widget.level, 0.5)
+            ov.show_text("widget live")
+            ov.pump()
+            self.assertEqual(ov._widget.text, "widget live")
+            self.assertTrue(ov._widget.busy)
+        finally:
+            ov.close()
+
+
 @unittest.skipUnless(LIVE, "live global-grab test needs X11 + xdotool + xterm")
 class TestLiveGlobalGrab(unittest.TestCase):
     def test_global_escape_captured_while_xterm_focused(self):

@@ -189,5 +189,212 @@ class TestGuiController(unittest.TestCase):
         self.assertEqual(session.speeds, [3.5])  # unchanged on bad input
 
 
+class StubWidget:
+    """FloatingStatusWidget stand-in recording the driven state."""
+
+    def __init__(self):
+        self.calls = []
+        self.ticks = 0
+        self.closed = False
+        self.text = ""
+        self.busy = False
+        self.level = None
+
+    def set_status(self, text, busy=False, level=None):
+        self.calls.append((text, busy, level))
+        self.text, self.busy, self.level = text, busy, level
+
+    def tick(self):
+        self.ticks += 1
+
+    def close(self):
+        self.closed = True
+
+
+class TestMakeFloatingWidget(unittest.TestCase):
+    def test_standalone_parent_none_creates_widget(self):
+        # Standalone Tk-root mode owns the screen placement: the
+        # persistent floating widget is created as a child Toplevel
+        # of our own root.
+        from unittest.mock import MagicMock, patch
+        import openskydive.widget as widget_mod
+        from openskydive.gui import _make_floating_widget
+
+        fake_tk = object()
+        root = object()
+        made = MagicMock(name="widget")
+        with patch.object(widget_mod, "FloatingStatusWidget",
+                          return_value=made) as cls:
+            out = _make_floating_widget(fake_tk, root, None)
+        self.assertIs(out, made)
+        cls.assert_called_once_with(root, tk=fake_tk)
+
+    def test_embedded_parent_gets_no_widget(self):
+        # Embedded mode (host Toplevel OR Frame parent): the host owns
+        # placement/mainloop, so NO separate always-on-top toplevel is
+        # created — it would escape the host layout and fight for the
+        # top-center spot.
+        from unittest.mock import patch
+        import openskydive.widget as widget_mod
+        from openskydive.gui import _make_floating_widget
+
+        class Frame:
+            pass
+
+        with patch.object(widget_mod, "FloatingStatusWidget") as cls:
+            self.assertIsNone(
+                _make_floating_widget(object(), object(), Frame()))
+            self.assertIsNone(
+                _make_floating_widget(object(), object(), object()))
+        cls.assert_not_called()
+
+    def test_widget_creation_failure_degrades_to_none(self):
+        from unittest.mock import patch
+        import openskydive.widget as widget_mod
+        from openskydive.gui import _make_floating_widget
+
+        with patch.object(widget_mod, "FloatingStatusWidget",
+                          side_effect=RuntimeError("no display")):
+            self.assertIsNone(_make_floating_widget(object(), object(), None))
+
+
+class TestPollStatusWidgetDrive(unittest.TestCase):
+    def _window(self, *, running, was_running, listening, last_result=None):
+        from types import SimpleNamespace
+
+        from openskydive.gui import ControlWindow
+
+        win = ControlWindow.__new__(ControlWindow)
+        win._was_running = was_running
+        win._was_listening = False
+        win._status_text = "● Ready"
+        win.controller = SimpleNamespace(
+            running=running, last_result=last_result,
+            session=SimpleNamespace(listening_level=listening))
+        win.root = SimpleNamespace(
+            after=lambda ms, fn: setattr(win, "_rescheduled", (ms, fn)),
+            destroy=lambda: setattr(win, "_destroyed", True))
+        win._rescheduled = None
+        win._destroyed = False
+        win._widget = StubWidget()
+        win._status_kwargs = {}
+
+        def config(**kw):
+            win._status_kwargs.update(kw)
+
+        win._status = SimpleNamespace(config=config)
+        return win
+
+    def test_poll_drives_widget_busy_and_level_while_listening(self):
+        win = self._window(running=True, was_running=True, listening=0.5)
+        win._poll_status()
+        self.assertEqual(win._widget.text, "● Listening…")
+        self.assertTrue(win._widget.busy)
+        self.assertEqual(win._widget.level, 0.5)
+        self.assertGreaterEqual(win._widget.ticks, 1)
+
+    def test_poll_drives_widget_idle_ready_when_listening_clears(self):
+        win = self._window(running=False, was_running=False, listening=None)
+        win._was_listening = True
+        win._poll_status()
+        self.assertEqual(win._widget.text, "● Ready")
+        self.assertFalse(win._widget.busy)
+        self.assertIsNone(win._widget.level)
+
+    def test_finished_result_clears_widget_level(self):
+        # Finished-summary precedence (panel shows Done, not
+        # Listening): the widget must not keep pulsing amber bars
+        # from a stale listening_level once the run is done.
+        from types import SimpleNamespace
+
+        win = self._window(running=False, was_running=True, listening=0.5,
+                           last_result=SimpleNamespace(executed=["click"]))
+        win._poll_status()
+        self.assertEqual(win._widget.text, "● Done (1 executed)")
+        self.assertFalse(win._widget.busy)
+        self.assertIsNone(win._widget.level)
+
+    def test_poll_without_widget_is_safe(self):
+        # __new__-built windows (and embedded mode) have no widget:
+        # polling must not crash — this is the harness the existing
+        # TestPollStatusListening tests rely on.
+        win = self._window(running=True, was_running=True, listening=0.5)
+        win._widget = None
+        win._poll_status()
+        self.assertEqual(win._status_kwargs["text"], "● Listening…")
+
+    def test_close_destroys_widget_before_root(self):
+        win = self._window(running=False, was_running=False, listening=None)
+        stub = win._widget
+        win.close()
+        self.assertTrue(stub.closed)
+        self.assertTrue(win._destroyed)
+
+
+class TestTkOverlayWidgetDrive(unittest.TestCase):
+    def _overlay(self):
+        from types import SimpleNamespace
+
+        from openskydive.overlay import TkOverlay
+
+        ov = TkOverlay.__new__(TkOverlay)
+        ov._widget = StubWidget()
+        ov._widget_busy_until = 0.0
+        ov._last_text = "caption text"
+        ov.listening_level = None
+        ov.bg, ov.fg = "#111827", "#f9fafb"
+        ov._font_size = 13
+        ov._screen_w, ov._screen_h = 1920, 1080
+        ov._shape_dpy = False
+        ov.canvas = SimpleNamespace(
+            delete=lambda *a: None,
+            create_rectangle=lambda *a, **k: 1,
+            create_text=lambda *a, **k: 2)
+        ov.root = SimpleNamespace(
+            update_idletasks=lambda: None, update=lambda: None,
+            destroy=lambda: setattr(ov, "_root_destroyed", True))
+        ov._root_destroyed = False
+        ov._draw_caption = lambda: None
+        ov._update_shape = lambda: None
+        return ov
+
+    def test_set_listening_drives_widget_level_and_text(self):
+        ov = self._overlay()
+        ov.set_listening(0.7)
+        self.assertEqual(ov._widget.level, 0.7)
+        self.assertEqual(ov._widget.text, "Listening")
+        ov.set_listening(None)
+        self.assertIsNone(ov._widget.level)
+        self.assertEqual(ov._widget.text, "caption text")
+
+    def test_show_text_drives_widget_with_busy_pulse_window(self):
+        import time
+
+        ov = self._overlay()
+        before = time.monotonic()
+        ov.show_text("hello widget")
+        self.assertEqual(ov._widget.text, "hello widget")
+        self.assertTrue(ov._widget.busy)
+        self.assertGreater(ov._widget_busy_until, before)
+        self.assertLessEqual(ov._widget_busy_until, time.monotonic() + 2.01)
+
+    def test_annotate_refreshes_busy_pulse(self):
+        import time
+
+        ov = self._overlay()
+        ov._widget_busy_until = time.monotonic() - 5  # long expired
+        ov.canvas.create_oval = lambda *a, **k: 3
+        ov.annotate(100, 60, 30, "here")
+        self.assertGreater(ov._widget_busy_until, time.monotonic())
+        self.assertTrue(ov._widget.busy)
+
+    def test_close_destroys_widget(self):
+        ov = self._overlay()
+        stub = ov._widget
+        ov.close()
+        self.assertTrue(stub.closed)
+        self.assertTrue(ov._root_destroyed)
+
+
 if __name__ == "__main__":
     unittest.main()
