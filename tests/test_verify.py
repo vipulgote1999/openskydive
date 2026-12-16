@@ -1,0 +1,575 @@
+import base64
+import io
+import json
+import os
+import unittest
+import urllib.error
+from types import SimpleNamespace
+from unittest import mock
+
+from openskydive.frames import SyntheticFrameSource
+from openskydive.verify import (
+    HeuristicVerifier,
+    OpenAICompatibleVerifier,
+    VerificationError,
+    VerificationResult,
+    parse_verifier_reply,
+    resolve_verifier,
+)
+
+
+class TestHeuristicVerifier(unittest.TestCase):
+    def test_no_actions_executed(self):
+        v = HeuristicVerifier()
+        r = v.verify("open the file", history=[], result_events=[])
+        self.assertIsInstance(r, VerificationResult)
+        self.assertFalse(r.verified)
+        self.assertEqual(r.reason, "no actions executed")
+        self.assertEqual(r.backend, "heuristic")
+        self.assertGreaterEqual(r.latency_ms, 0.0)
+
+        # Planner-done alone without an executed action is not enough.
+        r = v.verify("x", result_events=[{"kind": "planner-done", "text": "done"}])
+        self.assertFalse(r.verified)
+        self.assertEqual(r.reason, "no actions executed")
+
+        # No events and no history.
+        r = v.verify("x")
+        self.assertFalse(r.verified)
+        self.assertEqual(r.reason, "no actions executed")
+
+    def test_failure_events_are_false_with_reason(self):
+        v = HeuristicVerifier()
+        kinds = [
+            "action-failed",
+            "blocked",
+            "guide-refused",
+            "provider-error",
+            "deadline",
+            "repeat-limit",
+            "no-frame",
+        ]
+        for kind in kinds:
+            with self.subTest(kind=kind):
+                events = [
+                    SimpleNamespace(kind="executed", text="risk=1"),
+                    SimpleNamespace(kind=kind, text=f"{kind} detail"),
+                ]
+                r = v.verify("task", result_events=events)
+                self.assertFalse(r.verified)
+                self.assertIn(kind, r.reason)
+                self.assertIn("detail", r.reason)
+
+    def test_blocked_event_alone_reports_blocked_reason(self):
+        v = HeuristicVerifier()
+        r = v.verify("task", result_events=[{"kind": "blocked", "text": "unsafe"}])
+        self.assertFalse(r.verified)
+        self.assertIn("blocked", r.reason)
+        self.assertIn("unsafe", r.reason)
+
+    def test_trailing_failure_beats_planner_done(self):
+        v = HeuristicVerifier()
+        events = [
+            {"kind": "executed", "text": "click"},
+            {"kind": "planner-done", "text": "done"},
+            {"kind": "action-failed", "text": "boom"},
+        ]
+        r = v.verify("task", result_events=events)
+        self.assertFalse(r.verified)
+        self.assertIn("boom", r.reason)
+
+    def test_planner_done_success(self):
+        v = HeuristicVerifier()
+        events = [
+            SimpleNamespace(kind="executed", text="risk=1"),
+            SimpleNamespace(kind="planner-done", text="planner returned no further actions"),
+        ]
+        r = v.verify("task", result_events=events)
+        self.assertTrue(r.verified)
+        self.assertEqual(r.reason, "actions completed and planner reported done")
+        self.assertAlmostEqual(r.confidence, 0.6)
+        self.assertEqual(r.backend, "heuristic")
+
+    def test_actions_without_planner_done_is_false(self):
+        v = HeuristicVerifier()
+        r = v.verify("task", result_events=[{"kind": "executed"}])
+        self.assertFalse(r.verified)
+        self.assertIn("planner", r.reason)
+
+    def test_dict_events_and_dry_run_preview_is_not_completion_evidence(self):
+        v = HeuristicVerifier()
+        # Dict events with a real executed action + planner-done still pass.
+        events = [
+            {"kind": "executed", "text": "click"},
+            {"kind": "planner-done", "text": "done"},
+        ]
+        r = v.verify("task", result_events=events)
+        self.assertTrue(r.verified)
+
+        # A dry-run preview never counts as completion evidence, even with
+        # executed overlay/speak actions and a planner-done claim.
+        events = [
+            {"kind": "dry-run", "text": "would execute"},
+            {"kind": "planner-done", "text": "done"},
+        ]
+        r = v.verify("task", result_events=events)
+        self.assertFalse(r.verified)
+        self.assertIn("dry-run", r.reason)
+
+        events = [
+            {"kind": "executed", "text": "overlay"},
+            {"kind": "dry-run", "text": "would execute"},
+            {"kind": "planner-done", "text": "done"},
+        ]
+        r = v.verify("task", result_events=events)
+        self.assertFalse(r.verified)
+        self.assertIn("dry-run", r.reason)
+
+        # Planner-done + dry-run alone is still false with a dry-run reason.
+        r = v.verify(
+            "task",
+            result_events=[{"kind": "dry-run"}, {"kind": "planner-done"}],
+        )
+        self.assertFalse(r.verified)
+        self.assertIn("dry-run", r.reason)
+
+    def test_history_fallback(self):
+        v = HeuristicVerifier()
+        r = v.verify("task", history=["click 10 10", "type hello"])
+        self.assertTrue(r.verified)
+        self.assertEqual(r.backend, "heuristic")
+
+        r = v.verify("task", history=[])
+        self.assertFalse(r.verified)
+        self.assertEqual(r.reason, "no actions executed")
+
+        r = v.verify("task", history=["click 10 10", "action-failed: backend down"])
+        self.assertFalse(r.verified)
+        self.assertIn("action-failed", r.reason)
+
+        # Only the last 10 history entries count.
+        history = ["error: old failure"] + [f"click {i} {i}" for i in range(10)]
+        r = v.verify("task", history=history)
+        self.assertTrue(r.verified)
+
+        # Events, when supplied, take precedence over history.
+        r = v.verify("task", history=["click 1 1"], result_events=[])
+        self.assertFalse(r.verified)
+
+
+class TestOpenAICompatibleVerifier(unittest.TestCase):
+    def api_response(self, content):
+        return {"choices": [{"message": {"content": content}}]}
+
+    def frame(self):
+        return SyntheticFrameSource(320, 200).grab(1)
+
+    def test_request_payload_and_true_verdict(self):
+        captured = {}
+        content = json.dumps(
+            {"verified": True, "reason": "The file is visible.", "confidence": 0.9}
+        )
+
+        def transport(payload):
+            captured["payload"] = payload
+            return self.api_response(content)
+
+        verifier = OpenAICompatibleVerifier(
+            "test-key",
+            base_url="http://example.invalid/v1",
+            model="m1",
+            transport=transport,
+        )
+        history = [f"step-{i:03d}" for i in range(25)]
+        events = [{"kind": "planner-done", "text": "done"}]
+        r = verifier.verify(
+            "open the report",
+            frame=self.frame(),
+            history=history,
+            result_events=events,
+            attempts=2,
+        )
+        self.assertTrue(r.verified)
+        self.assertEqual(r.reason, "The file is visible.")
+        self.assertAlmostEqual(r.confidence, 0.9)
+        self.assertEqual(r.backend, "openai-compatible:m1")
+        self.assertGreaterEqual(r.latency_ms, 0.0)
+
+        payload = captured["payload"]
+        self.assertEqual(payload["model"], "m1")
+        self.assertEqual(payload["response_format"], {"type": "json_object"})
+        self.assertEqual(payload["temperature"], 0)
+        system = payload["messages"][0]
+        self.assertEqual(system["role"], "system")
+        self.assertIn("verified", system["content"])
+        self.assertIn("false", system["content"].lower())
+        self.assertIn("screenshot", system["content"].lower())
+
+        user = payload["messages"][1]
+        self.assertEqual(user["role"], "user")
+        self.assertIsInstance(user["content"], list)
+        text = user["content"][0]["text"]
+        self.assertEqual(user["content"][0]["type"], "text")
+        self.assertIn("open the report", text)
+        self.assertIn("Actions executed so far", text)
+        self.assertIn("Planner reported done", text)
+        # Last 20 only.
+        self.assertIn("step-024", text)
+        self.assertIn("step-005", text)
+        self.assertNotIn("step-004", text)
+        self.assertNotIn("step-000", text)
+
+        image_part = user["content"][1]
+        self.assertEqual(image_part["type"], "image_url")
+        url = image_part["image_url"]["url"]
+        self.assertTrue(url.startswith("data:image/png;base64,"))
+        raw = base64.b64decode(url.split(",", 1)[1])
+        self.assertTrue(raw.startswith(b"\x89PNG\r\n\x1a\n"))
+
+    def test_no_image_when_frame_none(self):
+        captured = {}
+
+        def transport(payload):
+            captured["payload"] = payload
+            return self.api_response(
+                json.dumps({"verified": False, "reason": "Nothing shown.", "confidence": 0.2})
+            )
+
+        verifier = OpenAICompatibleVerifier("test-key", transport=transport)
+        r = verifier.verify("do something", frame=None, history=["click 1 1"])
+        self.assertFalse(r.verified)
+        self.assertEqual(r.reason, "Nothing shown.")
+        self.assertAlmostEqual(r.confidence, 0.2)
+
+        payload = captured["payload"]
+        user = payload["messages"][1]
+        self.assertIsInstance(user["content"], str)
+        self.assertIn("do something", user["content"])
+        self.assertIn("click 1 1", user["content"])
+        self.assertNotIn("image_url", json.dumps(payload))
+        self.assertNotIn("data:image", json.dumps(payload))
+        self.assertNotIn("Planner reported done", user["content"])
+
+    def test_clamps_confidence_and_handles_missing_confidence(self):
+        def make(conf):
+            obj = {"verified": True, "reason": "ok"}
+            if conf is not ...:
+                obj["confidence"] = conf
+            return self.api_response(json.dumps(obj))
+
+        verifier = OpenAICompatibleVerifier("k", transport=lambda p: make(1.7))
+        self.assertEqual(verifier.verify("x").confidence, 1.0)
+
+        verifier = OpenAICompatibleVerifier("k", transport=lambda p: make(-0.3))
+        self.assertEqual(verifier.verify("x").confidence, 0.0)
+
+        verifier = OpenAICompatibleVerifier("k", transport=lambda p: make(...))
+        self.assertIsNone(verifier.verify("x").confidence)
+
+    def test_fenced_json_reply(self):
+        content = '```json\n{"verified": true, "reason": "ok", "confidence": 0.75}\n```'
+        verifier = OpenAICompatibleVerifier(
+            "k", transport=lambda p: self.api_response(content)
+        )
+        r = verifier.verify("x")
+        self.assertTrue(r.verified)
+        self.assertAlmostEqual(r.confidence, 0.75)
+
+        # Single-line fenced JSON (optional language tag).
+        for inline in (
+            '```json {"verified": true, "reason": "inline", "confidence": 0.5}```',
+            '```{"verified": true, "reason": "inline", "confidence": 0.5}```',
+        ):
+            with self.subTest(inline=inline):
+                verifier = OpenAICompatibleVerifier(
+                    "k", transport=lambda p, c=inline: self.api_response(c)
+                )
+                r = verifier.verify("x")
+                self.assertTrue(r.verified)
+                self.assertEqual(r.reason, "inline")
+                self.assertAlmostEqual(r.confidence, 0.5)
+
+    def test_payload_includes_preview_and_failure_context(self):
+        captured = {}
+
+        def transport(payload):
+            captured["payload"] = payload
+            return self.api_response(
+                json.dumps({"verified": False, "reason": "preview only"})
+            )
+
+        verifier = OpenAICompatibleVerifier("k", transport=transport)
+        verifier.verify(
+            "click the button",
+            frame=None,
+            history=["click x=5 y=6", "type hi"],
+            result_events=[
+                {"kind": "dry-run", "text": "would execute",
+                 "action": "click x=5 y=6"},
+                {"kind": "blocked", "text": "unsafe"},
+                {"kind": "planner-done", "text": "done"},
+            ],
+        )
+        text = captured["payload"]["messages"][1]["content"]
+        self.assertIn("Actions executed so far", text)
+        executed_section, _, rest = text.partition(
+            "Dry-run previewed actions (NOT executed; no desktop input sent):"
+        )
+        self.assertIn("type hi", executed_section)
+        self.assertNotIn("click x=5 y=6", executed_section)
+        self.assertIn("click x=5 y=6", rest)
+        self.assertIn("Preview/failure events", rest)
+        self.assertIn("dry-run: would execute", rest)
+        self.assertIn("blocked: unsafe", rest)
+        self.assertIn("dry-run", rest.lower())
+        self.assertIn("Planner reported done", text)
+
+        # Failure-only events are also surfaced to the LLM verifier.
+        verifier.verify(
+            "click the button",
+            frame=None,
+            history=["click x=5 y=6"],
+            result_events=[
+                {"kind": "action-failed", "text": "backend down"},
+                {"kind": "verify-error", "text": "bad reply"},
+            ],
+        )
+        text2 = captured["payload"]["messages"][1]["content"]
+        self.assertIn("action-failed: backend down", text2)
+        self.assertIn("verify-error: bad reply", text2)
+
+    def test_transport_may_return_json_string_or_direct_verdict(self):
+        verifier = OpenAICompatibleVerifier(
+            "k",
+            transport=lambda p: json.dumps(
+                {"choices": [{"message": {"content": '{"verified": false, "reason": "no"}'}}]}
+            ),
+        )
+        self.assertFalse(verifier.verify("x").verified)
+
+        verifier = OpenAICompatibleVerifier(
+            "k",
+            transport=lambda p: {"verified": True, "reason": "direct", "confidence": 0.8},
+        )
+        r = verifier.verify("x")
+        self.assertTrue(r.verified)
+        self.assertEqual(r.reason, "direct")
+
+    def test_malformed_replies_raise(self):
+        bad_transports = [
+            lambda p: self.api_response("not json"),
+            lambda p: "not json at all",
+            lambda p: {"choices": []},
+            lambda p: {"choices": [{"message": {"content": '{"reason": "no verified"}'}}]},
+            lambda p: self.api_response(json.dumps({"verified": "yes"})),
+            lambda p: self.api_response(json.dumps({"verified": 1})),
+            lambda p: self.api_response(
+                json.dumps({"verified": True, "reason": "x", "confidence": "high"})
+            ),
+            lambda p: self.api_response(
+                json.dumps({"verified": True, "reason": "x", "confidence": True})
+            ),
+            lambda p: {"nope": 1},
+        ]
+        for transport in bad_transports:
+            with self.subTest(transport=transport):
+                verifier = OpenAICompatibleVerifier("k", transport=transport)
+                with self.assertRaises(VerificationError):
+                    verifier.verify("x")
+
+    def test_http_error_and_transport_error_raise_verification_error(self):
+        def raise_http(req, timeout=None):
+            raise urllib.error.HTTPError(
+                req.full_url, 500, "Server Error", hdrs={}, fp=io.BytesIO(b"oops")
+            )
+
+        verifier = OpenAICompatibleVerifier("k")
+        with mock.patch("openskydive.verify.urllib.request.urlopen", side_effect=raise_http):
+            with self.assertRaises(VerificationError):
+                verifier.verify("x")
+
+        def boom(payload):
+            raise OSError("network down")
+
+        verifier = OpenAICompatibleVerifier("k", transport=boom)
+        with self.assertRaises(VerificationError):
+            verifier.verify("x")
+
+    def test_missing_api_key_without_transport(self):
+        verifier = OpenAICompatibleVerifier("")
+        with self.assertRaises(VerificationError) as ctx:
+            verifier.verify("x")
+        self.assertIsInstance(ctx.exception, ValueError)
+        self.assertIn("OPENAI_API_KEY is not set", str(ctx.exception))
+
+        # A transport needs no key.
+        verifier = OpenAICompatibleVerifier(
+            "",
+            transport=lambda p: {"verified": False, "reason": "none"},
+        )
+        self.assertFalse(verifier.verify("x").verified)
+
+    def test_credentials_and_reply_errors_are_redacted(self):
+        secret = "sk-secret-1234567890abcdef"
+        with mock.patch.dict(os.environ, {"OPENAI_API_KEY": secret}, clear=False):
+            def leaky(payload):
+                raise RuntimeError(f"Authorization failed for key {secret}")
+
+            verifier = OpenAICompatibleVerifier(secret, transport=leaky)
+            with self.assertRaises(VerificationError) as ctx:
+                verifier.verify("x")
+            message = str(ctx.exception)
+            self.assertNotIn(secret, message)
+            self.assertIn("[redacted]", message)
+
+            # Reply errors must not echo a secret either.
+            verifier = OpenAICompatibleVerifier(
+                secret,
+                transport=lambda p: self.api_response(
+                    f"not json, token was {secret}"
+                ),
+            )
+            with self.assertRaises(VerificationError) as ctx:
+                verifier.verify("x")
+            self.assertNotIn(secret, str(ctx.exception))
+
+            # Arbitrary key not matching sk- shape is redacted via extra too.
+            custom = "custom-very-secret-value"
+            verifier = OpenAICompatibleVerifier(
+                custom, transport=lambda p: (_ for _ in ()).throw(RuntimeError(custom))
+            )
+            with self.assertRaises(VerificationError) as ctx:
+                verifier.verify("x")
+            self.assertNotIn(custom, str(ctx.exception))
+
+    def test_parse_stage_errors_are_redacted(self):
+        secret = "custom-parse-secret-value"
+        verifier = OpenAICompatibleVerifier(
+            secret,
+            transport=lambda p: self.api_response('{"verified": true}'),
+        )
+        with mock.patch(
+            "openskydive.verify.parse_verifier_reply",
+            side_effect=VerificationError(f"bad parse included {secret}"),
+        ):
+            with self.assertRaises(VerificationError) as ctx:
+                verifier.verify("x")
+        self.assertNotIn(secret, str(ctx.exception))
+        self.assertIn("[redacted]", str(ctx.exception))
+
+    def test_parse_verifier_reply_helper(self):
+        r = parse_verifier_reply(
+            self.api_response('{"verified": true, "reason": "ok", "confidence": 0.5}')
+        )
+        self.assertTrue(r.verified)
+        self.assertEqual(r.reason, "ok")
+        self.assertAlmostEqual(r.confidence, 0.5)
+        with self.assertRaises(VerificationError):
+            parse_verifier_reply("{}")
+
+    def test_confidence_overflow_and_non_finite_raise_verification_error(self):
+        for confidence in (10 ** 400, -(10 ** 400), float("inf"), float("nan")):
+            with self.subTest(confidence=type(confidence).__name__):
+                with self.assertRaises(VerificationError):
+                    parse_verifier_reply(
+                        {"verified": True, "reason": "ok", "confidence": confidence}
+                    )
+        with self.assertRaises(VerificationError):
+            parse_verifier_reply(
+                self.api_response(
+                    json.dumps({"verified": True, "confidence": 10 ** 400})
+                )
+            )
+
+
+class TestResolveVerifier(unittest.TestCase):
+    def test_none_off_heuristic_local_unknown(self):
+        self.assertIsNone(resolve_verifier(None))
+        self.assertIsNone(resolve_verifier("off"))
+        self.assertIsNone(resolve_verifier("  OFF  "))
+        self.assertIsInstance(resolve_verifier("heuristic"), HeuristicVerifier)
+        self.assertIsInstance(resolve_verifier("local"), HeuristicVerifier)
+        with self.assertRaises(ValueError):
+            resolve_verifier("bogus")
+        with self.assertRaises(ValueError):
+            resolve_verifier("")
+        with self.assertRaises(ValueError):
+            resolve_verifier("   ")
+
+    def test_openai_compatible_env_and_model_override(self):
+        env = {
+            "OPENAI_API_KEY": "sk-test",
+            "OPENAI_BASE_URL": "https://llm.example/v1",
+            "OPENAI_MODEL": "env-model",
+        }
+        with mock.patch.dict(os.environ, env, clear=True):
+            v = resolve_verifier("openai-compatible")
+            self.assertIsInstance(v, OpenAICompatibleVerifier)
+            self.assertEqual(v.api_key, "sk-test")
+            self.assertEqual(v.base_url, "https://llm.example/v1")
+            self.assertEqual(v.model, "env-model")
+
+            v = resolve_verifier("openai-compatible:override-model")
+            self.assertEqual(v.model, "override-model")
+            self.assertEqual(v.api_key, "sk-test")
+
+    def test_openai_compatible_defaults_and_explicit_overrides(self):
+        with mock.patch.dict(os.environ, {"OPENAI_API_KEY": "k"}, clear=True):
+            v = resolve_verifier("openai-compatible")
+            self.assertEqual(v.base_url, "https://api.openai.com/v1")
+            self.assertEqual(v.model, "gpt-4o-mini")
+
+        with mock.patch.dict(os.environ, {}, clear=True):
+            v = resolve_verifier(
+                "openai-compatible",
+                api_key="explicit",
+                base_url="http://local/v1",
+                model="explicit-model",
+            )
+            self.assertEqual(v.api_key, "explicit")
+            self.assertEqual(v.base_url, "http://local/v1")
+            self.assertEqual(v.model, "explicit-model")
+
+            # A transport allows resolving without a key.
+            v = resolve_verifier(
+                "openai-compatible:model-x",
+                transport=lambda p: {"verified": True, "reason": "ok"},
+            )
+            self.assertEqual(v.model, "model-x")
+            self.assertEqual(v.api_key, "")
+
+    def test_openai_compatible_missing_key_raises(self):
+        with mock.patch.dict(os.environ, {}, clear=True):
+            with self.assertRaises(ValueError):
+                resolve_verifier("openai-compatible")
+
+    def test_openai_compatible_empty_model_suffix_and_empty_model_raise(self):
+        with mock.patch.dict(os.environ, {"OPENAI_API_KEY": "sk-test"}, clear=True):
+            for spec in (
+                "openai-compatible:",
+                "openai-compatible:   ",
+                "OpenAI-Compatible:",
+            ):
+                with self.subTest(spec=spec):
+                    with self.assertRaisesRegex(
+                        ValueError, "verifier model after ':' must not be empty"
+                    ):
+                        resolve_verifier(spec)
+            for bad_model in ("", "   "):
+                with self.subTest(model=bad_model):
+                    with self.assertRaisesRegex(
+                        ValueError, "verifier model must not be empty"
+                    ):
+                        resolve_verifier("openai-compatible", model=bad_model)
+        # Even a transport does not make an empty explicit model valid.
+        with mock.patch.dict(os.environ, {}, clear=True):
+            with self.assertRaisesRegex(ValueError, "verifier model must not be empty"):
+                resolve_verifier(
+                    "openai-compatible",
+                    model="",
+                    transport=lambda p: {"verified": False},
+                )
+
+
+if __name__ == "__main__":
+    unittest.main()
