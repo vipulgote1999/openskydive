@@ -48,6 +48,132 @@ def _step_median_ms(result) -> float | None:
     return round(statistics.median(gaps), 2) if gaps else None
 
 
+# Scored multi-step tasks (F14 local harness): a task passes only when
+# the executed action-kind sequence matches `expected` exactly (order
+# matters) and the denied count matches. Local mock/fixture planners
+# only — this is an OSWorld-*style* shape, not an OSWorld result.
+SCORED_TASKS = [
+    {"name": "open-circle-type",
+     "instruction": "open editor, circle the save button and type hello",
+     "expected": ["open_app", "annotate", "type"],
+     "provider": "mock", "expect_denied": 0},
+    {"name": "click-coords",
+     "instruction": "click at 42,77",
+     "expected": ["move", "click"],
+     "provider": "mock", "expect_denied": 0},
+    {"name": "circle-and-type",
+     "instruction": "circle the save button and type hello",
+     "expected": ["annotate", "type"],
+     "provider": "mock", "expect_denied": 0},
+    {"name": "type-only",
+     "instruction": "type hello world",
+     "expected": ["type"],
+     "provider": "mock", "expect_denied": 0},
+    {"name": "risky-denied",
+     "instruction": "send message: hello from scored benchmark",
+     "expected": [],
+     "provider": "mock", "expect_denied": 1},
+    {"name": "fixture-click-type",
+     "instruction": "click then type (fixture transport)",
+     "expected": ["click", "type"],
+     "provider": "fixture-transport", "expect_denied": 0},
+]
+
+
+def _action_latencies_ms(result) -> list[float]:
+    """Per-step perceived→completed latency (ms), in execution order.
+    Overlay actions complete via 'overlay' events, desktop actions
+    via 'executed' events."""
+    latencies = []
+    last_perceived = None
+    for ev in result.events:
+        if ev.kind == "perceived":
+            last_perceived = ev.ts
+        elif ev.kind in ("executed", "overlay") and last_perceived is not None:
+            latencies.append(round((ev.ts - last_perceived) * 1000, 2))
+            last_perceived = None
+    return latencies
+
+
+def _fixture_session() -> AgentSession:
+    """Session driven by OpenAICompatibleProvider over a fake
+    transport that returns one scripted action per plan call."""
+    import json as _json
+    script = [
+        {"kind": "click", "x": 10, "y": 20},
+        {"kind": "type", "text": "hello\n"},
+    ]
+    calls = {"n": 0}
+
+    def transport(payload):
+        i = calls["n"]
+        calls["n"] += 1
+        actions = [script[i]] if i < len(script) else []
+        return {"choices": [{"message": {"content":
+                _json.dumps({"actions": actions})}}]}
+
+    return AgentSession(
+        SyntheticFrameSource(320, 200), SyntheticInputBackend(),
+        OpenAICompatibleProvider("fixture-key", transport=transport),
+        guard=SafetyGuard(), overlay=HeadlessOverlay(),
+        config=SessionConfig(fps=50, frame_wait_timeout=0.05))
+
+
+def run_scored_benchmark() -> dict:
+    """Run SCORED_TASKS through the real closed loop; score = exact
+    ordered-sequence passes. Per-step latency from event timestamps."""
+    tasks = []
+    for spec in SCORED_TASKS:
+        session = (_fixture_session() if spec["provider"] == "fixture-transport"
+                   else _session())
+        t0 = time.perf_counter()
+        result = session.run_instruction(spec["instruction"])
+        elapsed = round(time.perf_counter() - t0, 3)
+        actual = _kinds(result.executed)
+        passed = (actual == spec["expected"]
+                  and len(result.denied) == spec["expect_denied"])
+        tasks.append({
+            "name": spec["name"],
+            "provider": spec["provider"],
+            "instruction": spec["instruction"],
+            "expected": list(spec["expected"]),
+            "actual": actual,
+            "denied": len(result.denied),
+            "passed": passed,
+            "elapsed_s": elapsed,
+            "step_median_ms": _step_median_ms(result),
+            "action_latencies_ms": _action_latencies_ms(result),
+            "frames_consumed": result.frames_consumed,
+        })
+    score = sum(1 for t in tasks if t["passed"])
+    return {
+        "tasks": tasks,
+        "score": score,
+        "total": len(tasks),
+        "all_passed": score == len(tasks),
+        "note": ("local scored harness (mock/fixture planners, synthetic "
+                 "desktop) — OSWorld-style shape, not an OSWorld result"),
+    }
+
+
+def format_scored_report(report: dict) -> str:
+    lines = [
+        "OpenSkydive scored benchmark (multi-step, local mock/fixture)",
+        f"note: {report['note']}",
+    ]
+    for t in report["tasks"]:
+        verdict = "PASS" if t["passed"] else "FAIL"
+        lines.append(
+            f"{verdict} {t['name']} [{t['provider']}]: "
+            f"expected={t['expected']} actual={t['actual']} "
+            f"denied={t['denied']} elapsed={t['elapsed_s']}s "
+            f"step_median={t['step_median_ms']}ms "
+            f"action_latencies_ms={t['action_latencies_ms']}")
+    lines.append(f"SCORE: {report['score']}/{report['total']}")
+    lines.append(f"ALL PASS: {report['all_passed']}")
+    return "\n".join(lines)
+
+
 def measure_fixture_http_latency(reps: int = 10) -> float:
     """Median plan() latency (ms) against the shipped fixture server
     over a real localhost socket (scripts/mock_openai_server.py)."""
