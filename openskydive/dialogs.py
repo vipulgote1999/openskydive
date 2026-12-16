@@ -40,3 +40,55 @@ def dialog_appeared(before, after, threshold: float = 0.05) -> bool:
     """True when the center region changed enough to indicate a
     modal dialog appearing between the two frames."""
     return center_diff_ratio(before, after) > threshold
+
+
+# Save-button center as a fraction of screen size, measured from
+# LibreOffice's native save dialog screenshots (1920x1080: ~1458,955).
+SAVE_BUTTON_FRACTION = (1458 / 1920, 955 / 1080)
+
+
+def confirm_save_dialog(grab, act, before, file_exists, click=None,
+                        sleep=None) -> dict:
+    """Verified dialog-confirm escalation for an OPEN save dialog.
+
+    Tries, in order, checking after each step (file exists OR the
+    dialog disappeared vs the pre-dialog frame):
+    1. mnemonic Alt+S, 2. Enter, 3. click at SAVE_BUTTON_FRACTION,
+    4. Tab+Space cycles. Returns {confirmed, via, steps}."""
+    import time as _time
+    from .actions import Action
+    if sleep is None:
+        sleep = _time.sleep
+    steps: list[str] = []
+
+    def _done():
+        if file_exists():
+            return True
+        return not dialog_appeared(before, grab())
+
+    for label, keys in (("mnemonic-alt+s", ["alt", "s"]),
+                        ("enter", ["Return"])):
+        act(Action("key", {"keys": keys}))
+        steps.append(label)
+        sleep(1)
+        if _done():
+            return {"confirmed": True, "via": label, "steps": steps}
+    if click is not None:
+        frame = grab()
+        w = getattr(frame, "width", 0) or 1920
+        h = getattr(frame, "height", 0) or 1080
+        click(int(w * SAVE_BUTTON_FRACTION[0]),
+              int(h * SAVE_BUTTON_FRACTION[1]))
+        steps.append("save-button-click")
+        sleep(1)
+        if _done():
+            return {"confirmed": True, "via": "save-button-click",
+                    "steps": steps}
+    for _ in range(12):
+        act(Action("key", {"keys": ["Tab"]}))
+        act(Action("key", {"keys": ["space"]}))
+        steps.append("tab-space")
+        sleep(0.3)
+        if _done():
+            return {"confirmed": True, "via": "tab-space", "steps": steps}
+    return {"confirmed": False, "via": None, "steps": steps}
