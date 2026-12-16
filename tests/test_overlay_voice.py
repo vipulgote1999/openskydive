@@ -12,6 +12,40 @@ from openskydive.voice import (
 )
 
 
+class TestResolveOverlayOrder(unittest.TestCase):
+    def test_wayland_auto_prefers_tk_xwayland_over_notify(self):
+        # Positioned rendering: on Wayland, after layer-shell fails,
+        # Tk (via XWayland DISPLAY) beats text-only notify fallback.
+        import os
+        from unittest.mock import patch
+        import openskydive.overlay as ov
+
+        class FakeTk:
+            name = "tk"
+
+            def __init__(self, on_stop=None):
+                pass
+
+        saved = {k: os.environ.get(k) for k in ("WAYLAND_DISPLAY", "DISPLAY")}
+        os.environ["WAYLAND_DISPLAY"] = "wayland-1"
+        os.environ["DISPLAY"] = ":0"
+        try:
+            with patch.object(ov, "LayerShellOverlay",
+                              side_effect=ov.BackendUnavailable("no layer shell")), \
+                 patch.object(ov, "TkOverlay", FakeTk), \
+                 patch.object(ov, "WaylandOverlay") as notify_cls:
+                obj, note = ov.resolve_overlay("auto")
+            self.assertIsInstance(obj, FakeTk)
+            self.assertIn("tk overlay", note)
+            notify_cls.assert_not_called()
+        finally:
+            for k, v in saved.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+
+
 class TestOverlay(unittest.TestCase):
     def test_headless_records_events(self):
         ov = HeadlessOverlay()
@@ -223,6 +257,44 @@ class TestCaptionLayout(unittest.TestCase):
         from openskydive.overlay import _caption_layout
         self.assertEqual(_caption_layout("", lambda ch: 10), [])
         self.assertEqual(_caption_layout("   ", lambda ch: 10), [])
+
+
+class TestGlyphInkRect(unittest.TestCase):
+    def test_space_has_no_ink(self):
+        from openskydive.overlay import _glyph_ink_rect
+        self.assertIsNone(_glyph_ink_rect((10, 20, 18, 36), " ", 14, 2))
+
+    def test_xheight_letter_trims_top_and_sides(self):
+        from openskydive.overlay import _glyph_ink_rect
+        # bbox height = ascent(14)+descent(3)=17, baseline at y=20+14=34
+        r = _glyph_ink_rect((10, 20, 50, 37), "o", 14, 3)
+        self.assertIsNotNone(r)
+        x0, y0, x1, y1 = r
+        self.assertGreater(y0, 20)        # top trimmed toward x-height
+        self.assertGreater(x0, 10)        # side bearings trimmed
+        self.assertLess(x1, 50)
+        self.assertLessEqual(y1, 37)      # no descender
+
+    def test_descender_letter_keeps_bottom(self):
+        from openskydive.overlay import _glyph_ink_rect
+        r = _glyph_ink_rect((10, 20, 20, 37), "g", 14, 3)
+        self.assertIsNotNone(r)
+        self.assertGreaterEqual(r[3], 36)  # reaches descender band
+
+    def test_period_ink_is_small_and_low(self):
+        from openskydive.overlay import _glyph_ink_rect
+        r = _glyph_ink_rect((10, 20, 20, 37), ".", 14, 3)
+        self.assertIsNotNone(r)
+        height = r[3] - r[1]
+        self.assertLessEqual(height, 5)
+        self.assertGreaterEqual(r[3], 33)  # sits on the baseline
+
+    def test_wide_letter_keeps_near_full_width(self):
+        from openskydive.overlay import _glyph_ink_rect
+        r = _glyph_ink_rect((10, 20, 30, 37), "W", 14, 3)
+        self.assertIsNotNone(r)
+        self.assertLessEqual(r[0] - 10, 2)
+        self.assertGreaterEqual(r[2], 27)
 
 
 class TestVoice(unittest.TestCase):
