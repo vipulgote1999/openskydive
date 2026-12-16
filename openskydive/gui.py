@@ -225,6 +225,7 @@ class ControlWindow:
                  bg=self._PANEL, fg=self._MUTED,
                  font=("DejaVu Sans", 8), anchor="w").place(x=22, y=214, width=496, height=14)
         self._was_running = False
+        self._was_listening = False
 
     # -- handlers (main thread only) ------------------------------------
     def _on_run(self) -> None:
@@ -235,14 +236,34 @@ class ControlWindow:
             self.root.after(100, self._poll_status)
 
     def _poll_status(self) -> None:
+        session = getattr(self.controller, "session", None)
+        listening = getattr(session, "listening_level", None) is not None
         if self.controller.running:
+            if listening:
+                self._was_listening = True
+                self._status.config(text="● Listening…", fg="#FBBF24")
+            elif getattr(self, "_was_listening", False):
+                self._was_listening = False
+                self._status.config(text="● Running…", fg="#FBBF24")
             self.root.after(100, self._poll_status)
             return
         if self._was_running:
+            # A finished run's summary takes precedence over the
+            # listening indicator (and over the idle Ready state).
             self._was_running = False
+            self._was_listening = False
             self._status.config(
                 text="● " + _result_summary(self.controller.last_result),
                 fg="#34D399")
+            return
+        if listening:
+            self._was_listening = True
+            self._status.config(text="● Listening…", fg="#FBBF24")
+            self.root.after(100, self._poll_status)
+            return
+        if getattr(self, "_was_listening", False):
+            self._was_listening = False
+            self._status.config(text="● Ready", fg="#34D399")
 
     def _on_stop(self) -> None:
         self.controller.stop()
