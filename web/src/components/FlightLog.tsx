@@ -14,10 +14,31 @@ import {
   turnStatusLabel,
   type Tone,
 } from "../format";
-import { ActionGlyph, AlertIcon, CheckIcon, PauseIcon } from "../icons";
+import { ActionGlyph, AlertIcon, BrandGlyph, CheckIcon, PauseIcon } from "../icons";
 import { useNow } from "../hooks/useNow";
-import cursorArt from "../assets/cursor.png";
-import bloom from "../assets/bloom.png";
+
+const OVERVIEW = [
+  {
+    id: "talk",
+    title: "Talk",
+    body: "Click Listen, press Ctrl+Space, or type below. Voice runs on local Hex Parakeet STT.",
+  },
+  {
+    id: "sees",
+    title: "It sees",
+    body: "Fresh frames only when things change. No frame retention by default.",
+  },
+  {
+    id: "acts",
+    title: "It acts",
+    body: "OpenCode Go plans with Dexter grounding — one verified move at a time.",
+  },
+  {
+    id: "charge",
+    title: "You stay in charge",
+    body: "It asks before it sends, deletes, or acts somewhere irreversible. Esc Esc hands control back.",
+  },
+] as const;
 
 const STARTERS = [
   {
@@ -49,9 +70,10 @@ interface FlightLogProps {
   turns: Turn[];
   state: SessionState;
   onPickPrompt: (text: string) => void;
+  onOpenSettings: () => void;
 }
 
-export function FlightLog({ turns, state, onPickPrompt }: FlightLogProps) {
+export function FlightLog({ turns, state, onPickPrompt, onOpenSettings }: FlightLogProps) {
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const stickRef = useRef(true);
   const prevKeyRef = useRef("");
@@ -136,6 +158,32 @@ export function FlightLog({ turns, state, onPickPrompt }: FlightLogProps) {
         </div>
       </div>
 
+      {state.isMock && (
+        <div
+          className={`mockBanner ${state.mockBlocked ? "mockBanner--blocked" : "mockBanner--demo"}`}
+          role="status"
+          aria-live="polite"
+        >
+          <div className="mockBanner__text">
+            <strong>
+              {state.mockBlocked
+                ? "No real planner configured — running on mock is blocked"
+                : "Offline mock planner (demo) — results are not verified"}
+            </strong>
+            <span>
+              {state.mockBlocked
+                ? (state.hasApiKey
+                  ? "A saved API key was detected; open Settings and save a real backend/model to enable tasks."
+                  : "Open Settings and add an OpenCode Go API key (default: DeepSeek V4.1 Flash 1214) or configure Dexter / an OpenAI-compatible backend.")
+                : "Mock runs simulate actions and are never reported as verified completions."}
+            </span>
+          </div>
+          <button type="button" className="mockBanner__btn" onClick={onOpenSettings}>
+            Open Settings
+          </button>
+        </div>
+      )}
+
       <div
         className="flight__scroll"
         ref={scrollRef}
@@ -173,11 +221,13 @@ function EmptyState({ onPickPrompt }: { onPickPrompt: (text: string) => void }) 
     <div className="empty">
       <div className="empty__art" aria-hidden="true">
         <span className="empty__halo" />
-        <img src={cursorArt} alt="" className="empty__cursor" draggable={false} />
         <span className="empty__orbit empty__orbit--one" />
         <span className="empty__orbit empty__orbit--two" />
         <span className="empty__spark empty__spark--a" />
         <span className="empty__spark empty__spark--b" />
+        <span className="empty__mark">
+          <BrandGlyph size={72} />
+        </span>
       </div>
       <div className="empty__copy">
         <h2>What should we get done?</h2>
@@ -201,12 +251,30 @@ function EmptyState({ onPickPrompt }: { onPickPrompt: (text: string) => void }) 
           </button>
         ))}
       </div>
+      <div className="onboarding" role="list" aria-label="How OpenSkydive works">
+        {OVERVIEW.map((item) => (
+          <div
+            key={item.id}
+            role="listitem"
+            className={`onboarding__card onboarding__card--${item.id}`}
+          >
+            <span className="onboarding__title">{item.title}</span>
+            <span className="onboarding__body">{item.body}</span>
+          </div>
+        ))}
+      </div>
     </div>
   );
 }
 
 function TurnBlock({ turn, index }: { turn: Turn; index: number }) {
   const active = turn.status === "running";
+  const failedContext: false | { blocked?: boolean; demo?: boolean } =
+    turn.status === "blocked"
+      ? { blocked: true, demo: Boolean(turn.demo) }
+      : turn.demo
+        ? { demo: true }
+        : false;
   const now = useNow(active, 150);
   const displayEvents = turn.events;
   const elapsed =
@@ -236,7 +304,7 @@ function TurnBlock({ turn, index }: { turn: Turn; index: number }) {
       <div className="response">
         <div className="response__byline">
           <span className="miniAvatar" aria-hidden="true">
-            <img src={bloom} alt="" draggable={false} />
+            <BrandGlyph size={18} />
           </span>
           <span className="response__name">OpenSkydive</span>
           <span className={`turnBadge turnBadge--${turn.status}`}>
@@ -251,7 +319,12 @@ function TurnBlock({ turn, index }: { turn: Turn; index: number }) {
         {(displayEvents.length > 0 || active) && (
           <ol className="timeline">
             {displayEvents.map((ev, i) => (
-              <TimelineItem key={`${ev.kind}-${ev.ts}-${i}`} ev={ev} index={i} />
+              <TimelineItem
+                key={`${ev.kind}-${ev.ts}-${i}`}
+                ev={ev}
+                index={i}
+                context={failedContext || undefined}
+              />
             ))}
             {active && (
               <li className="timeline__item timeline__item--thinking">
@@ -273,8 +346,16 @@ function TurnBlock({ turn, index }: { turn: Turn; index: number }) {
   );
 }
 
-function TimelineItem({ ev, index }: { ev: SessionEvent; index: number }) {
-  const pres = presentEvent(ev);
+function TimelineItem({
+  ev,
+  index,
+  context,
+}: {
+  ev: SessionEvent;
+  index: number;
+  context?: { blocked?: boolean; demo?: boolean };
+}) {
+  const pres = presentEvent(ev, context);
   if (ev.kind === "steer") {
     return (
       <li className="timeline__item timeline__item--steer" style={{ "--i": index } as CSSProperties}>
@@ -341,11 +422,24 @@ function ThinkingLabel({ elapsed }: { elapsed: number }) {
 function TurnReceipt({ turn, elapsed }: { turn: Turn; elapsed: number }) {
   let tone: Tone = "done";
   let icon = <CheckIcon size={15} />;
+  const hasFailures =
+    turn.blocked.length > 0 ||
+    turn.denied.length > 0 ||
+    turn.events.some((e) => e.kind === "action-failed" || e.kind === "error" || e.kind === "provider-error");
   if (turn.status === "stopped") {
     tone = "paused";
     icon = <PauseIcon size={15} />;
   } else if (turn.status === "error") {
     tone = "danger";
+    icon = <AlertIcon size={15} />;
+  } else if (turn.status === "blocked") {
+    tone = turn.demo ? "warn" : "danger";
+    icon = <AlertIcon size={15} />;
+  } else if (turn.demo) {
+    tone = "warn";
+    icon = <AlertIcon size={15} />;
+  } else if (hasFailures) {
+    tone = "warn";
     icon = <AlertIcon size={15} />;
   }
   const summary = turn.summary || (turn.status === "error" ? turn.error || "Something went wrong." : "Finished.");
