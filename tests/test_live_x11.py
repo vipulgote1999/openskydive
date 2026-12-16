@@ -141,5 +141,47 @@ class TestLiveX11SecondScreen(unittest.TestCase):
         self.assertTrue(frame.encoded.startswith(b"\x89PNG\r\n\x1a\n"))
 
 
+@unittest.skipUnless(
+    LIVE and os.environ.get("OPENSKYDIVE_LIVE_X11_DRAG") == "1"
+    and shutil.which("openbox"),
+    "needs 2nd gate OPENSKYDIVE_LIVE_X11_DRAG=1 + openbox (Xvfb wrapper)")
+class TestLiveX11Drag(unittest.TestCase):
+    def _xterm_geometry(self):
+        import re
+        out = subprocess.run(["xdotool", "getactivewindow", "getwindowgeometry"],
+                             capture_output=True, text=True, timeout=15)
+        m = re.search(r"Position: (-?\d+),(-?\d+)", out.stdout)
+        g = re.search(r"Geometry: (\d+)x(\d+)", out.stdout)
+        self.assertIsNotNone(m, out.stdout + out.stderr)
+        self.assertIsNotNone(g, out.stdout + out.stderr)
+        return (int(m.group(1)), int(m.group(2)),
+                int(g.group(1)), int(g.group(2)))
+
+    def test_xdotool_drag_moves_xterm_under_openbox(self):
+        from openskydive.actions import Action
+        from openskydive.input_backends import ActionExecutor, resolve_input_backend
+
+        wm = subprocess.Popen(["openbox"])
+        term = None
+        try:
+            time.sleep(2.0)
+            term = subprocess.Popen(["xterm", "-geometry", "80x24+50+50"])
+            time.sleep(3.0)
+            x, y, w, h = self._xterm_geometry()
+            backend, _ = resolve_input_backend("x11")
+            ex = ActionExecutor(backend, cursor_speed=4.0)
+            cx, ty = x + w // 2, y - 12  # titlebar sits above the client origin
+            ex.execute(Action("drag", {"x1": cx, "y1": ty,
+                                       "x": cx + 120, "y": ty + 80}))
+            time.sleep(1.0)
+            x2, y2, _w2, _h2 = self._xterm_geometry()
+            self.assertTrue(abs(x2 - x) > 40 or abs(y2 - y) > 40,
+                            f"xterm did not move: ({x},{y}) -> ({x2},{y2})")
+        finally:
+            if term is not None:
+                term.terminate()
+            wm.terminate()
+
+
 if __name__ == "__main__":
     unittest.main()
