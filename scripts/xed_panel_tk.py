@@ -5,7 +5,7 @@ Builds a real AgentSession (x11 frame source, X11 input, MockProvider,
 HeadlessOverlay), embeds ControlWindow as a Frame inside a Tk root
 (same pattern as scripts/host_notes_app.py), prefills the instruction
 from $OPENSKYDIVE_PANEL_INSTRUCTION (default "click at 960, 540"), then
-prints the root window's XID (root.winfo_id()) as a bare integer line on
+prints the top-level (wm frame) window's XID as a bare integer line on
 stdout and flushes — the xed plugin reads that line and reparents this
 window into its Gtk.Socket via socket.add_id(xid).
 
@@ -79,8 +79,15 @@ def main() -> int:
     root.update_idletasks()
     root.update()
 
-    print(root.winfo_id(), flush=True)
-    _log(f"announced XID {root.winfo_id()} on stdout; entering mainloop")
+    # Embed the FRAME (top-level) window, not root.winfo_id(): on
+    # this Tk build winfo_id() is a CHILD of the shell window, and
+    # socket.add_id(child) plugs the child while the decorated
+    # top-level keeps floating with duplicated rendering
+    # (live-verified: winfo_id …824 vs xdotool WINDOW …825;
+    # `wm frame` returns the top-level …825).
+    xid = int(root.tk.call("wm", "frame", root._w), 16)
+    print(xid, flush=True)
+    _log(f"announced XID {xid} (wm frame) on stdout; entering mainloop")
 
     try:
         root.mainloop()
