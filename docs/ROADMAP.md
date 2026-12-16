@@ -385,6 +385,16 @@ re-perceive) and records elapsed/step latency; live-verified PASS
 under Xvfb (step median dominated by the 1fps producer cadence).
 Recorded in BENCHMARKS.
 
+## Loop 41 — realtime session integration + Dexter CPU probe (done, ongoing cycle)
+
+The realtime-audio adapter now drives a full AgentSession loop
+(fake transport function-call click executed, then planner-done).
+Dexter server probe: its runner passes the device string to
+`torch.device(device)` generically (config.py also has an MLX
+path), so a CPU device is code-supported but undocumented upstream
+(README shows only mlx/cuda launches); inference still not attempted
+here (4.4GB weights + torch runtime impractical in this env).
+
 ## Permanently out of scope (unchanged)
 
 macOS/Windows, proprietary OpenAI code/models/benchmark claims,
