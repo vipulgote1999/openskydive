@@ -281,6 +281,39 @@ class AgentSession:
         except Exception:
             return None
 
+    def _sync_provider_pointer(self, frame) -> None:
+        """Forward the real cursor position (normalized to the frame)
+        to providers that consume it (Dexter's observation ``state``).
+        Best-effort; walked through hybrid/fallback wrappers."""
+        width = getattr(frame, "width", 0) or 0
+        if not width:
+            return
+        pos = self._safe_pointer()
+        if pos is None:
+            return
+        try:
+            nx = min(max(float(pos[0]) / width, 0.0), 1.0)
+            ny = min(max(float(pos[1]) / max(1, getattr(frame, "height", 0)),
+                         0.0), 1.0)
+        except Exception:
+            return
+
+        def walk(p, depth=0):
+            if p is None or depth > 6:
+                return
+            setter = getattr(p, "set_pointer_norm", None)
+            if callable(setter):
+                try:
+                    setter(nx, ny)
+                except Exception:
+                    pass
+            for attr in ("realtime", "llm"):
+                walk(getattr(p, attr, None), depth + 1)
+            for sub in (getattr(p, "providers", None) or []):
+                walk(sub, depth + 1)
+
+        walk(self.provider)
+
     def _takeover_detected(self) -> bool:
         if getattr(self.input_backend, "user_moved", False):
             return True
@@ -637,6 +670,7 @@ class AgentSession:
                     action = pending.popleft()
                 else:
                     try:
+                        self._sync_provider_pointer(current)
                         actions, timed_out, terr = self._plan_with_timeout(
                             instruction, current, list(seen), frames=list(recent))
                     except Exception as exc:
