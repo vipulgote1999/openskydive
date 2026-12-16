@@ -111,6 +111,24 @@ class AgentSession:
         self.frame_source = frame_source
         self.input_backend = input_backend
         self.provider = provider
+        # Planner-visible window list (computer-use review steal #1):
+        # read lazily per plan call; failures are ignored provider-
+        # side, so this is safe for every backend (Wayland raises
+        # inside the lister -> context block omitted). Assigned
+        # recursively through hybrid/fallback wrappers.
+        def _wire_windows(p):
+            try:
+                p.window_lister = input_backend.list_windows
+            except Exception:
+                pass
+            for _sub in (getattr(p, "llm", None),
+                         getattr(p, "realtime", None)):
+                if _sub is not None:
+                    _wire_windows(_sub)
+            for _sub in getattr(p, "providers", []) or []:
+                _wire_windows(_sub)
+
+        _wire_windows(provider)
         self.guard = guard or SafetyGuard()
         self.overlay = overlay
         self.speech_output = speech_output
