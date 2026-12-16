@@ -363,6 +363,93 @@ class TestHybridProvider(unittest.TestCase):
         self.assertEqual(llm.calls, [])
 
 
+class TestPlannedHybridProvider(unittest.TestCase):
+    def _setup(self):
+        from openskydive.providers import PlannedHybridProvider
+
+        class FakeLLM:
+            name = "llm"
+
+            def __init__(self):
+                self.plan_task_calls = 0
+
+            def plan(self, instruction, frame, history):
+                raise AssertionError("planned hybrid must use plan_task, not plan")
+
+            def plan_task(self, instruction, frame, history):
+                self.plan_task_calls += 1
+                return [Action("open_app", {"app": "editor"}),
+                        Action("click", {"x": 1, "y": 2, "target": "Save button"}),
+                        Action("type", {"text": "hello\n"})]
+
+        class FakeDexter:
+            name = "dexter"
+            execute_chunk = True
+
+            def __init__(self):
+                self.instructions = []
+
+            def plan(self, instruction, frame, history):
+                self.instructions.append(instruction)
+                return [Action("move", {"x": 5, "y": 5}),
+                        Action("click", {"x": 5, "y": 5})]
+
+            def plan_stream(self, instruction, frames, history):
+                return self.plan(instruction, frames[-1], history)
+
+        llm, dex = FakeLLM(), FakeDexter()
+        return PlannedHybridProvider(dex, llm), llm, dex
+
+    def test_llm_plans_once_dexter_grounds_pointer_steps(self):
+        h, llm, dex = self._setup()
+        instr = "open editor and click Save and type hello"
+        a1 = h.plan(instr, FRAME, [])
+        self.assertEqual([a.kind for a in a1], ["open_app"])
+        a2 = h.plan(instr, FRAME, ["open_app app='editor'"])
+        self.assertEqual([a.kind for a in a2], ["move"])  # dexter grounding
+        a3 = h.plan(instr, FRAME, ["open_app app='editor'", "move x=5 y=5"])
+        self.assertEqual([a.kind for a in a3], ["click"])  # dexter pending
+        a4 = h.plan(instr, FRAME, ["open_app app='editor'", "click x=5 y=5"])
+        self.assertEqual([a.kind for a in a4], ["type"])   # planned passthrough
+        a5 = h.plan(instr, FRAME, ["type text='hello\\n'"])
+        self.assertEqual(a5, [])  # done
+        self.assertEqual(llm.plan_task_calls, 1)  # planned ONCE
+        self.assertEqual(len(dex.instructions), 1)  # grounded once
+        self.assertIn("Save", dex.instructions[0])
+
+    def test_dexter_failure_falls_back_to_planned_coords(self):
+        from openskydive.providers import PlannedHybridProvider
+
+        class BadDexter:
+            name = "dexter"
+
+            def plan(self, instruction, frame, history):
+                raise RuntimeError("dexter down")
+
+        class FakeLLM:
+            name = "llm"
+
+            def plan_task(self, instruction, frame, history):
+                return [Action("click", {"x": 42, "y": 77})]
+
+        h = PlannedHybridProvider(BadDexter(), FakeLLM())
+        acts = h.plan("click the thing", FRAME, [])
+        self.assertEqual([(a.kind, a.args["x"]) for a in acts],
+                         [("click", 42)])
+
+    def test_plan_task_prompt_asks_full_list(self):
+        captured = []
+
+        def transport(payload):
+            captured.append(payload)
+            return {"choices": [{"message": {"content": '{"actions": []}'}}]}
+
+        provider = OpenAICompatibleProvider("k", transport=transport)
+        provider.plan_task("open editor and type hello", FRAME, [])
+        system = captured[0]["messages"][0]["content"].lower()
+        self.assertIn("complete ordered list", system)
+
+
 class TestRealtimeAudioProvider(unittest.TestCase):
     def test_plan_text_path_maps_function_calls(self):
         sent = []
