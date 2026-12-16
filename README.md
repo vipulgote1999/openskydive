@@ -35,8 +35,11 @@ python3 -m openskydive --instruction "open editor, circle the save button and ty
 OPENAI_API_KEY=... OPENAI_MODEL=... \
   python3 -m openskydive --backend openai-compatible --instruction "click Apply"
 
-# Interactive REPL (also: /voice /speed 2 /stop /resume /quit; lines typed while running queue as type-ahead):
+# Interactive REPL (also: /voice /speed 2 /stop /resume /quit; lines typed while running steer the task):
 python3 -m openskydive
+
+# GUI control window (instruction entry, Run/Stop, cursor speed; needs tkinter + DISPLAY):
+python3 -m openskydive --gui
 
 # Or install as a command:
 python3 -m pip install -e .    # provides `openskydive`
