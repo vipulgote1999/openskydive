@@ -974,3 +974,20 @@ autonomous Calc data entry do not yet — the live model needs
 focus management (windowactivate after launch) and steadier
 grounding than deepseek-v4.1-flash at seconds-per-step provides
 on a busy real desktop.
+
+## Live planned-hybrid run — deepseek plans once, Dexter grounds (recorded 2026-12-16)
+
+PlannedHybridProvider: deepseek-v4.1-flash `plan_task` once per task,
+pointer steps re-grounded live by Dexter-1 (~0.65 s/call), type/open/
+annotate steps pass through as planned. Real X11 frames, visible
+TkOverlay, synthetic input.
+
+```
+center-click:      executed=[click 957,542] stopped=planner-done elapsed=4.6s llm_plan_task_calls=1 dexter_calls=1
+open-circle-type:  executed=[open_app xed, wait 2, key alt+F10, wait 1, move 547,840 (dexter-grounded), type 'hello', wait 1, annotate 'Save button' r60 @200,164] stopped=planner-done elapsed=54.0s llm_plan_task_calls=1 dexter_calls=1
+```
+
+Vs per-step deepseek planning (same multi-step task previously hit
+the 150 s deadline with repeated clicks): one LLM call total and
+clean termination. Remaining latency is the single plan call itself
+plus Dexter calls and executor pacing.
