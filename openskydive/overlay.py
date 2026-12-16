@@ -182,6 +182,175 @@ def _glyph_ink_rect(bb, ch: str, ascent: int, descent: int, pad: int = 1):
     return (rx0, ry0, rx1, ry1)
 
 
+_FT_CACHE: dict = {}
+
+
+def _ft_context():
+    """Lazy FreeType context (lib + face at 100px) or None. Struct
+    layouts verified against the system freetype.h (FT_Short fields
+    in FT_FaceRec — FT_Long there was the earlier probe's bug)."""
+    if "ctx" in _FT_CACHE:
+        return _FT_CACHE["ctx"]
+    ctx = None
+    try:
+        import ctypes
+        ft = None
+        for name in ("libfreetype.so.6", "libfreetype.so"):
+            try:
+                ft = ctypes.CDLL(name)
+                break
+            except OSError:
+                continue
+        if ft is None:
+            raise OSError("libfreetype unavailable")
+
+        class FTVector(ctypes.Structure):
+            _fields_ = [("x", ctypes.c_long), ("y", ctypes.c_long)]
+
+        class FTGeneric(ctypes.Structure):
+            _fields_ = [("data", ctypes.c_void_p),
+                        ("finalizer", ctypes.c_void_p)]
+
+        class FTBBox(ctypes.Structure):
+            _fields_ = [(n, ctypes.c_long)
+                        for n in ("xMin", "yMin", "xMax", "yMax")]
+
+        class FTGlyphMetrics(ctypes.Structure):
+            _fields_ = [(n, ctypes.c_long) for n in (
+                "width", "height", "horiBearingX", "horiBearingY",
+                "horiAdvance", "vertBearingX", "vertBearingY",
+                "vertAdvance")]
+
+        class FTBitmap(ctypes.Structure):
+            _fields_ = [("rows", ctypes.c_uint), ("width", ctypes.c_uint),
+                        ("pitch", ctypes.c_int),
+                        ("buffer", ctypes.POINTER(ctypes.c_ubyte)),
+                        ("num_grays", ctypes.c_ushort),
+                        ("pixel_mode", ctypes.c_ubyte),
+                        ("palette_mode", ctypes.c_ubyte),
+                        ("palette", ctypes.c_void_p)]
+
+        class FTGlyphSlotRec(ctypes.Structure):
+            _fields_ = [("library", ctypes.c_void_p), ("face", ctypes.c_void_p),
+                        ("next", ctypes.c_void_p),
+                        ("glyph_index", ctypes.c_uint),
+                        ("generic", FTGeneric), ("metrics", FTGlyphMetrics),
+                        ("linearHoriAdvance", ctypes.c_long),
+                        ("linearVertAdvance", ctypes.c_long),
+                        ("advance", FTVector), ("format", ctypes.c_uint),
+                        ("bitmap", FTBitmap), ("bitmap_left", ctypes.c_int),
+                        ("bitmap_top", ctypes.c_int)]
+
+        class FTFaceRec(ctypes.Structure):
+            _fields_ = [("num_faces", ctypes.c_long),
+                        ("face_index", ctypes.c_long),
+                        ("face_flags", ctypes.c_long),
+                        ("style_flags", ctypes.c_long),
+                        ("num_glyphs", ctypes.c_long),
+                        ("family_name", ctypes.c_char_p),
+                        ("style_name", ctypes.c_char_p),
+                        ("num_fixed_sizes", ctypes.c_int),
+                        ("available_sizes", ctypes.c_void_p),
+                        ("num_charmaps", ctypes.c_int),
+                        ("charmaps", ctypes.c_void_p),
+                        ("generic", FTGeneric), ("bbox", FTBBox),
+                        ("units_per_EM", ctypes.c_ushort),
+                        ("ascender", ctypes.c_short),
+                        ("descender", ctypes.c_short),
+                        ("height", ctypes.c_short),
+                        ("max_advance_width", ctypes.c_short),
+                        ("max_advance_height", ctypes.c_short),
+                        ("underline_position", ctypes.c_short),
+                        ("underline_thickness", ctypes.c_short),
+                        ("glyph", ctypes.POINTER(FTGlyphSlotRec)),
+                        ("size", ctypes.c_void_p), ("charmap", ctypes.c_void_p)]
+
+        lib = ctypes.c_void_p()
+        ft.FT_Init_FreeType.restype = ctypes.c_int
+        ft.FT_Init_FreeType.argtypes = [ctypes.POINTER(ctypes.c_void_p)]
+        if ft.FT_Init_FreeType(ctypes.byref(lib)) != 0:
+            raise OSError("FT_Init_FreeType failed")
+        ft.FT_New_Face.restype = ctypes.c_int
+        ft.FT_New_Face.argtypes = [ctypes.c_void_p, ctypes.c_char_p,
+                                   ctypes.c_long,
+                                   ctypes.POINTER(ctypes.c_void_p)]
+        face = ctypes.c_void_p()
+        font_path = None
+        for cand in ("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+                     "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+                     "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
+                     "/usr/share/fonts/TTF/DejaVuSans.ttf"):
+            if os.path.exists(cand):
+                font_path = cand
+                break
+        if font_path is None or ft.FT_New_Face(
+                lib, font_path.encode(), 0, ctypes.byref(face)) != 0:
+            raise OSError("no usable font face")
+        ft.FT_Set_Pixel_Sizes.argtypes = [ctypes.c_void_p, ctypes.c_uint,
+                                          ctypes.c_uint]
+        if ft.FT_Set_Pixel_Sizes(face, 0, 100) != 0:
+            raise OSError("FT_Set_Pixel_Sizes failed")
+        ft.FT_Load_Char.restype = ctypes.c_int
+        ft.FT_Load_Char.argtypes = [ctypes.c_void_p, ctypes.c_ulong,
+                                    ctypes.c_int32]
+        ctx = (ft, face, FTFaceRec, ctypes)
+    except Exception:
+        ctx = None
+    _FT_CACHE["ctx"] = ctx
+    return ctx
+
+
+def _ft_glyph_fractions(ch: str):
+    """True ink fractions for one glyph from FreeType bitmap metrics:
+    left/width as fractions of advance, top/height as fractions of
+    the font ascender (at 100px). None when FreeType/a font is
+    unavailable or the glyph has no ink (e.g. space)."""
+    ctx = _ft_context()
+    if ctx is None or not ch:
+        return None
+    ft, face, FTFaceRec, ctypes = ctx
+    try:
+        if ft.FT_Load_Char(face, ord(ch), 0) != 0:
+            return None
+        frec = ctypes.cast(face, ctypes.POINTER(FTFaceRec)).contents
+        slot = frec.glyph.contents
+        adv = slot.metrics.horiAdvance / 64.0
+        if adv <= 0 or slot.bitmap.width == 0 or slot.bitmap.rows == 0:
+            return None
+        ascent_px = frec.ascender * 100.0 / frec.units_per_EM
+        if ascent_px <= 0:
+            return None
+        return {"left": slot.bitmap_left / adv,
+                "width": slot.bitmap.width / adv,
+                "top": slot.bitmap_top / ascent_px,
+                "height": slot.bitmap.rows / ascent_px}
+    except Exception:
+        return None
+
+
+def _ink_rect_from_fractions(bb, fr, ascent: int, descent: int, pad: int = 1):
+    """Map FreeType ink fractions onto a Tk cell bbox (probed:
+    bbox = [pen-1, pen+advance+1] x [top, top+ascent+descent])."""
+    import math
+    if not fr:
+        return None
+    x1, y1, x2, y2 = bb
+    pen_x = x1 + 1
+    cell_w = max(1, (x2 - x1) - 2)
+    baseline = y1 + ascent
+    ix0 = pen_x + fr["left"] * cell_w
+    ix1 = ix0 + fr["width"] * cell_w
+    iy0 = baseline - fr["top"] * ascent
+    iy1 = iy0 + fr["height"] * ascent
+    rx0 = max(x1 - 2, int(math.floor(ix0)) - pad)
+    rx1 = min(x2 + 2, int(math.ceil(ix1)) + pad)
+    ry0 = max(y1 - 2, int(math.floor(iy0)) - pad)
+    ry1 = min(y2 + 2, int(math.ceil(iy1)) + pad)
+    if rx1 <= rx0 or ry1 <= ry0:
+        return None
+    return (rx0, ry0, rx1, ry1)
+
+
 def _oval_ring_rects(x1, y1, x2, y2, stroke_width: float = 4.0
                      ) -> list[tuple[int, int, int, int]]:
     """Glyph-perfect (per-row) rectangles covering an oval's stroke
@@ -772,9 +941,18 @@ class TkOverlay:
                     if len(txt) == 1:
                         bb = self.canvas.bbox(item)
                         if bb:
-                            ink = _glyph_ink_rect(
-                                bb, txt, self._glyph_ascent,
-                                self._glyph_descent)
+                            # True FreeType ink fractions first; the
+                            # Tk-metrics heuristic is the fallback.
+                            ink = None
+                            fr = _ft_glyph_fractions(txt)
+                            if fr:
+                                ink = _ink_rect_from_fractions(
+                                    bb, fr, self._glyph_ascent,
+                                    self._glyph_descent)
+                            if ink is None:
+                                ink = _glyph_ink_rect(
+                                    bb, txt, self._glyph_ascent,
+                                    self._glyph_descent)
                             if ink:
                                 rects.append((ink[0], ink[1],
                                               ink[2] - ink[0], ink[3] - ink[1]))
