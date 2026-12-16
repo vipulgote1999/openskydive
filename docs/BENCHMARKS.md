@@ -1529,3 +1529,62 @@ D1-Omni live verification (downloaded GGUF + llama.cpp b13361 Vulkan):
   D1-Omni works for millisecond single-pass 3x3-grid clicks and native
   audio decisions (~0.2-0.5s/step) but is coarse (~1/3-screen); use it
   as a triage/audio front-end, not precise multi-step control.
+
+### Freefall-inspired capability pass (2026-12-16)
+
+Reviewed the open-source Freefall app (`github.com/walidboulanouar/freefall`,
+MIT, commit `2c67a77`) from its complete public source tree (Python brain,
+Swift menu-bar app, Rust Linux/Windows preview clients). No binary
+decompilation was needed: Ghidra MCP was available but the source answered
+the architecture/feature questions. Full analysis and feature matrix are in
+`docs/FREEFALL-ANALYSIS.md`.
+
+Implemented in OpenSkydive in this pass:
+- **Instant command router** (`openskydive/instant.py`): conservative local
+  grammar for scroll/pages, next/previous tab, zoom, `press` chords,
+  click/double/right-click at the pointer, quoted/guarded `type`, safe
+  `open`, and 15-second `again` / `a little more`, executed through the same
+  safety guard, modes and executor with no provider call. Live CLI check:
+  `openskydive --instruction "scroll down 2"` →
+  `instant — matched scroll without a model call`, `executed scroll
+  amount=2 direction='down'`, `planner-done — instant command completed
+  without a model call`, `planned=1 executed=1` (0 provider calls; unit
+  tests use a counting provider). `--no-instant-commands` disables it.
+- **Control modes** (`--mode drive|dry-run|guide`): validated
+  `SessionConfig.mode`, `AgentSession.set_mode`; dry-run records
+  `would_execute` previews and emits `dry-run` events while still allowing
+  overlay/speak; Guide refuses acting commands with `guide-refused` and only
+  allows annotate/overlay/speak; prompt-based providers receive mode hints.
+  Live CLI dry-run check on "open editor, circle the save button and type
+  hello": `planned=3 executed=1 dry_run=2` (overlay executed, open_app/type
+  previewed only). Web UI exposes a Drive/Dry-run/Guide mode switch and
+  rejects mode changes while running.
+- **Optional fast decision layer** (`openskydive/decide.py`): typed
+  `Question`/`Answer`/`Decider` contract with predicate/choice/score
+  questions (`addressed_to_agent`, `step_done`, `risk`, `needs_replan`,
+  `target`), offline `LocalDecider` heuristics and structured
+  `OpenAICompatibleDecider`. CLI `--decider off|local|openai-compatible`
+  (or `OPENSKYDIVE_DECIDER`) enables the `addressed_to_agent` gate for
+  `--voice-stream` partial/final transcripts (threshold 0.5, fail-open on
+  decider errors); tests cover acceptance of commands, skipping background
+  chatter, threshold edge and errors.
+- **Risky-action approval card in the web UI**: `SessionConfig.confirm_via_ui`
+  routes `SafetyGuard.confirmer` to the browser (`confirm_request` /
+  `confirm_resolved` SSE + `POST /api/confirm`, `pendingConfirm` in
+  snapshots); 30s auto-deny default, and Stop denies any pending approval.
+  `tests/test_webui.py` covers approve, wrong id, timeout auto-deny and
+  stop-cancels-pending.
+- **Secret redaction** (`openskydive/redact.py`): scrubs configured env
+  secrets (≥8 chars, longest-first), `Authorization: Bearer/Basic`, URL
+  credentials, signed/query key params, and common token shapes from
+  provider error paths (OpenAI-compatible, Dexter, d1-Omni).
+- **Web Flight Deck live QA** (isolated Xvfb `:97`, Chrome app 1280x880,
+  scripted session, port 9147): idle/empty, mode switch to dry-run and
+  guide (API state + orb copy verified), running (amber orb, disabled mode
+  switch, thinking shimmer, Stop now, composer stop state), completed
+  timeline/receipt, API smoke (run/steer/stop/speed/mode 409 while running),
+  and 760px narrow single-column layout all passed with no clipping or
+  overlap. Screenshots retained at `/tmp/opencode/webui-qa/`; the
+  `assets/screenshot-gui.png` README capture was replaced with the 1280x880
+  Flight Deck completion view.
+- Full headless test suite after the changes: **542 tests OK (skipped=42)**.
