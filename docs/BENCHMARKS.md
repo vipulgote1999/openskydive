@@ -509,3 +509,27 @@ OK
 warn: terminal.c:2034: slave exited with signal 1 (Hangup)
 warn: terminal.c:2034: slave exited with signal 1 (Hangup)
 ```
+
+## Loop 54 portal HTTP-provider session loop (recorded)
+
+Gated live full-session test: PortalFrameSource + OpenAICompatibleProvider over fixture server socket + wlvirtual typing into foot:
+
+```
+test_http_provider_drives_portal_session_loop (tests.test_live_wayland.TestLivePortalHttpSession.test_http_provider_drives_portal_session_loop) ... warn: wayland.c:1854: compositor does not implement the xdg-toplevel-icon protocol
+/data/data/com.termux/files/home/openskydive/tests/test_live_wayland.py:432: ResourceWarning: unclosed file <_io.TextIOWrapper name='/data/data/com.termux/files/usr/tmp/tmppak7nrj8/proof.txt' mode='r' encoding='utf-8'>
+  self.assertEqual(open(proof).read().strip(), "portal-http")
+ResourceWarning: Enable tracemalloc to get the object allocation traceback
+/data/data/com.termux/files/usr/lib/python3.13/subprocess.py:1140: ResourceWarning: subprocess 29631 is still running
+  _warn("subprocess %s is still running" % self.pid,
+ResourceWarning: Enable tracemalloc to get the object allocation traceback
+/data/data/com.termux/files/usr/lib/python3.13/unittest/case.py:606: ResourceWarning: unclosed <socket.socket fd=3, family=1, type=1, proto=0, raddr=/data/data/com.termux/files/home/.runtime/wayland-1>
+  if method() is not None:
+ResourceWarning: Enable tracemalloc to get the object allocation traceback
+ok
+
+----------------------------------------------------------------------
+Ran 1 test in 122.618s
+
+OK
+warn: terminal.c:2034: slave exited with signal 1 (Hangup)
+```

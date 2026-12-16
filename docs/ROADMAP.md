@@ -487,6 +487,15 @@ per class (24/class total). Unseen variants still inherit signal
 via shared n-grams. Still a tiny toy model — production ML
 remains not-done (F11).
 
+## Loop 54 — portal HTTP-provider session loop (done, ongoing cycle)
+
+A full AgentSession over PortalFrameSource driven by
+OpenAICompatibleProvider against the shipped fixture server on a
+real localhost socket typed an echo proof into foot via wlvirtual
+(live-verified; 122s incl. slow first-frame linking). Portal
+default capture timeout raised 15s->30s after the measured slow
+first-link on this host.
+
 ## Permanently out of scope (unchanged)
 
 macOS/Windows, proprietary OpenAI code/models/benchmark claims,
