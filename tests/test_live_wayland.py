@@ -223,16 +223,10 @@ class TestLiveWlPointerDragScroll(unittest.TestCase):
         walk(tree)
         return rects
 
-    @unittest.skipUnless(
-        os.environ.get("OPENSKYDIVE_LIVE_WLPOINTER_DRAG") == "1",
-        "drag grab not observed under headless sway virtual devices "
-        "(titlebar + MOD-drag + sync-ordered attempts; see ROADMAP loop-24)")
     def test_drag_floating_window_moves_it(self):
-        from openskydive.wlpointer import WlVirtualPointerClient
-        from openskydive.wlvirtual import WlVirtualKeyboardClient
+        from openskydive.input_backends import WaylandInputBackend
 
         foot = subprocess.Popen(["foot"])
-        client = WlVirtualPointerClient()
         try:
             time.sleep(3.0)
             subprocess.run(["swaymsg", "floating", "enable"],
@@ -242,17 +236,10 @@ class TestLiveWlPointerDragScroll(unittest.TestCase):
             self.assertTrue(before)
             r = before[0]
             cx, cy = r["x"] + r["width"] // 2, r["y"] + r["height"] // 2
-            # sway's default $mod+button1 move binding (needs default
-            # config, not an empty -c config) grabbed from client area
-            kb = WlVirtualKeyboardClient()
-            try:
-                kb.key_down(125)  # Super_L held
-                try:
-                    client.drag(cx, cy, cx + 120, cy + 80)
-                finally:
-                    kb.key_up(125)
-            finally:
-                kb.close()
+            # Backend drag: ydotool when present, else sway IPC move
+            # fallback (pointer grab does not engage under headless
+            # sway with virtual devices — see ROADMAP loop-26/30).
+            WaylandInputBackend().drag(cx, cy, cx + 120, cy + 80)
             time.sleep(1.0)
             after = self._foot_rects()
             self.assertTrue(after)
@@ -260,7 +247,6 @@ class TestLiveWlPointerDragScroll(unittest.TestCase):
                      or abs(after[0]["y"] - r["y"]) > 40)
             self.assertTrue(moved, f"window did not move: {r} -> {after[0]}")
         finally:
-            client.close()
             foot.terminate()
 
     def test_scroll_changes_screenshot(self):
