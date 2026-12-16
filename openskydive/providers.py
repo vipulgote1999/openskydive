@@ -824,6 +824,91 @@ class FallbackProvider:
             "all fallback providers failed: " + "; ".join(errors))
 
 
+# Instructions needing semantic planning/typing go to the chat LLM;
+# pure grounding (click/move/scroll/double/right) goes to Dexter
+# first (~0.65 s/call measured live vs seconds-scale chat calls).
+_LLM_RE = re.compile(
+    r"\b(type|typing|write|open|launch|circle|annotate|highlight|"
+    r"send|delete|press|fill|paste)\b", re.I)
+
+
+class HybridProvider:
+    """Dexter-first realtime routing: Dexter (on-device gesture
+    model, ~0.65 s/call) handles click/move/scroll grounding; the
+    chat LLM (e.g. deepseek via Go) handles typing, opening,
+    annotating and other semantic steps, and backs up Dexter when
+    it fails or returns nothing before anything has executed.
+    Once actions have executed, an empty result is respected as
+    planner-done (no second-guessing mid-task)."""
+
+    name = "hybrid"
+
+    def __init__(self, realtime=None, llm=None):
+        self.realtime = realtime
+        self.llm = llm
+        self.errors: list[str] = []
+
+    def _route(self, instruction):
+        if self.llm is not None and _LLM_RE.search(instruction or ""):
+            return self.llm, self.realtime
+        if self.realtime is not None:
+            return self.realtime, self.llm
+        return self.llm, None
+
+    @staticmethod
+    def _executed_any(history) -> bool:
+        return any(str(h) and not str(h).startswith(("user:", "agent:"))
+                   for h in history or [])
+
+    def _delegate(self, provider, instruction, frame, frames, history):
+        if frames:
+            stream = getattr(provider, "plan_stream", None)
+            if stream is not None:
+                return stream(instruction, frames, history)
+            return provider.plan(instruction, frames[-1], history)
+        return provider.plan(instruction, frame, history)
+
+    def _plan_routed(self, instruction, frame, frames, history):
+        primary, secondary = self._route(instruction)
+        if primary is None:
+            raise ProviderError("hybrid: no provider available")
+        errors = []
+        try:
+            acts = self._delegate(primary, instruction, frame, frames, history)
+        except Exception as exc:
+            errors.append(f"{getattr(primary, 'name', 'primary')}: {exc}")
+            acts = None
+        if acts:
+            return acts
+        # Empty (done/impossible) or failed: fall back only when
+        # nothing has executed yet this run.
+        if secondary is not None and not self._executed_any(history):
+            try:
+                return self._delegate(secondary, instruction, frame,
+                                      frames, history)
+            except Exception as exc:
+                errors.append(
+                    f"{getattr(secondary, 'name', 'secondary')}: {exc}")
+                if acts is None:
+                    self.errors = errors
+                    raise ProviderError(
+                        "all hybrid providers failed: " + "; ".join(errors))
+                return acts
+        if acts is None:
+            self.errors = errors
+            raise ProviderError(
+                "all hybrid providers failed: " + "; ".join(errors))
+        return acts
+
+    def plan(self, instruction, frame, history):
+        return self._plan_routed(instruction, frame, None, history)
+
+    def plan_stream(self, instruction, frames, history):
+        if not frames:
+            raise ProviderError("plan_stream needs at least one frame")
+        return self._plan_routed(instruction, frames[-1], list(frames), history)
+
+
 def _probe_dexter_ws(url: str, timeout: float = 5.0) -> str:
     """Real dexter check: complete the vla_protocol config handshake and
     return the served model name. (The old TCP-connect probe passed for
@@ -1010,6 +1095,28 @@ def resolve_provider(kind: str):
             provider.server_model = model
             return provider, f"dexter provider ({provider.url}, model={model})"
         return provider, f"dexter provider ({provider.url} via OPENSKYDIVE_DEXTER_CMD)"
+    if kind == "hybrid":
+        realtime = None
+        notes = []
+        try:
+            dex, note = resolve_provider("dexter")
+            realtime = dex
+            notes.append(note)
+        except Exception as exc:
+            notes.append(f"dexter unavailable ({exc})")
+        llm = None
+        if os.environ.get("OPENAI_API_KEY"):
+            try:
+                llm = OpenAICompatibleProvider.from_env()
+                notes.append("chat LLM (OPENAI_API_KEY set)")
+            except ProviderError as exc:
+                notes.append(f"chat LLM unavailable ({exc})")
+        if realtime is None and llm is None:
+            raise ProviderError(
+                "hybrid needs a Dexter server (OPENSKYDIVE_DEXTER_WS_URL) "
+                f"and/or OPENAI_API_KEY; not available: {'; '.join(notes)}")
+        return (HybridProvider(realtime, llm),
+                "hybrid provider (dexter-first): " + "; ".join(notes))
     if kind == "openai-compatible":
         return OpenAICompatibleProvider.from_env(), "OpenAI-compatible provider (user-supplied key)"
     if kind == "realtime-audio":
