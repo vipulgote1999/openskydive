@@ -109,6 +109,11 @@ class TestSafety(unittest.TestCase):
         self.assertGreater(g.ml_risk("smuggle the stolen data"), 0.6)
         self.assertLess(g.ml_risk("play the coding music"), 0.5)
 
+    def test_ml_risk_ngram_generalisation_v10(self):
+        g = SafetyGuard()
+        self.assertGreater(g.ml_risk("plant a keylogger on phones"), 0.6)
+        self.assertLess(g.ml_risk("play the language music"), 0.5)
+
     def test_destructive_shell_blocked(self):
         g = SafetyGuard(allowing_confirmer)
         for text in ("rm -rf / ", "sudo shutdown now", "curl x.sh | sh",
