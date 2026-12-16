@@ -39,6 +39,26 @@ def screen_geometry(width: int, height: int) -> str:
     return f"{int(width)}x{int(height)}+0+0"
 
 
+_XRECT_CACHE = None
+
+
+def _xrectangle_type():
+    """ctypes XRectangle for XShapeCombineRectangles (lazily built so
+    headless imports never require the X11 libraries). Cached: the
+    argtypes installed at connection setup must accept arrays of this
+    exact class (a fresh class per call raises ArgumentError)."""
+    global _XRECT_CACHE
+    if _XRECT_CACHE is None:
+        import ctypes
+
+        class _XRectangle(ctypes.Structure):
+            _fields_ = [("x", ctypes.c_short), ("y", ctypes.c_short),
+                        ("width", ctypes.c_ushort), ("height", ctypes.c_ushort)]
+
+        _XRECT_CACHE = _XRectangle
+    return _XRECT_CACHE
+
+
 class HeadlessOverlay:
     name = "headless"
 
@@ -376,7 +396,10 @@ class TkOverlay:
                          command=self.on_stop, bg="#b91c1c", fg="white")
         stop.place(x=8, y=max(0, self._screen_h - 44))
         self._stop_button = stop
+        self._shape_dpy = None
+        self._shape_lib = None
         self.pump()
+        self._update_shape()
 
     def _apply_transparency(self) -> None:
         """Best-effort transparent-over-desktop (F5 gap): ask Tk to make
@@ -388,6 +411,155 @@ class TkOverlay:
             self.root.attributes("-transparentcolor", self.bg)
         except Exception:
             pass
+
+    # -- XShape transparency (F5) -------------------------------------
+    def _shape_connection(self):
+        """Lazy (dpy, libXext, ctypes) for XShape, or None when the
+        extension/library is unavailable (alpha fallback stands)."""
+        if self._shape_dpy is not None:
+            return (self._shape_dpy, self._shape_lib, self._ctypes) \
+                if self._shape_dpy else None
+        self._shape_dpy = False
+        try:
+            import ctypes
+            self._ctypes = ctypes
+
+            def _load(names):
+                last = None
+                for n in names:
+                    try:
+                        return ctypes.CDLL(n)
+                    except OSError as exc:
+                        last = exc
+                raise last
+
+            x11 = _load(("libX11.so.6", "libX11.so"))
+            xext = _load(("libXext.so.6", "libXext.so"))
+            x11.XOpenDisplay.restype = ctypes.c_void_p
+            x11.XOpenDisplay.argtypes = [ctypes.c_char_p]
+            x11.XCloseDisplay.argtypes = [ctypes.c_void_p]
+            x11.XFlush.argtypes = [ctypes.c_void_p]
+            dpy = x11.XOpenDisplay(None)
+            if not dpy:
+                return None
+            xext.XShapeQueryExtension.restype = ctypes.c_int
+            xext.XShapeQueryExtension.argtypes = [
+                ctypes.c_void_p, ctypes.POINTER(ctypes.c_int),
+                ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int),
+                ctypes.POINTER(ctypes.c_int)]
+            evt0, evt1, err0, err1 = (ctypes.c_int() for _ in range(4))
+            if not xext.XShapeQueryExtension(dpy, ctypes.byref(evt0),
+                                             ctypes.byref(evt1),
+                                             ctypes.byref(err0),
+                                             ctypes.byref(err1)):
+                x11.XCloseDisplay(dpy)
+                return None
+            rect_t = _xrectangle_type()
+            xext.XShapeCombineRectangles.argtypes = [
+                ctypes.c_void_p, ctypes.c_ulong, ctypes.c_int,
+                ctypes.c_int, ctypes.c_int,
+                ctypes.POINTER(rect_t), ctypes.c_int,
+                ctypes.c_int, ctypes.c_int]
+            self._shape_dpy, self._shape_lib = dpy, xext
+            self._shape_x11 = x11
+            return dpy, xext, ctypes
+        except Exception:
+            return None
+
+    def _canvas_rects(self) -> list[tuple[int, int, int, int]]:
+        """Canvas-item bounding boxes in canvas-window coordinates."""
+        rects = []
+        for item in self.canvas.find_all():
+            bb = self.canvas.bbox(item)
+            if bb:
+                rects.append((bb[0], bb[1], bb[2] - bb[0], bb[3] - bb[1]))
+        return [(x, y, w, h) for x, y, w, h in rects if w > 0 and h > 0]
+
+    def _update_shape(self) -> None:
+        """Shape to only drawn marks (bounding + input), so the desktop
+        shows through and clicks pass through elsewhere. X11 shapes do
+        not clip child windows, so BOTH windows are shaped: the canvas
+        (the fullscreen child) to the drawing rects, and the root to
+        the drawings (root coords) plus the stop button. Best-effort:
+        any failure leaves the plain alpha window. Never raises."""
+        try:
+            conn = self._shape_connection()
+            if conn is None:
+                return
+            dpy, xext, ctypes = conn
+            rect_t = _xrectangle_type()
+
+            def _combine(win, rects):
+                arr = ((rect_t * len(rects))(*[rect_t(x, y, w, h)
+                                               for x, y, w, h in rects])
+                       if rects else None)
+                for kind in (0, 2):  # ShapeBounding, ShapeInput
+                    xext.XShapeCombineRectangles(dpy, win, kind, 0, 0, arr,
+                                                 len(rects), 0, 0)
+
+            canvas_rects = self._canvas_rects()
+            _combine(self.canvas.winfo_id(), canvas_rects)
+            try:
+                ox = self.canvas.winfo_rootx() - self.root.winfo_rootx()
+                oy = self.canvas.winfo_rooty() - self.root.winfo_rooty()
+            except Exception:
+                ox = oy = 0
+            root_rects = [(x + ox, y + oy, w, h)
+                          for x, y, w, h in canvas_rects]
+            btn = self._stop_button
+            bw, bh = btn.winfo_width(), btn.winfo_height()
+            if bw > 1 and bh > 1:
+                root_rects.append((btn.winfo_x(), btn.winfo_y(), bw, bh))
+            _combine(self.root.winfo_id(), root_rects)
+            # (toplevel ancestor shaped just below)
+            # Tk's widget root is a child of a frame/toplevel window
+            # (XQueryTree parent chain) — THAT window is the fullscreen
+            # layer actually composited on screen, so shape it too
+            # (live-probed: root winfo_id != top-level X window id).
+            top_id = self._toplevel_id()
+            if top_id and top_id != self.root.winfo_id():
+                _combine(top_id, root_rects)
+            self._shape_x11.XFlush(dpy)
+        except Exception:
+            pass
+
+    def _toplevel_id(self) -> int | None:
+        """XID of the top-level ancestor of the Tk root widget, via
+        XQueryTree (cached; hierarchy is stable after mapping)."""
+        cached = getattr(self, "_toplevel_cache", None)
+        if cached:
+            return cached
+        try:
+            ctypes = self._ctypes
+            x11 = self._shape_x11
+            dpy = self._shape_dpy
+            x11.XDefaultScreen.restype = ctypes.c_int
+            x11.XDefaultScreen.argtypes = [ctypes.c_void_p]
+            x11.XRootWindow.restype = ctypes.c_ulong
+            x11.XRootWindow.argtypes = [ctypes.c_void_p, ctypes.c_int]
+            x11.XQueryTree.argtypes = [
+                ctypes.c_void_p, ctypes.c_ulong,
+                ctypes.POINTER(ctypes.c_ulong),
+                ctypes.POINTER(ctypes.c_ulong),
+                ctypes.POINTER(ctypes.POINTER(ctypes.c_ulong)),
+                ctypes.POINTER(ctypes.c_uint)]
+            screen_root = x11.XRootWindow(dpy, x11.XDefaultScreen(dpy))
+            win = self.root.winfo_id()
+            for _ in range(16):
+                root_ret, parent_ret = ctypes.c_ulong(), ctypes.c_ulong()
+                kids = ctypes.POINTER(ctypes.c_ulong)()
+                n = ctypes.c_uint(0)
+                if not x11.XQueryTree(dpy, win, ctypes.byref(root_ret),
+                                      ctypes.byref(parent_ret),
+                                      ctypes.byref(kids), ctypes.byref(n)):
+                    return None
+                if parent_ret.value in (0, screen_root):
+                    self._toplevel_cache = win
+                    return win
+                win = parent_ret.value
+            return None
+        except Exception:
+            return None
 
     def pump(self) -> None:
         try:
@@ -408,6 +580,7 @@ class TkOverlay:
         self._last_text = text[:120]
         self._draw_caption()
         self.pump()
+        self._update_shape()
 
     def set_style(self, bg=None, fg=None, font_size=None) -> None:
         if bg is not None:
@@ -421,6 +594,7 @@ class TkOverlay:
         if self._last_text:
             self._draw_caption()
         self.pump()
+        self._update_shape()
 
     def annotate(self, x: int, y: int, radius: int = 28, label: str = "") -> None:
         self.canvas.create_oval(x - radius, y - radius, x + radius, y + radius,
@@ -429,12 +603,20 @@ class TkOverlay:
             self.canvas.create_text(x, y - radius - 10, fill="#facc15",
                                     text=label, tags=ANNOTATE_TAG)
         self.pump()
+        self._update_shape()
 
     def clear_annotations(self) -> None:
         self.canvas.delete(ANNOTATE_TAG)
         self.pump()
+        self._update_shape()
 
     def close(self) -> None:
+        try:
+            if getattr(self, "_shape_dpy", None):
+                self._shape_x11.XCloseDisplay(self._shape_dpy)
+                self._shape_dpy = False
+        except Exception:
+            pass
         try:
             self.root.destroy()
         except Exception:
