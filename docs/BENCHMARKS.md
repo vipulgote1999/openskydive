@@ -1089,3 +1089,13 @@ Dexter remains the precise manipulator; chat LLM the planner.
 Token-level streaming remains unimplemented everywhere: d1 is a
 single-pass decision model (no token generation), Dexter is
 turn-based gesture chunks, chat providers are request/response.
+
+## Loop 77 X11 Alt-drag live check (recorded)
+
+Backend drag with OPENSKYDIVE_X11_DRAG_ALT=1 under Xvfb+openbox (default bindings): window (52,75)->(172,155) = +120,+80:
+
+```
+before: (52, 75)
+after alt-drag: (172, 155)
+ALT-DRAG-MOVED-OK
+```

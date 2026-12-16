@@ -217,8 +217,14 @@ class X11InputBackend:
         # Stream intermediate motions with settle delays (live-proven
         # under Xvfb+openbox): a single jump in one xdotool invocation
         # does not engage the WM titlebar drag grab.
+        # OPENSKYDIVE_X11_DRAG_ALT=1 holds Alt during the drag for WMs
+        # without a titlebar Move binding (Alt+client drag moves the
+        # window); off by default to preserve in-app drag semantics.
+        alt = os.environ.get("OPENSKYDIVE_X11_DRAG_ALT") == "1"
         _run(["xdotool", "mousemove", str(x1), str(y1)])
         time.sleep(0.3)
+        if alt:
+            _run(["xdotool", "keydown", "alt"])
         _run(["xdotool", "mousedown", "1"])
         time.sleep(0.1)
         steps = max(1, max(abs(x2 - x1), abs(y2 - y1)) // 20)
@@ -229,6 +235,8 @@ class X11InputBackend:
             time.sleep(0.05)
         time.sleep(0.3)
         _run(["xdotool", "mouseup", "1"])
+        if alt:
+            _run(["xdotool", "keyup", "alt"])
         self._track_focus()
     def scroll(self, direction, amount=3, x=None, y=None):
         btn = "4" if direction == "up" else "5"
