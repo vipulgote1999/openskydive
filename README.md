@@ -44,7 +44,8 @@ in the open?** Concretely:
   work. Risky actions (send/delete) are denied by default.
 - **Private by default.** Screen frames and mic audio are never written
   to disk unless you explicitly opt in (`--retain-frames`); nothing is
-  uploaded except to a model endpoint *you* configure.
+  uploaded except to a model/verifier endpoint *you* configure (the
+  screenshot verifier only sends an image when `--verify` is enabled).
 - **Model-agnostic loop.** The perceive→plan→guard→act loop is the
   product; the planner is swappable — offline mock for demos/tests,
   any OpenAI-compatible LLM, local Dexter-1 VLA, a d1-Omni pilot, or
@@ -119,8 +120,8 @@ OSWorld, not Skydive, not vendor claims:
 | Planned hybrid (`--backend planned`) | 1 LLM call per task; the LLM plans once and Dexter re-grounds every pointer step live — open/circle/type completed in 54 s |
 | LibreOffice Calc, real desktop | Data entered exactly; the verified save-dialog flow (detect → type filename → Alt+S → Enter → click → Tab+Space) completed the save — `scores.ods` created and content-checked |
 | Excalidraw diagram, real desktop | A transformer-encoder diagram drawn via keyboard shortcuts and screenshot-verified after fixing sent-image coordinate space |
-| Scored harness (`--scored`) | 6/6 local mock/fixture tasks pass exact ordered-sequence criteria; the same tasks live against a hosted LLM scored 0/7 exact (wander/repeat-limit instead of stopping) — recorded honestly, not hidden |
-| Dot-reaction harness (`--reaction`) | Local perceive→plan→act median ~51 ms at cursor speed 1.0 (~6 ms at speed 10) vs the eval-video 4656/278/178 ms targets — pipeline shape only |
+| Scored harness (`--scored`) | 6/6 local mock/fixture tasks pass exact ordered-sequence criteria; the same tasks live against a hosted LLM scored 0/7 exact on the first run and 0/5 exact on the post-fix rerun (wander/repeat-limit instead of stopping) — recorded honestly, not hidden (`docs/BENCHMARKS.md`) |
+| Dot-reaction harness (`--reaction`) | Local perceive→plan→act median reduced from 52.7 ms to 22.5 ms by the 2026-12-16 speed pass (local zero-latency planner, not a model claim; ~6 ms at cursor speed 10) vs the eval-video 4656/278/178 ms targets — pipeline shape only; see [`docs/SPEED-OPTIMIZATION.md`](docs/SPEED-OPTIMIZATION.md) |
 
 ## How it works
 
@@ -173,26 +174,67 @@ comparison and remaining gaps):
   Prompt-based providers receive a matching prompt hint.
 - **Risky-action approval card in the web UI**: when the web GUI is
   active, risky actions are sent to the browser as an approval request
-  (`/api/confirm`) with an auto-deny timeout (30 s default), and Stop
-  denies any pending request. CLI/Tk confirmation behavior is unchanged
-  (`--auto-confirm-risky` remains the explicit CLI opt-in).
+  (`/api/confirm`) with an auto-deny timeout (30 s default). Stop is
+  race-safe: it permanently denies pending approvals and rejects any
+  late/concurrent confirm, covered by race tests. CLI/Tk confirmation
+  behavior is unchanged (`--auto-confirm-risky` remains the explicit CLI
+  opt-in).
 - **Optional fast decision layer** (`openskydive/decide.py`):
-  `--decider off|local|openai-compatible` (or `OPENSKYDIVE_DECIDER`)
-  adds small typed decision questions (`addressed_to_agent` and
-  structured `risk`/`target`/`step_done`/`needs_replan` builders), with
-  offline regex heuristics or a structured OpenAI-compatible JSON
-  endpoint. It is currently wired into `--voice-stream` for the
-  voice-addressing check and fails open if the decider errors.
+  `--decider off|local|openai-compatible[:model]|ollaya[:model]` (or
+  env `OPENSKYDIVE_DECIDER`) adds small typed decision questions
+  (`addressed_to_agent`, `intent_complete`, `needs_replan`, and
+  structured `risk`/`target`/`step_done` builders), with offline regex
+  heuristics, a structured OpenAI-compatible JSON endpoint, or a local
+  [Ollaya](https://ollaya.dev) typed decision daemon (`ollaya[:model]`,
+  see [`docs/OLLAYA.md`](docs/OLLAYA.md)). The voice gate asks for both
+  `addressed_to_agent` and `intent_complete` in one call, requires both
+  probabilities to be valid and ≥ 0.5, caches successful verdicts per
+  stream (failures are not cached), and fails open with redacted
+  warnings on decider/malformed-reply errors. This layer currently gates
+  `--voice-stream` addressing/intent only — not the main planner;
+  `risk`/`step_done`/`target` remain available builders.
+- **Completion verification** (`openskydive/verify.py`, optional;
+  default off): `--verify off|heuristic|local|openai-compatible[:model]`
+  (or env `OPENSKYDIVE_VERIFIER`) checks a planner's completion claim
+  before accepting it. `heuristic`/`local` are offline event/history
+  checks; `openai-compatible` asks a strict JSON verifier with the
+  latest screenshot. The session retries rejected claims with verifier
+  feedback up to `--max-re-verifications N` (default 2; 0 = one attempt
+  total), records `SessionResult.verified` / `verification_reason` /
+  `verification`, and emits `verify`, `verify-error`, and `unverified`
+  events; exhausting retries stops with `stopped_by=unverified`.
+  Stop/steer take precedence (including during verification), dry-run
+  previews are never completion evidence, and verifier errors are
+  redacted. A screenshot is sent only when an OpenAI-compatible verifier
+  is configured.
+- **Optional local speech-to-text** ([`docs/LOCAL-STT.md`](docs/LOCAL-STT.md)):
+  when `OPENSKYDIVE_STT_CMD` is unset and a recorder is available, CLI/
+  overlay voice input auto-selects the external **Hex** CLI's Parakeet
+  Unified English model; GUI listening uses
+  `OPENSKYDIVE_GUI_STT=hex|whisper|auto` (default `auto`: Hex when
+  available, falling back to in-process faster-whisper). Temp WAVs are deleted on completion,
+  failure, or timeout, structured `busy` errors use bounded retries, and
+  models are external downloads — never bundled.
 - **Secret redaction** (`openskydive/redact.py`): provider error
   messages scrub configured API keys/tokens, `Authorization` headers,
   URL credentials, and token-shaped strings before display or logging,
   so raw keys do not leak in errors.
 
+The shared binary analysis of Freefall's Linux client is in
+[`docs/GHIDRA-FREEFALL.md`](docs/GHIDRA-FREEFALL.md) (Ghidra MCP was used
+only as an external reverse-engineering tool; OpenSkydive's own MCP
+server support is intentionally deferred/ignored). Open-PR triage and
+status are tracked in
+[`docs/FREEFALL-OPEN-PRS.md`](docs/FREEFALL-OPEN-PRS.md).
+
 Remaining gaps relative to Freefall are tracked honestly in
 [`docs/FREEFALL-ANALYSIS.md`](docs/FREEFALL-ANALYSIS.md): no Background
 app-targeted-input mode, no native line-streaming planner dispatch,
-typing/decision use beyond the voice-addressing check, no bundled local
-STT/VAD, no MCP server, and no routines/tasks store yet.
+decider use beyond `--voice-stream` addressing/intent (not the main
+planner/safety), no bundled VAD/early-transcription/model-judged intent
+or pinned model catalog (local STT itself is optional and external),
+and no routines/tasks store yet. MCP server support is intentionally
+deferred.
 
 ## Try it (no API key, no display needed)
 
@@ -241,9 +283,15 @@ python3 -m openskydive --backend openai-compatible --mode guide --instruction "e
 # Instant commands are on by default; disable them to always call the planner:
 python3 -m openskydive --no-instant-commands --instruction "scroll down 2"
 
-# Optional fast decider for voice-addressing checks (off by default; also OPENSKYDIVE_DECIDER)
+# Optional fast decider for voice addressing/intent checks (off by default; also OPENSKYDIVE_DECIDER)
+# specs: off|local|openai-compatible[:model]|ollaya[:model]
 python3 -m openskydive --voice-stream --decider local
-python3 -m openskydive --voice --decider openai-compatible
+python3 -m openskydive --voice-stream --decider openai-compatible
+python3 -m openskydive --voice-stream --decider ollaya:laya:multilingual
+
+# Optional completion verification (off by default; also OPENSKYDIVE_VERIFIER)
+python3 -m openskydive --verify heuristic --instruction "click at 42,77"
+python3 -m openskydive --verify openai-compatible --max-re-verifications 2 --instruction "click Apply"
 
 # Or install as a command:
 python3 -m pip install -e .    # provides `openskydive`
@@ -269,13 +317,35 @@ X11 → synthetic and tells you which it chose.
 | provider `fallback` | Tries configured real backends in order (OpenAI-compatible/Dexter/d1-omni when set), then mock — a failing backend never kills the step |
 | provider `realtime-audio` | Experimental realtime-audio adapter (audio chunks → function-call actions; needs `websockets` + API key + `OPENSKYDIVE_REALTIME_URL`, fake-transport proven incl. audio session steps, chunk-source streaming + `--voice-audio-stream` CLI) |
 
-Voice: set `OPENSKYDIVE_STT_CMD` to your speech-to-text command
-(e.g. whisper.cpp) and use `--voice` or `/voice` (or `--voice-stream` with
-`OPENSKYDIVE_STT_STREAM_CMD` for partial transcripts + accumulating early steps);
-speech output uses
-`espeak`/`spd-say`/`flite` when present. Without them, voice degrades to
-text events — it never crashes the session, and audio is never recorded
-or retained by OpenSkydive.
+Voice: set `OPENSKYDIVE_STT_CMD` to your own speech-to-text command (always
+wins) and use `--voice` or `/voice` (or `--voice-stream` with
+`OPENSKYDIVE_STT_STREAM_CMD` for partial transcripts + accumulating early steps).
+When `OPENSKYDIVE_STT_CMD` is unset and a recorder (`OPENSKYDIVE_RECORD_CMD`
+or `arecord`) is available, CLI/overlay mic input auto-selects the local
+external **Hex** CLI's Parakeet Unified English model; GUI listening uses
+`OPENSKYDIVE_GUI_STT=hex|whisper|auto` (default `auto`: Hex when available,
+falling back to in-process faster-whisper). Hex models are external and not
+bundled; temp WAVs are deleted on completion/failure/timeout. Speech output
+uses `espeak`/`spd-say`/`flite` when present. Without tools, voice degrades to
+text events — it never crashes the session, and audio is never retained by
+OpenSkydive. See [`docs/LOCAL-STT.md`](docs/LOCAL-STT.md).
+
+## Speed optimization pass (2026-12-16)
+
+A profiling pass removed avoidable harness overhead around model calls:
+tuned executor pacing, early post-action frame wakeups, adaptive
+`post_action_settle_s` (default 0.05 s, tunable via `SessionConfig` only —
+no CLI flag yet), static-frame dedupe in the model-facing stream, bounded
+content-keyed provider image caches, and Dexter connection/session
+reuse. These are **low synthetic/mock/fake-transport numbers only**, not
+live LLM or OSWorld latency claims: e.g. the local dot-reaction median
+went 52.7 ms → 22.5 ms, an open/circle/type mock flow 0.293 s → 0.082 s,
+and warm overlapping 8-frame `plan_stream` encoding 257.7 ms → 60.4 ms.
+See [`docs/SPEED-OPTIMIZATION.md`](docs/SPEED-OPTIMIZATION.md) for the
+full before/after tables, methods, and remaining tradeoffs. Provider
+caches store bounded, content-digest-keyed encoded bytes (no `Frame`
+object references), are cleared by `clear_caches()`/`close()` and at the
+end of each task, and never change the no-retention default.
 
 ## Safety & privacy (by design)
 
@@ -285,11 +355,29 @@ or retained by OpenSkydive.
   you resume it.
 - **Confirmation before irreversible actions** (sending, deleting):
   denied by default; prompt on a TTY; in the web UI an approval card
-  asks in the browser (auto-deny on timeout, Stop denies pending);
+  asks in the browser (auto-deny on timeout; Stop permanently denies
+  pending approvals and rejects late/concurrent confirms — race-tested).
   `--auto-confirm-risky` is an explicit opt-in.
+- **Web UI hardening**: the HTTP/SSE server binds loopback only and
+  validates `Host`/`Origin`, requires `application/json` on POST, bounds
+  bodies (64 KiB) and rejects chunked `Transfer-Encoding`, rejects
+  non-finite JSON constants, and strictly validates field types
+  (`requestId` string + boolean `approve`, string instructions/steer,
+  finite speed in 0.1–10). The approval card is an accessible modal
+  (`role="alertdialog"`, focus trap/restore, keyboard/Escape deny,
+  countdown announcements).
+- **Safety/parser hardening**: shell deny rules cover remote-script
+  execution via pipes/separators/substitutions, forced recursive `rm`
+  flag spellings, and backslash-newline continuations; instant-parser
+  PR fixes add curly-quote/NFC/whitespace/chord/punctuation handling and
+  right-modifier aliases without bypassing guard/mode checks.
 - **Secret-safe errors**: provider error messages are redacted of
   configured API keys/tokens, URL credentials, and token-shaped strings
-  (`openskydive/redact.py`).
+  (`openskydive/redact.py`), with credential scrubbing also applied to
+  verifier/decider/STT error paths.
+- **Replay validation**: `replay.py` reports line-numbered malformed
+  JSON/field-type/non-finite-argument errors with path diagnostics and
+  structured exit codes in `scripts/replay_events.py`.
 - **Blocked always**: destructive shell patterns (`rm -rf /`, `curl|sh`,
   `sudo shutdown`, credential strings…) can never execute.
 - Every executed action records a deterministic risk score (0–100; IP-literal transfers and credential+transfer score 70, command substitution 60) in
@@ -338,14 +426,18 @@ or retained by OpenSkydive.
 - **Realtime audio endpoint** is unverified against a real service
   (fake-transport proven); it needs `websockets`, an API key, and
   `OPENSKYDIVE_REALTIME_URL`.
-- **No speed/accuracy benchmark claims are made** (OpenAI's 17–26× and
-  OSWorld numbers are *their* model's, per `SPEC.md` E6).
-- **Freefall comparison gaps** (not implemented in this pass; see
+- **No vendor speed/accuracy benchmark claims are made** (OpenAI's 17–26×
+  and OSWorld numbers are *their* model's, per `SPEC.md` E6; local
+  synthetic/mock speed numbers above are harness-only, not live-model claims).
+- **Freefall comparison gaps** (see
   [`docs/FREEFALL-ANALYSIS.md`](docs/FREEFALL-ANALYSIS.md)): Background
   app-targeted-input mode, native line-by-line streaming planner
-  dispatch/StreamGuard, typed decider use beyond the voice-addressing
-  check, bundled local STT/VAD, an MCP server, and routines/tasks/app
-  notes stores.
+  dispatch/StreamGuard, typed decider use beyond the `--voice-stream`
+  addressing/intent gate (main planner/safety still don't use it),
+  bundled VAD/early-transcription/model-judged intent or a pinned model
+  catalog (optional external local STT exists via
+  [`docs/LOCAL-STT.md`](docs/LOCAL-STT.md)), routines/tasks/app notes
+  stores, and an MCP server (intentionally deferred/ignored).
 
 ## Benchmarks
 
@@ -363,9 +455,14 @@ Local regression harness only — not an OSWorld/GPT-class claim (see SPEC F14).
 ## Documentation
 
 - [`SPEC.md`](SPEC.md) — parity matrix (F1–F17) + evidence ledger (E1–E9): what Skydive does, what we do, what is measured vs unknown.
-- [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md) — every recorded run: latencies, live desktop attempts (including the failures), loop notes.
+- [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md) — every recorded run: latencies, speed/STT summaries, live desktop attempts (including the failures), loop notes.
 - [`docs/FREEFALL-ANALYSIS.md`](docs/FREEFALL-ANALYSIS.md) — Freefall reverse-engineering/architecture review and honest feature comparison with OpenSkydive.
-- [`web/README.md`](web/README.md) — web Flight Deck frontend architecture, development/build commands, and generated assets.
+- [`docs/FREEFALL-OPEN-PRS.md`](docs/FREEFALL-OPEN-PRS.md) — triage of Freefall's open PRs and what was covered/deferred in OpenSkydive.
+- [`docs/GHIDRA-FREEFALL.md`](docs/GHIDRA-FREEFALL.md) — static Ghidra binary analysis of the Freefall v0.2.0 Linux client.
+- [`docs/LOCAL-STT.md`](docs/LOCAL-STT.md) — local Hex Parakeet Unified English STT integration, fallback, privacy, and measured timings.
+- [`docs/OLLAYA.md`](docs/OLLAYA.md) — typed Ollaya decision backend integration and current live verification status.
+- [`docs/SPEED-OPTIMIZATION.md`](docs/SPEED-OPTIMIZATION.md) — 2026-12-16 profiling/speed pass, synthetic measurements, tradeoffs, and remaining plan.
+- [`web/README.md`](web/README.md) — web Flight Deck frontend architecture, API/SSE contract, validation, development/build commands, and generated assets.
 - [`docs/DEXTER.md`](docs/DEXTER.md) — Dexter-1 server setup, `vla_protocol` flow, measured RTX 3050 results.
 - [`docs/D1-OMNI.md`](docs/D1-OMNI.md) — d1-Omni-2B quantized serving guide and pilot measurements.
 - [`docs/MODEL-RESEARCH-2026-12-16.md`](docs/MODEL-RESEARCH-2026-12-16.md) — which small open model can rival Skydive at ms latency (evidence for the Dexter/d1-Omni choices).
@@ -397,6 +494,9 @@ Local regression harness only — not an OSWorld/GPT-class claim (see SPEC F14).
 make test    # python3 -m unittest discover -s tests -v  (headless, stdlib only)
 make demo
 ```
+
+Fresh full headless suite: **793 tests OK (skipped=42)** (2026-12-16,
+`env -u DISPLAY -u WAYLAND_DISPLAY .../python -m unittest discover -s tests -q`).
 
 Commits are small and atomic (one concern each) so any change can be
 reverted independently with `git revert <sha>`. A ready-to-activate
