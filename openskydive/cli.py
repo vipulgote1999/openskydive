@@ -130,6 +130,7 @@ def _write_events_json(path, results) -> None:
             for ev in result.events:
                 fh.write(json.dumps({
                     "kind": ev.kind, "text": ev.text, "action": ev.action,
+                    "action_args": ev.args,
                     "ts": ev.ts, "instruction": result.instruction,
                     "input_mode": result.input_mode,
                     "result_index": idx}) + "\n")

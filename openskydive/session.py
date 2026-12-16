@@ -25,6 +25,7 @@ class Event:
     kind: str
     text: str = ""
     action: str = ""
+    args: dict | None = None
     ts: float = field(default_factory=time.monotonic)
 
 
@@ -129,7 +130,8 @@ class AgentSession:
 
     # -- helpers ---------------------------------------------------------
     def _event(self, result: SessionResult, kind: str, text: str = "", action: Action | None = None):
-        ev = Event(kind, text, action.describe() if action else "")
+        ev = Event(kind, text, action.describe() if action else "",
+                   dict(action.args) if action else None)
         result.events.append(ev)
         self.events.append(ev)
         return ev

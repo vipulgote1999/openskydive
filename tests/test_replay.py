@@ -32,6 +32,8 @@ class TestReplay(unittest.TestCase):
             _record(path)
             records = load_records(path)
             self.assertEqual(records[0]["result_index"], 0)
+            executed = [r for r in records if r["kind"] == "executed"]
+            self.assertEqual(executed[0]["action_args"], {"x": 42, "y": 77})
             results = replay_events(path)
             self.assertEqual(len(results), 1)
             self.assertTrue(results[0]["matched"], results)
@@ -65,6 +67,21 @@ class TestReplay(unittest.TestCase):
         self.assertEqual(len(groups), 2)
         self.assertEqual(groups[0]["actions"],
                          ["click x=1 y=2", "click x=3 y=4"])
+
+
+    def test_replay_matches_denied_recording(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "events.jsonl")
+            session = AgentSession(
+                SyntheticFrameSource(320, 200), SyntheticInputBackend(),
+                MockProvider(), guard=SafetyGuard(), overlay=HeadlessOverlay(),
+                config=SessionConfig(fps=50, frame_wait_timeout=0.05))
+            result = session.run_instruction("send message: hello")
+            self.assertTrue(result.denied)
+            _write_events_json(path, [result])
+            results = replay_events(path)
+            self.assertTrue(results[0]["matched"], results)
+            self.assertTrue(results[0]["denied"])
 
 
 if __name__ == "__main__":

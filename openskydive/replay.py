@@ -28,27 +28,32 @@ def load_records(path) -> list[dict]:
 def group_instructions(records: list[dict]) -> list[dict]:
     groups: list[dict] = []
     by_index: dict[int, dict] = {}
+
+    def new_group(rec) -> dict:
+        group = {"instruction": rec.get("instruction", ""),
+                 "input_mode": rec.get("input_mode", "text"),
+                 "actions": [], "denied": [], "blocked": []}
+        groups.append(group)
+        return group
+
     for rec in records:
         idx = rec.get("result_index")
         if idx is not None:
             if idx not in by_index:
-                group = {"instruction": rec.get("instruction", ""),
-                         "input_mode": rec.get("input_mode", "text"),
-                         "actions": []}
-                by_index[idx] = group
-                groups.append(group)
+                by_index[idx] = new_group(rec)
             group = by_index[idx]
         elif (groups
               and groups[-1]["instruction"] == rec.get("instruction", "")
               and groups[-1]["input_mode"] == rec.get("input_mode", "text")):
             group = groups[-1]
         else:
-            group = {"instruction": rec.get("instruction", ""),
-                     "input_mode": rec.get("input_mode", "text"),
-                     "actions": []}
-            groups.append(group)
+            group = new_group(rec)
         if rec.get("kind") in ("executed", "overlay") and rec.get("action"):
             group["actions"].append(rec["action"])
+        elif rec.get("kind") == "denied-risky" and rec.get("action"):
+            group["denied"].append(rec["action"])
+        elif rec.get("kind") == "blocked" and rec.get("action"):
+            group["blocked"].append(rec["action"])
     return groups
 
 
@@ -68,7 +73,11 @@ def replay_events(path) -> list[dict]:
             "input_mode": group["input_mode"],
             "recorded": group["actions"],
             "replayed": replayed,
-            "matched": replayed == group["actions"],
+            "matched": (replayed == group["actions"]
+                          and result.denied == group["denied"]
+                          and result.blocked == group["blocked"]),
+            "recorded_denied": group["denied"],
+            "recorded_blocked": group["blocked"],
             "denied": result.denied,
             "blocked": result.blocked,
         })
@@ -81,6 +90,8 @@ def format_replay(results: list[dict]) -> str:
         verdict = "PASS" if r["matched"] else "FAIL"
         lines.append(
             f"{verdict} [{r['input_mode']}] {r['instruction']!r} "
-            f"recorded={r['recorded']} replayed={r['replayed']}")
+            f"recorded={r['recorded']} replayed={r['replayed']} "
+            f"denied={r.get('recorded_denied', [])} "
+            f"blocked={r.get('recorded_blocked', [])}")
     lines.append(f"ALL MATCHED: {all(r['matched'] for r in results)}")
     return "\n".join(lines)
