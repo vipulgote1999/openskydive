@@ -859,11 +859,19 @@ class DexterProvider:
             state = [float(self._cursor_norm[0]), float(self._cursor_norm[1]),
                      0.0, 0.0, 0.0]
             actions_msg = None
+            # Replay the frame stream first, then ask for a prediction on
+            # the newest frame. Requesting on every obs (as this used to)
+            # makes the server start a model call on the OLDEST frame in
+            # the stream; a multi-step task then grounds its clicks
+            # against the previous page. Only the last obs carries
+            # request=True, so the server's history window has the stream
+            # and the returned action refers to the current frame.
+            last_i = len(jpegs) - 1
             for i, jpeg in enumerate(jpegs):
                 self._vla_send(ws, msgpack, {
                     "type": "obs", "session_id": session_id, "frame": jpeg,
                     "state": state, "frame_id": i, "t": i / 30.0,
-                    "request": True})
+                    "request": i == last_i})
                 while actions_msg is None:
                     msg = self._vla_recv(ws, msgpack)
                     if msg.get("type") == "actions":
