@@ -785,3 +785,23 @@ Ran 1 test in 4.837s
 
 OK
 ```
+
+## Loop 72 live Tk overlay restyle (recorded)
+
+Gated X11: screenshot bytes change after TkOverlay.set_style(bg=#ff0000, font_size=24):
+
+```
+test_overlay_draws_and_stop_button_fires (tests.test_live_x11.TestLiveTkOverlay.test_overlay_draws_and_stop_button_fires) ... ok
+test_overlay_style_change_visible_in_screenshot (tests.test_live_x11.TestLiveTkOverlay.test_overlay_style_change_visible_in_screenshot) ... /data/data/com.termux/files/home/openskydive/tests/test_live_x11.py:105: ResourceWarning: unclosed file <_io.BufferedReader name='/data/data/com.termux/files/usr/tmp/tmpgmw9zd5o/before.png'>
+  self.assertNotEqual(open(before, "rb").read(),
+ResourceWarning: Enable tracemalloc to get the object allocation traceback
+/data/data/com.termux/files/home/openskydive/tests/test_live_x11.py:106: ResourceWarning: unclosed file <_io.BufferedReader name='/data/data/com.termux/files/usr/tmp/tmpgmw9zd5o/after.png'>
+  open(after, "rb").read())
+ResourceWarning: Enable tracemalloc to get the object allocation traceback
+ok
+
+----------------------------------------------------------------------
+Ran 2 tests in 4.776s
+
+OK
+```

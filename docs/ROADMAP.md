@@ -617,6 +617,13 @@ Fallback chain live-verified over X11 too (dead HTTP primary ->
 mock types into xterm), and `ml_risk` gains char 9-gram features
 with eight more seed phrases per class (56/class total).
 
+## Loop 72 — NB scorer v10 + live overlay restyle proof (done, ongoing cycle)
+
+`ml_risk` gains char 10-gram features and eight more seed phrases
+per class (64/class total), and a gated X11 test proves overlay
+restyling visible in screenshots (bytes change after
+`set_style(bg=#ff0000)`).
+
 ## Permanently out of scope (unchanged)
 
 macOS/Windows, proprietary OpenAI code/models/benchmark claims,
