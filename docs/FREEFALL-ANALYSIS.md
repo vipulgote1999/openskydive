@@ -10,11 +10,12 @@ with the current OpenSkydive worktree.
   `git log -1` is `2c67a77efcbe2b9241bc88e3819b78595f016530` (2026-12-16, "Freefall 0.2.0: security hardening..."). It
   contains the Python brain (`src/freefall/`), Swift macOS app (`app/`), and Rust Linux/Windows preview clients
   (`clients/`).
-- **What was not done.** No Freefall binaries were decompiled and no Freefall code was executed; the
-  review read source, tests, docs, and packaging metadata. Ghidra MCP was available in the environment, but no
-  binary-only question existed: the complete source repository answered the architecture questions, so binary
-  artifacts/decompilation were unnecessary. OpenSkydive's tests were not run for this document; test-file references
-  mean files exist, not that they were executed here.
+- **Source review and separate binary analysis.** No Freefall code was executed; the architecture review read
+  source, tests, docs, and packaging metadata. A separate static binary analysis of the Freefall v0.2.0 Linux
+  client was performed with Ghidra MCP as an external reverse-engineering tool and is recorded in
+  [`docs/GHIDRA-FREEFALL.md`](GHIDRA-FREEFALL.md); that is unrelated to OpenSkydive's own MCP server support,
+  which is intentionally deferred/ignored here. OpenSkydive's fresh full headless suite was run for this document
+  (**793 tests OK, skipped=42** on 2026-12-16); test-file references identify the coverage.
 - **Clean-room / attribution.** Both projects are MIT. Freefall
   concepts were reimplemented independently; OpenSkydive's `openskydive/instant.py` docstring says "inspired by
   Freefall's instant.py, reimplemented for OpenSkydive's action model", and no Freefall code was copied verbatim. The
@@ -266,15 +267,16 @@ tree; **n/a** = macOS-specific.
 | Capture | Continuous ScreenCaptureKit, change-gated/downscaled/timestamped, Retina/multi-display, exclude app | Producer latest-only 5/15 fps; X11 XGetImage/scrot, Wayland grim/portal; single output selection; no change gate/heartbeat or multi-display config |
 | Model-facing stream | Continuous feedback + line-by-line planner | Per-step latest/recent frame(s); `plan_stream` sends sequence with timestamps (`stream_frames` 8); not token-level live video while acting (SPEC F1) |
 | Providers | OpenAI, Anthropic, Gemini (+Live/Computer Use), OpenRouter, DeepSeek, local/self-hosted, ChatGPT via Codex, realtime | Mock, OpenAI-compatible HTTP, Dexter-1, d1-Omni-2B, hybrid, planned-hybrid, fallback, experimental realtime-audio |
-| Instant commands | Full grammar: scroll/page, tabs, zoom, browser shortcuts w/ browser check, press/click/type, open app/folder/URL/mailto, repeat 15 s, Spanish | **Implemented subset** Linux: scroll/page (7 notches/page), tab/zoom, press, click/double/right (needs pointer in frame), guarded type, open app, repeat 15 s/half; same guard/modes (`instant.py`; test_instant.py) |
+| Instant commands | Full grammar: scroll/page, tabs, zoom, browser shortcuts w/ browser check, press/click/type, open app/folder/URL/mailto, repeat 15 s, Spanish | **Implemented subset** Linux: scroll/page (7 notches/page), tab/zoom, press, click/double/right (needs pointer in frame), guarded type, open app, repeat 15 s/half; parser hardening from PRs #1101/#719/#1170/#1161/#642/#280 (curly quotes, NFC, any-whitespace verbs, literal `+`/punctuation/Backspace, right-modifier aliases); same guard/modes (`instant.py`; test_instant.py) |
 | Control modes | dry-run, background (app default, pointer untouched), drive (consent), guide; Esc twice | drive (default), dry-run, guide; no background; guide refuses acting; dry-run records `wouldExecute`; per-mode provider prompt hints; web UI mode switch. No app consent gate; tests/test_modes.py |
 | Streaming line parser | Streams lines as written; StreamGuard dedupe/reorder/retry, divergence stop | **Not yet**: list plans, one action per step by default (whole chunk optional); no token/line parser or StreamGuard |
-| Typed decision model | Predicate/choice/score deciders (Decisions/structured/Jev/Nemotron/local) for addressed/done/risk/replan | **Partial**: `openskydive/decide.py` Question/Answer/LocalDecider/OpenAICompatibleDecider; CLI `--decider off\|local\|openai-compatible` wired only into `--voice-stream` addressed check (p ≥ 0.5, fail open on errors); safety/risk and planner still not using deciders |
-| Six clocks | Per-action observation/transport/inference/dispatch/app_response/feedback in local JSONL | **Partial**: opt-in `--events-json` text/args/timing records; benchmark latencies; no six-clock per-action schema (has `replay_events.py` replay) |
-| Safety guard | Deny obfuscation, confirm combos, decider risk+offline floor, element/dialog floor, safe-field fast path, typed-line tracking, dry-run would-ask, close exceptions | **Partial**: blocked patterns for destructive shell/credentials; risky `delete_file`/`send_message`; typed shell/cmdsub/credential/URL-transfer/modified-delete risky; deny by default/interactive prompt/`--auto-confirm-risky`; risk 0-100 + naive-Bayes `ml_risk`; web GUI approval card (SSE confirm, 30 s auto-deny, Stop denies pending). Still no decider risk/floor/fast path, typed-line recheck, or CLI/Tk countdown pill |
-| Password/secrets | Never read secure fields; Private masking; `frames_held` wait; Keychain keys; error scrub; MCP bearer token | **Partial**: no-retention frames/audio default, transient files deleted; credential patterns; env-var API keys; provider error messages redacted via `openskydive/redact.py` (keys/tokens/URL credentials). Still no secure-field masking/frame-hold or keychain |
-| MCP server | Implemented stdio + optional localhost HTTP bearer-token tools observe/run_task/tasks/act/point/decide/stop/set_mode | **Not yet**; Freefall MCP evaluated, remains a gap (out of scope for this change) |
-| Voice input | Push-to-talk, VAD (adaptive/noise escape), decider-judged partial intent early action, early transcription, multilingual stop words, loopback whisper-local/on-device ONNX models | **Partial**: external command STT, transient WAV deleted, streaming partials with verb+object early step (`--voice-stream`), persistent listening/push-to-talk (X11), chunk RMS indicator; no bundled VAD/early-transcription/model-judged intent or local model catalog |
+| Typed decision model | Predicate/choice/score deciders (Decisions/structured/Jev/Nemotron/local) for addressed/done/risk/replan | **Partial/implemented optional layer**: `openskydive/decide.py` Question/Answer/LocalDecider/OpenAICompatibleDecider/OllayaDecider with `risk`/`target`/`step_done`/`needs_replan`/`addressed_to_agent`/`intent_complete` builders; multilingual risk hardening (#981/#629/#695), `MalformedDecisionError` (#1062), Claude temperature omission (#872). CLI `--decider off\|local\|openai-compatible[:model]\|ollaya[:model]` gates `--voice-stream` addressing/intent in one call (both p ≥ 0.5, per-stream cache, fail-open redacted warnings, #1181) — not the main planner/safety. Ollaya typed backend tested via fake transport/unit; live `POST /api/decide` unverified pending model download (see docs/OLLAYA.md) |
+| Completion verification | Planner done claims checked before completion (`verify_done`/`step_done` loop) | **Implemented optional** (`openskydive/verify.py`, default off): CLI `--verify off\|heuristic\|local\|openai-compatible[:model]` (env `OPENSKYDIVE_VERIFIER`) and `--max-re-verifications N` (default 2; 0 = one attempt). Heuristic offline verifier over events/history; OpenAI-compatible strict-JSON screenshot verifier. Session retries rejected claims with verifier feedback, stores `verified`/`verification_reason`/`verification`, emits `verify`/`verify-error`/`unverified`, stops `stopped_by=unverified`; Stop/steer precedence, dry-run previews never evidence, errors redacted, screenshot only sent when a screenshot verifier is configured. Tests: test_verify.py, test_verify_session.py, test_cli_controls.py |
+| Six clocks | Per-action observation/transport/inference/dispatch/app_response/feedback in local JSONL | **Partial**: opt-in `--events-json` text/args/timing records; benchmark latencies; no six-clock per-action schema (has `replay_events.py` replay with line-numbered validation/instant coverage) |
+| Safety guard | Deny obfuscation, confirm combos, decider risk+offline floor, element/dialog floor, safe-field fast path, typed-line tracking, dry-run would-ask, close exceptions | **Partial**: blocked patterns for destructive shell/credentials, remote scripts via separators/substitution, forced recursive `rm` spellings, backslash-newline continuations (#1040/#430/#417/#1041); risky `delete_file`/`send_message`; typed shell/cmdsub/credential/URL-transfer/modified-delete risky; deny by default/interactive prompt/`--auto-confirm-risky`; risk 0-100 + naive-Bayes `ml_risk`; web GUI approval card (SSE confirm, 30 s auto-deny, Stop permanently denies pending and rejects late/concurrent confirms race-tested, accessible `alertdialog`). Still no SafetyGuard decider risk/floor/fast path, typed-line recheck, or CLI/Tk countdown pill |
+| Password/secrets | Never read secure fields; Private masking; `frames_held` wait; Keychain keys; error scrub; MCP bearer token | **Partial**: no-retention frames/audio default, transient WAV/temp files deleted; credential patterns; env-var API keys; provider/decider/verifier/STT error messages redacted via `openskydive/redact.py` (keys/tokens/URL credentials); bounded content-digest-keyed image caches with no Frame references, cleared by `clear_caches()`/`close()` and task end. Still no secure-field masking/frame-hold or keychain |
+| MCP server | Implemented stdio + optional localhost HTTP bearer-token tools observe/run_task/tasks/act/point/decide/stop/set_mode | **Intentionally deferred/ignored** in OpenSkydive (not pursued). Ghidra MCP was used only as an external reverse-engineering tool for [`docs/GHIDRA-FREEFALL.md`](GHIDRA-FREEFALL.md), not as an OpenSkydive feature. |
+| Voice input | Push-to-talk, VAD (adaptive/noise escape), decider-judged partial intent early action, early transcription, multilingual stop words, loopback whisper-local/on-device ONNX models | **Partial**: explicit `OPENSKYDIVE_STT_CMD` or optional local **Hex** Parakeet Unified English via `hex_stt.py` auto-discovery (external model not bundled; temp WAV deleted on completion/failure/timeout; bounded busy retry; see docs/LOCAL-STT.md); GUI `OPENSKYDIVE_GUI_STT=hex\|whisper\|auto` fallback to faster-whisper; streaming partials with dual-predicate decider (`addressed_to_agent`+`intent_complete`, per-stream cache/fail-open) and verb+object early step (`--voice-stream`), persistent listening/push-to-talk (X11), chunk RMS indicator. Still no bundled VAD, early-transcription/model-judged partial intent, or pinned model catalog |
 | Spoken replies | Off by default; on-device AVSpeech, optional cloud voice | `speak` + `--announce`; local espeak/spd-say/flite when present, else text events |
 | Live realtime | Preview: Gemini Live/OpenAI Realtime/Qwen; tools act/find/check/say/draw/task; AX→grounding resolver; same safety/modes; Private masking | **Not yet** always-on tool-calling live session; experimental `RealtimeAudioProvider` (fake-transport proven, real endpoint unverified) and d1-Omni segmented native audio (`--voice-audio-stream`) |
 | Privacy/Private mode | Whole screen vs one-app Private mode, masking/cropping/app binding, fail closed, frame_guard, exclude app | **Partial**: no retention default, opt-in `--retain-frames`; Wayland portal consent; no app-isolated capture/masking on X11; single display selection |
@@ -282,12 +284,13 @@ tree; **n/a** = macOS-specific.
 | Onboarding/disclosure | Permission walkthrough, model/key setup, Demo, dry run, recipient disclosure + persisted consent, menu-bar destination | **Not yet** first-run onboarding/disclosure screen or recipient consent store; CLI prints provider/backend notices |
 | Notes/tasks/routines/memory | Per-app notes (10 apps × 5, scoped to target/front, never disable confirmations), task store, routines, history/memory | **Partial/not yet**: in-memory conversation/action history + steering; no per-app notes, task UI, routines record/replay, or persisted memory |
 | Update signing | macOS app/Windows MSI unsigned (Keychain/installer SHA-256) | Source/stdlib; no updater/signing pipeline observed |
-| Docs/benchmarks | README, offline no-model benchmark page from raw runs, comparison/privacy site, llms.txt | README, SPEC F1-F17/E-ledger, BENCHMARKS recorded local/live runs incl. failures, ROADMAP, UPSTREAM, scripts/benchmark.py (tasks/scored/reaction/live), replay_events; no public comparison site |
+| Docs/benchmarks | README, offline no-model benchmark page from raw runs, comparison/privacy site, llms.txt | README, SPEC F1-F17/E-ledger, BENCHMARKS recorded local/live runs incl. failures plus speed/STT/verification/Ollaya status, ROADMAP, UPSTREAM, FREEFALL-ANALYSIS/OPEN-PRS/GHIDRA-FREEFALL/LOCAL-STT/SPEED-OPTIMIZATION/OLLAYA docs, scripts/benchmark.py (tasks/scored/reaction/live), replay_events; no public comparison site |
 
 ## 5. What OpenSkydive incorporated in this change
 
-Only these are present in the current worktree as part of this change. The main agent reports the full headless
-suite verified **542 tests OK (skipped=42)** on 2026-12-16; I did not independently rerun it for this document.
+These are present in the current worktree as part of this change. A fresh full headless suite run for this document
+verified **793 tests OK (skipped=42)** on 2026-12-16 (`env -u DISPLAY -u WAYLAND_DISPLAY .../python -m unittest
+discover -s tests -q`).
 
 - **Instant commands (`openskydive/instant.py`, new; integration in `openskydive/session.py`).** Clean-room
   reimplementation of Freefall's conservative grammar for OpenSkydive's `Action` model: scroll/pages, tab/zoom
@@ -295,7 +298,9 @@ suite verified **542 tests OK (skipped=42)** on 2026-12-16; I did not independen
   little more`; tasky/article/multiline guards return None. `AgentSession` tries it at `steps == 0` when
   `SessionConfig.instant_commands` is true, records an `instant` event, updates `_last_scroll`, skips the provider
   call, and still runs the safety guard and mode handling (Guide refusal, dry-run `wouldExecute`); a matched instant
-  command ends `planner-done` without a model call. Covered by `tests/test_instant.py`.
+  command ends `planner-done` without a model call. Parser hardening also covers Freefall PRs
+  #1101/#719/#1170/#1161/#642/#280 (curly quotes, NFC normalization, any-whitespace verbs, literal `+`/named
+  punctuation/Backspace, right-modifier aliases); covered by `tests/test_instant.py` and `tests/test_input_backends.py`.
 - **Control modes `drive` / `dry-run` / `guide` and prompt hints.** `SessionConfig.mode` (default `drive`) is
   validated; `AgentSession.set_mode` switches while idle; dry-run previews actions, records
   `SessionResult.would_execute` and emits `dry-run` events with no desktop input while still allowing
@@ -307,27 +312,64 @@ suite verified **542 tests OK (skipped=42)** on 2026-12-16; I did not independen
   Linux shortcut guidance: prefer `ctrl+...` shortcuts, use dialog mnemonics (Alt+S Save) or Tab/Space, avoid
   clicking menu bars when an accelerator exists, avoid system-wide destructive shortcuts, and never request
   passwords/credentials. Covered by `tests/test_modes.py`, `tests/test_instant.py`, `tests/test_cli_controls.py`.
-- **Optional fast decision layer (`openskydive/decide.py`, new).** `Question`/`Answer` (predicate/choice/score),
-  offline conservative `LocalDecider`, structured `OpenAICompatibleDecider`
-  (`OPENAI_API_KEY`/`OPENAI_BASE_URL`/`OPENAI_MODEL`, optional model override) and
-  `resolve_decider(spec)` for `off|local|openai-compatible[:model]`. CLI `--decider off|local|openai-compatible`
-  (or `OPENSKYDIVE_DECIDER`) stores the decider in `SessionConfig.decider`; `_addressed_to_agent()` in `cli.py`
-  applies it to `--voice-stream` partial and final transcripts (addressed probability ≥ 0.5; fail-open on decider
-  errors so a flaky decider never drops a request). Tests: `tests/test_decide.py`,
-  `tests/test_voice_decider.py`, `tests/test_cli_controls.py`.
+- **Optional fast decision layer (`openskydive/decide.py`, new; `openskydive/ollaya.py`, new).**
+  `Question`/`Answer` (predicate/choice/score), offline conservative `LocalDecider`, structured
+  `OpenAICompatibleDecider` (`OPENAI_API_KEY`/`OPENAI_BASE_URL`/`OPENAI_MODEL`, optional model override),
+  and `OllayaDecider` for the local typed Ollaya HTTP daemon (see `docs/OLLAYA.md`); `resolve_decider(spec)`
+  accepts `off|local|openai-compatible[:model]|ollaya[:model]`. CLI `--decider ...` (or `OPENSKYDIVE_DECIDER`)
+  stores the decider in `SessionConfig.decider`; `_addressed_to_agent()` in `cli.py` asks both
+  `addressed_to_agent` and `intent_complete` in one call for `--voice-stream` partial/final transcripts, requires
+  both valid probabilities ≥ 0.5, caches successful verdicts per stream (failures never cached), and fails open with
+  redacted warnings on decider/malformed errors (#1181). Local risk heuristics gained 7 languages, format-character/
+  accent handling, and underscore/hyphen-joined matching (#981/#629/#695); `MalformedDecisionError` distinguishes
+  malformed replies (#1062) and Claude/Anthropic models omit `temperature` (#872). Still gates only voice addressing/
+  intent, not the main planner/safety. Live Ollaya status is honest: daemon active, model not installed and download
+  blocked by network failure, live `/api/decide` unverified. Tests: `tests/test_decide.py`,
+  `tests/test_voice_decider.py`, `tests/test_ollaya.py`, `tests/test_cli_controls.py`.
+- **Completion verification (`openskydive/verify.py`, new).** Optional synchronous `HeuristicVerifier` (offline
+  event/history checks only) and strict-JSON screenshot `OpenAICompatibleVerifier`; CLI `--verify
+  off|heuristic|local|openai-compatible[:model]` (env `OPENSKYDIVE_VERIFIER`, default off) and
+  `--max-re-verifications N` (default 2; 0 = one attempt). `AgentSession` verifies completion claims before
+  accepting them, retries rejected claims with verifier feedback, records
+  `SessionResult.verified`/`verification_reason`/`verification`, emits `verify`/`verify-error`/`unverified`, and
+  stops `stopped_by=unverified`; Stop/steer precedence is preserved, dry-run previews are never evidence, verifier
+  errors are redacted, and a screenshot is only sent when a screenshot verifier is configured. Tests:
+  `tests/test_verify.py`, `tests/test_verify_session.py`, `tests/test_cli_controls.py`.
+- **Speed optimization pass.** Tuned executor pacing, early frame-producer wakeup, adaptive
+  `post_action_settle_s` (`SessionConfig`-only), static-frame stream dedupe, bounded content-digest-keyed provider
+  image caches, and Dexter leased connection/session reuse. Full synthetic/mock/fake-transport measurements and
+  tradeoffs are in `docs/SPEED-OPTIMIZATION.md` (low local numbers only, not live-model/OSWorld claims).
+- **Local Hex STT integration (`openskydive/hex_stt.py`, new; `scripts/hex_stt.py`).** External local Hex CLI
+  (`hex transcribe --json`, Parakeet Unified English) auto-selected for CLI/overlay mic input when
+  `OPENSKYDIVE_STT_CMD` is unset and a recorder exists, and for GUI listening
+  via `OPENSKYDIVE_GUI_STT=hex|whisper|auto` with faster-whisper fallback.
+  Temp WAVs deleted on completion/failure/timeout, bounded busy retries,
+  redacted/bounded errors, models external/not bundled. See `docs/LOCAL-STT.md`; tests `tests/test_hex_stt.py`,
+  `tests/test_gui_voice.py`, `tests/test_overlay_voice.py`.
+- **Safety, replay, and provider hardening.** Shell deny rules now cover remote-script separators/substitutions and
+  forced recursive `rm`/continuation variants (#1040/#430/#417/#1041); replay validation emits line-numbered
+  path/type/non-finite errors, handles missing/inaccessible/directory paths, preserves truncated-tail behavior, and
+  covers sequential instant replay (#218/#493/#764). Providers expose leased/thread-safe content-keyed caches,
+  `clear_caches()`/`close()`, and reject writes after close.
 - **Secret redaction (`openskydive/redact.py`, new).** `redact()` scrubs configured API keys/tokens (including
   `OPENAI_API_KEY`, `DEEPSEEK_API_KEY`, `OPENROUTER_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`,
   `OPENSKYDIVE_DEXTER_KEY`, secret-suffix env vars/registered vars), Authorization headers, URL credentials, query
   tokens/signed URLs, and key-shaped tokens before display/logging. Integrated into provider error paths in
-  `openskydive/providers.py` (OpenAI-compatible HTTP errors, Dexter probe/transport/command errors, d1-Omni errors).
-  Tests: `tests/test_redact.py`.
+  `openskydive/providers.py` (OpenAI-compatible HTTP errors, Dexter probe/transport/command errors, d1-Omni errors),
+  plus verifier/decider/STT error paths. Tests: `tests/test_redact.py`.
 - **Web UI risky-action approval card.** `SessionConfig.confirm_via_ui` and `confirm_timeout_s` (default 30 s);
   `cli.build_session` enables `confirm_via_ui` for web `--gui` unless `--auto-confirm-risky` is set.
   `WebUiController._install_confirmer` routes the safety guard confirmer to `_ask_confirmation`, broadcasting SSE
   `confirm_request` and waiting for `confirm()` / `POST /api/confirm` to broadcast `confirm_resolved`. Snapshot
-  exposes `pendingConfirm`; timeout auto-denies and `stop()` denies any pending approval.
-  `web/src/components/ApprovalCard.tsx` renders a countdown bar with Deny / Allow once buttons (auto-denies at zero);
-  wired through the UI hook/api. Tests in expanded `tests/test_webui.py` (approve/deny/timeout/stop and API).
+  exposes `pendingConfirm`; timeout auto-denies, and `stop()` permanently denies any pending approval while rejecting
+  late/concurrent confirms (race-tested). HTTP handlers validate loopback Host/Origin, JSON Content-Type, body
+  bounds, chunked rejection, finite constants, and strict field types.
+  `web/src/components/ApprovalCard.tsx` renders an accessible `alertdialog` countdown with Deny / Allow once buttons
+  (auto-denies at zero, focus trap/restore, Escape deny, announcements); wired through the UI hook/api. Tests in
+  expanded `tests/test_webui.py` (approve/deny/timeout/stop/rollback races and API).
+- **Static Freefall binary analysis.** `docs/GHIDRA-FREEFALL.md` records a read-only Ghidra MCP analysis of the
+  Freefall v0.2.0 Linux AppImage binary; Ghidra MCP is only an external RE tool, not OpenSkydive MCP-server support
+  (which remains intentionally deferred/ignored).
 - **Live web flight deck UI migration and verification.** `--gui` defaults to React 19 + TypeScript + Vite
   (`web/`) served by stdlib-only HTTP/SSE `openskydive/webui.py` with compiled bundle in
   `openskydive/webui/static/`; Tk remains via `--gui-backend tk` (design:
@@ -343,16 +385,22 @@ suite verified **542 tests OK (skipped=42)** on 2026-12-16; I did not independen
   keeps turn logs. Each turn preserves `wouldExecute` from the session result in `webui.py` and UI types
   (`web/src/types.ts`), so dry-run previews appear per turn. Tests in `tests/test_webui.py`.
 - **Test files added/expanded:** `tests/test_instant.py`, `tests/test_modes.py`, `tests/test_decide.py`,
-  `tests/test_redact.py`, `tests/test_voice_decider.py`, `tests/test_webui.py` (expanded), and
-  `tests/test_cli_controls.py`. Production changes: `openskydive/session.py`, `providers.py`, `gui.py`, `webui.py`,
-  `cli.py` plus new `instant.py`, `decide.py`, `redact.py`, `web/` (`ApprovalCard.tsx`, types/api/components/styles)
-  and `webui/static/`.
+  `tests/test_redact.py`, `tests/test_voice_decider.py`, `tests/test_webui.py` (expanded),
+  `tests/test_cli_controls.py`, `tests/test_verify.py`, `tests/test_verify_session.py`, `tests/test_ollaya.py`,
+  `tests/test_hex_stt.py`, `tests/test_gui_voice.py`, `tests/test_overlay_voice.py`, `tests/test_gui_summary.py`,
+  `tests/test_safety.py`, `tests/test_replay.py`, `tests/test_providers.py`, `tests/test_frames.py`,
+  `tests/test_session.py`, `tests/test_input_backends.py`. Production changes: `openskydive/session.py`,
+  `providers.py`, `gui.py`, `webui.py`, `cli.py`, `safety.py`, `replay.py`, `frames.py`,
+  `input_backends.py`, `voice.py`, `gui_voice.py` plus new `instant.py`, `decide.py`, `redact.py`, `verify.py`,
+  `ollaya.py`, `hex_stt.py`, `web/` (`ApprovalCard.tsx`, types/api/components/styles) and rebuilt `webui/static/`
+  (`index-DpIZiYvv.js`).
 
-Freefall's MCP server is **not** incorporated in this change; it remains a documented gap.
+Freefall's MCP server is **not** incorporated in OpenSkydive; OpenSkydive MCP-server support is intentionally
+deferred/ignored, distinct from using Ghidra MCP as an external RE tool for `docs/GHIDRA-FREEFALL.md`.
 
 ## 6. Remaining gaps and recommendations for OpenSkydive
 
-Prioritized from the Freefall review; none are claimed done here.
+Prioritized from the Freefall review; items that landed are marked, and remaining work is listed.
 
 1. **Background targeted input on Linux.** Act inside one target app without moving the pointer, using X11
    AT-SPI/Accessibility actions and Wayland permitted paths/portals, with a working stop monitor and fail-closed
@@ -360,22 +408,25 @@ Prioritized from the Freefall review; none are claimed done here.
 2. **Token/line-level streaming planner.** Stream provider deltas, parse completed command lines as they arrive, overlap safety assessment, and add
    a StreamGuard equivalent for repeats/reorders/retries; stop a turn on divergence. Today plans are whole lists per
    step.
-3. **Typed fast decision backend.** The optional `decide.py` layer now covers typed questions and the voice-addressing
-   check; expand it to intent-complete/step-done/risk/needs-replan, add multilingual lookalike/normalization
-   hardening and fail-closed handling on malformed replies, and use it for safety/loop decisions rather than only
-   `--voice-stream` addressing (which currently fails open).
-4. **Local bundled STT, VAD, early action.** Add optional pinned/local STT (loopback-only server option or hashed model downloads), adaptive energy
-   VAD with noise escape, early transcription in end-of-speech pause, silence/noise-tag/stop-word filtering,
-   model-judged partial intent; keep audio transient/no-retention. Consider on-device TTS fallback beyond external
-   binaries.
-5. **Safety and secret hardening.** Provider-error redaction and the web approval card (with timeout/stop-deny) landed;
-   remaining: shell obfuscation normalization and typed-line tracking, close/quit/delete/send confirm combos,
-   element/dialog name floors with cancel exception, safe-field fast path, fail-closed decider risk + offline floor,
-   secure-field masking and `frames_held` pausing, first-run recipient disclosure/consent + clear UI indicator,
-   keychain/env handling, and timed confirmation outside the web GUI (CLI/Tk).
-6. **MCP server (if/when desired).** Freefall's local stdio + localhost bearer-token HTTP bridge
-   with observe/run_task/tasks/act/stop/set_mode tools routed through the same safety gate is absent here. Add only
-   with explicit localhost binding, constant-time token auth, and safety/mode parity; out of scope now.
+3. **Typed fast decision backend (partially landed).** The optional `decide.py` layer now covers typed
+   `addressed_to_agent`/`intent_complete`/`step_done`/`risk`/`needs_replan`/`target` builders, multilingual risk
+   hardening, `MalformedDecisionError`, per-stream caching, and an Ollaya typed backend; remaining: use deciders for
+   main planner/safety/done decisions rather than only `--voice-stream` addressing/intent (which still fails open on
+   errors), and verify live Ollaya serving once the model download is available.
+4. **Local STT, VAD, early action (partial).** Optional external local STT via Hex Parakeet Unified English is
+   integrated for CLI/overlay/GUI with faster-whisper fallback (`docs/LOCAL-STT.md`); remaining: bundled/pinned model
+   catalog (models external/not bundled), adaptive energy VAD with noise escape, early transcription in
+   end-of-speech pause, silence/noise-tag/stop-word filtering, and model-judged partial intent. Keep audio
+   transient/no-retention. Consider on-device TTS fallback beyond external binaries.
+5. **Safety and secret hardening (partial).** Provider-error redaction, the web approval card (race-safe
+   timeout/stop-deny, accessible modal), instant/safety PR deny rules and replay validation landed; remaining:
+   non-PR shell obfuscation normalization and typed-line tracking, close/quit/delete/send confirm combos,
+   element/dialog name floors with cancel exception, safe-field fast path, fail-closed decider risk + offline floor
+   in SafetyGuard, secure-field masking and `frames_held` pausing, first-run recipient disclosure/consent + clear UI
+   indicator, keychain/env handling, and timed confirmation outside the web GUI (CLI/Tk).
+6. **MCP server (intentionally deferred/ignored).** Freefall's local stdio + localhost bearer-token HTTP bridge
+   with observe/run_task/tasks/act/stop/set_mode tools is intentionally not implemented in OpenSkydive and remains
+   out of scope; Ghidra MCP usage was only an external RE tool for the binary analysis doc.
 7. **Tasks, routines, app notes, memory.** User-visible task store, routine record/replay (target-app scoped, explicit
    confirmation), per-app notes applied only to target/front app and never overriding confirmations, and opt-in
    memory/history with privacy boundaries.
@@ -414,18 +465,23 @@ Prioritized from the Freefall review; none are claimed done here.
 - Repo: `https://github.com/walidboulanouar/freefall`. User-supplied comparison page: `https://freefall.site/`
   (described as independent/unaffiliated per its footer; not used as implementation evidence).
 
-**OpenSkydive** (worktree `/home/vipul/Project/openskydive`, HEAD `5a18ce424f5969a92293f5f31dedfd4e44d4a41d` plus
-current uncommitted changes, 2026-12-16):
+**OpenSkydive** (worktree `/home/vipul/Project/openskydive`, HEAD `d63aea3` plus current uncommitted changes,
+2026-12-16):
 
-- `README.md`, `SPEC.md`, `CHANGELOG.md`, `docs/BENCHMARKS.md` (latest live/E2E sections), `docs/ROADMAP.md`,
-  `docs/UPSTREAM.md`.
-- `openskydive/instant.py`, `decide.py`, `redact.py`, `session.py`, `webui.py`, `providers.py`, `safety.py`,
-  `gui.py`, `cli.py`, `voice.py`, `frames.py`.
+- `README.md`, `SPEC.md`, `CHANGELOG.md`, `docs/BENCHMARKS.md` (latest live/E2E/speed/STT sections),
+  `docs/ROADMAP.md`, `docs/UPSTREAM.md`, `docs/FREEFALL-OPEN-PRS.md`, `docs/GHIDRA-FREEFALL.md`,
+  `docs/LOCAL-STT.md`, `docs/SPEED-OPTIMIZATION.md`, `docs/OLLAYA.md`.
+- `openskydive/instant.py`, `decide.py`, `ollaya.py`, `verify.py`, `hex_stt.py`, `gui_voice.py`, `redact.py`,
+  `session.py`, `webui.py`, `providers.py`, `safety.py`, `replay.py`, `input_backends.py`, `gui.py`, `cli.py`,
+  `voice.py`, `frames.py`.
 - `web/` (`src/App.tsx`, `src/components/{PresencePanel,FlightLog,Composer,TopBar,ApprovalCard}.tsx`,
   `src/hooks/useSkydive.ts`, `src/format.ts`, `src/types.ts`, `src/styles.css`, `src/api.ts`,
-  `src/assets/{bloom,cursor}.png`) and built bundle `openskydive/webui/static/`.
+  `src/assets/{bloom,cursor}.png`) and built bundle `openskydive/webui/static/` (`index-DpIZiYvv.js`).
 - `docs/superpowers/specs/2026-12-16-web-ui-migration-design.md`, `web/README.md`,
   `assets/screenshot-gui.png` (updated 1280×880 Flight Deck capture), `README.md`, `CHANGELOG.md`.
-- Tests: `tests/test_instant.py`, `tests/test_modes.py`, `tests/test_decide.py`, `tests/test_redact.py`,
-  `tests/test_voice_decider.py`, `tests/test_webui.py`, `tests/test_cli_controls.py`; main agent reports full
-  headless suite **542 tests OK (skipped=42)** on 2026-12-16 (not independently rerun for this document).
+- Tests: `tests/test_instant.py`, `tests/test_modes.py`, `tests/test_decide.py`, `tests/test_ollaya.py`,
+  `tests/test_redact.py`, `tests/test_verify.py`, `tests/test_verify_session.py`, `tests/test_hex_stt.py`,
+  `tests/test_gui_voice.py`, `tests/test_overlay_voice.py`, `tests/test_gui_summary.py`,
+  `tests/test_voice_decider.py`, `tests/test_webui.py`, `tests/test_cli_controls.py`, `tests/test_safety.py`,
+  `tests/test_replay.py`, `tests/test_providers.py`; fresh full headless suite **793 tests OK (skipped=42)** on
+  2026-12-16 (run for this document).
