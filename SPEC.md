@@ -79,7 +79,9 @@ Status key: **done** = implemented and tested in OpenSkydive ·
   any Linux with Python, nothing to pre-download.
 - Provider-agnostic planner: `MockProvider` (deterministic, offline) and
   `OpenAICompatibleProvider` (any OpenAI-compatible `/chat/completions`
-  endpoint the user configures with their own key via environment).
+  endpoint the user configures with their own key via environment;
+  the last 10 executed-action descriptions are sent as prior
+  assistant turns so multi-step HTTP planning is history-aware).
 - Frames are consumed latest-only and never retained by default (see F12).
 - Safety before execution, always: block → confirm-risky → execute.
 - Every behaviour above is covered by `unittest` tests runnable headless.

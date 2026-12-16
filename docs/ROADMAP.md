@@ -503,6 +503,13 @@ full portal session loop driven by the fixture HTTP provider on
 a real socket (perceive -> HTTP plan -> wlvirtual type ->
 re-perceive), complementing the mock-provider live-session mode.
 
+## Loop 56 — history-aware HTTP planning (done, ongoing cycle)
+
+`OpenAICompatibleProvider.plan` now sends the last 10
+ executed-action descriptions as prior assistant turns (bounded;
+final user instruction+image message unchanged), so multi-step
+HTTP planning no longer re-derives progress from the screen alone.
+
 ## Permanently out of scope (unchanged)
 
 macOS/Windows, proprietary OpenAI code/models/benchmark claims,
