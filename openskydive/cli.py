@@ -88,6 +88,7 @@ def build_session(args):
         max_seconds=args.max_seconds,
         provider_timeout_s=provider_timeout_s,
         usage_limit_s=getattr(args, "usage_limit_s", None),
+        interruptible_plans=getattr(args, "interruptible_plans", True),
         announce_actions=args.announce,
     )
     session = AgentSession(frame_source, input_backend, provider,
@@ -372,6 +373,8 @@ def main(argv=None) -> int:
                    help="per-instruction wall-clock budget; stops with reason 'deadline'")
     p.add_argument("--provider-timeout-s", type=float, default=None,
                    help="per-plan-call timeout; stops with reason 'provider-timeout' if a backend hangs")
+    p.add_argument("--interruptible-plans", action=argparse.BooleanOptionalAction, default=True,
+                   help="run plan calls on a thread so a queued steer can abandon a slow plan mid-flight (default on; --no-interruptible-plans restores direct synchronous calls)")
     p.add_argument("--announce", action="store_true",
                    help="speak each executed action (hands-free; needs a TTS tool, else text-only events)")
     p.add_argument("--events-json", default=None,
