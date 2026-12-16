@@ -959,6 +959,16 @@ class TestFallbackProvider(unittest.TestCase):
                     os.environ[k] = v
 
 
+class TestDexterLifecycleWiring(unittest.TestCase):
+    def test_custom_dexter_port_is_not_service_managed(self):
+        # Custom test/external websocket URLs must not trigger systemd
+        # start/stop of the local Dexter service.
+        from openskydive.providers import _dexter_lifecycle_for
+
+        self.assertIsNone(_dexter_lifecycle_for("ws://127.0.0.1:8766/ws"))
+        self.assertIsNone(_dexter_lifecycle_for("ws://127.0.0.1:9/ws"))
+
+
 class TestResolve(unittest.TestCase):
     def test_resolve_dexter_unreachable_raises(self):
         import os

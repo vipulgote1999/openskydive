@@ -58,6 +58,19 @@ class TestSession(unittest.TestCase):
                                        height=200, source="synthetic"))
         self.assertEqual(seen, [(0.5, 0.25)])
 
+    def test_run_instruction_marks_app_activity_begin_end(self):
+        from unittest.mock import patch
+        import openskydive.server_lifecycle as sl
+
+        events = []
+        s, _backend = make_session()
+        with patch.object(sl, "begin_activity",
+                          lambda: events.append("begin")), \
+                patch.object(sl, "end_activity",
+                             lambda: events.append("end")):
+            s.run_instruction("click at 42,77")
+        self.assertEqual(events, ["begin", "end"])
+
     def test_end_to_end_text_instruction(self):
         s, backend = make_session()
         r = s.run_instruction("open editor, circle the save button and type hello")

@@ -183,6 +183,78 @@ class TestPollStatusListening(unittest.TestCase):
         self.assertIsNotNone(win._rescheduled)
 
 
+class TestFooterModelStatus(unittest.TestCase):
+    def _win(self, model_text, kind):
+        from openskydive.gui import ControlWindow
+
+        win = ControlWindow.__new__(ControlWindow)
+        win._footer_base = "planned-hybrid · x11"
+        win._footer_kw = {}
+
+        class Footer:
+            def config(self, **kw):
+                win._footer_kw.update(kw)
+
+        win._footer = Footer()
+        return win
+
+    def test_footer_shows_unload_reason_and_colour(self):
+        from unittest.mock import patch
+        import openskydive.server_lifecycle as sl
+
+        win = self._win(None, None)
+        with patch.object(sl, "model_status",
+                          return_value=("model unloaded — idle 60s",
+                                        "idle-unloaded")):
+            win._update_footer()
+        self.assertIn("model unloaded — idle 60s", win._footer_kw["text"])
+        self.assertEqual(win._footer_kw["fg"], "#8B98B8")
+
+    def test_footer_shows_low_memory_unload_in_amber(self):
+        from unittest.mock import patch
+        import openskydive.server_lifecycle as sl
+
+        win = self._win(None, None)
+        with patch.object(sl, "model_status",
+                          return_value=("model unloaded — low GPU memory (100 MB free)",
+                                        "memory-unloaded")):
+            win._update_footer()
+        self.assertIn("low GPU memory", win._footer_kw["text"])
+        self.assertEqual(win._footer_kw["fg"], "#FBBF24")
+
+    def test_footer_shows_blocked_startup_in_red(self):
+        from unittest.mock import patch
+        import openskydive.server_lifecycle as sl
+
+        win = self._win(None, None)
+        with patch.object(sl, "model_status",
+                          return_value=("model not loaded — low GPU memory (601 MB free)",
+                                        "blocked")):
+            win._update_footer()
+        self.assertIn("not loaded", win._footer_kw["text"])
+        self.assertEqual(win._footer_kw["fg"], "#F87171")
+
+    def test_footer_loaded_shows_green(self):
+        from unittest.mock import patch
+        import openskydive.server_lifecycle as sl
+
+        win = self._win(None, None)
+        with patch.object(sl, "model_status",
+                          return_value=("model loaded", "loaded")):
+            win._update_footer()
+        self.assertIn("model loaded", win._footer_kw["text"])
+        self.assertEqual(win._footer_kw["fg"], "#34D399")
+
+    def test_footer_no_manager_leaves_base_unchanged(self):
+        from unittest.mock import patch
+        import openskydive.server_lifecycle as sl
+
+        win = self._win(None, None)
+        with patch.object(sl, "model_status", return_value=(None, "")):
+            win._update_footer()
+        self.assertEqual(win._footer_kw["text"], "planned-hybrid · x11")
+
+
 class TestParseSpeed(unittest.TestCase):
     def test_parse_speed_clamps_to_session_range(self):
         self.assertEqual(parse_speed("2"), 2.0)
