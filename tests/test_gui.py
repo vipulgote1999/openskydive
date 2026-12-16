@@ -145,6 +145,27 @@ class TestPollStatusListening(unittest.TestCase):
         win._poll_status()
         self.assertEqual(win._status_kwargs["text"], "● Ready")
 
+    def test_finished_run_keeps_polling_for_later_listening_toggle(self):
+        # Live bug: after a run finished, polling stopped, so pressing
+        # Ctrl+Space later toggled the session but the panel stayed on
+        # "Done". Polling must continue and pick up the toggle.
+        from types import SimpleNamespace
+
+        win = self._window(running=False, was_running=True, listening=None,
+                           last_result=SimpleNamespace(executed=["click"]))
+        win._poll_status()
+        self.assertEqual(win._status_kwargs["text"], "● Done (1 executed)")
+        self.assertIsNotNone(win._rescheduled)
+        # Listening later turns on; next poll shows Listening…
+        win._was_running = False
+        win.controller.session.listening_active = True
+        win.controller.session.listening_level = 0.0
+        win._rescheduled = None
+        win._poll_scheduled = False
+        win._poll_status()
+        self.assertEqual(win._status_kwargs["text"], "● Listening…")
+        self.assertEqual(win._status_kwargs["fg"], "#FBBF24")
+
     def test_finished_run_keeps_listening_when_persistent(self):
         # Persistent listening (session.listening_active) outlives a
         # finished run: the panel stays on Listening… and keeps

@@ -180,6 +180,42 @@ class TestOpenAICompatibleProvider(unittest.TestCase):
         acts = provider.plan("click at 1,2", FRAME, [])
         self.assertEqual([a.kind for a in acts], ["click"])
 
+    def test_plan_task_retries_once_on_empty_actions(self):
+        # Live GUI bug: plan_task occasionally returned {"actions": []}
+        # for a valid instruction, so the GUI showed "Done (0 executed)"
+        # and nothing happened. One corrective retry must recover.
+        replies = [
+            '{"actions": []}',
+            '{"actions": [{"kind": "open_app", "app": "Google Chrome"},'
+            ' {"kind": "wait", "seconds": 2}]}',
+        ]
+        calls = []
+
+        def transport(payload):
+            calls.append(payload)
+            content = replies[min(len(calls) - 1, len(replies) - 1)]
+            return {"choices": [{"message": {"content": content}}]}
+
+        provider = OpenAICompatibleProvider("k", transport=transport)
+        acts = provider.plan_task("open the Google Chrome browser", FRAME, [])
+        self.assertEqual([a.kind for a in acts], ["open_app", "wait"])
+        self.assertEqual(len(calls), 2)
+        # The corrective user nudge is in the retry payload.
+        retry_texts = [c.get("text", "") for c in
+                       calls[1]["messages"][-1]["content"]]
+        self.assertTrue(any("no actions" in t for t in retry_texts))
+
+    def test_plan_task_accepts_true_empty_after_retry(self):
+        calls = []
+
+        def transport(payload):
+            calls.append(payload)
+            return {"choices": [{"message": {"content": '{"actions": []}'}}]}
+
+        provider = OpenAICompatibleProvider("k", transport=transport)
+        self.assertEqual(provider.plan_task("already done", FRAME, []), [])
+        self.assertEqual(len(calls), 2)
+
     def test_plan_prompt_teaches_termination_and_lists_done_actions(self):
         # Live-loop fix (deepseek repeated clicks until deadline):
         # the system prompt must say when to return empty actions,
@@ -455,6 +491,39 @@ class TestPlannedHybridProvider(unittest.TestCase):
         acts = h.plan("click the thing", FRAME, [])
         self.assertEqual([(a.kind, a.args["x"]) for a in acts],
                          [("click", 42)])
+
+    def test_move_only_grounding_still_clicks_planned_coords(self):
+        # Live bug: Dexter returned only 'move' for a planned click;
+        # the planned click was dropped and the session stopped with
+        # nothing clicked. The planned click must be queued after the
+        # motion as a fallback.
+        from openskydive.providers import PlannedHybridProvider
+
+        class MoveOnlyDexter:
+            name = "dexter"
+
+            def plan(self, instruction, frame, history):
+                return [Action("move", {"x": 100, "y": 200})]
+
+            def plan_stream(self, instruction, frames, history):
+                return self.plan(instruction, frames[-1], history)
+
+        class FakeLLM:
+            name = "llm"
+
+            def plan_task(self, instruction, frame, history):
+                return [Action("click", {"x": 42, "y": 77}),
+                        Action("wait", {"seconds": 1})]
+
+        h = PlannedHybridProvider(MoveOnlyDexter(), FakeLLM())
+        instr = "click the Apply button"
+        self.assertEqual([(a.kind, a.args) for a in h.plan(instr, FRAME, [])],
+                         [("move", {"x": 100, "y": 200})])
+        self.assertEqual([(a.kind, a.args) for a in h.plan(instr, FRAME, [])],
+                         [("click", {"x": 42, "y": 77})])
+        self.assertEqual([(a.kind, a.args) for a in h.plan(instr, FRAME, [])],
+                         [("wait", {"seconds": 1})])
+        self.assertEqual(h.plan(instr, FRAME, []), [])
 
     def test_plan_task_prompt_asks_full_list(self):
         captured = []
