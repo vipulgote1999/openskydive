@@ -125,6 +125,7 @@ class AgentSession:
         self._esc = EscEscDetector()
         self._expected_pointer = None
         self.state = "idle"
+        self.listening_level = None  # realtime voice activity (None = not listening)
         # Cumulative seconds spent inside run_instruction (acting +
         # listening while running). Local analogue of Skydive usage
         # limits drawn from a plan allowance (F13); see usage_report().
@@ -343,6 +344,12 @@ class AgentSession:
             t.join(min(0.02, remaining))
         return "alive" if t.is_alive() else "done"
 
+    def _set_listening(self, level) -> None:
+        self.listening_level = level
+        setter = getattr(self.overlay, "set_listening", None)
+        if setter is not None:
+            setter(level)
+
     def run_audio_instruction(self, chunks, input_mode: str = "voice-audio") -> SessionResult:
         """One audio-driven step: plan from audio chunks against the
         current frame via provider.plan_from_audio(), execute the
@@ -354,6 +361,13 @@ class AgentSession:
         self.state = "running"
         self._event(result, "instruction", "<audio>")
         self._event(result, "input_mode", input_mode)
+        self._set_listening(0.0)
+        try:
+            return self._run_audio_instruction_body(result, chunks, input_mode)
+        finally:
+            self._set_listening(None)
+
+    def _run_audio_instruction_body(self, result, chunks, input_mode: str = "voice-audio") -> SessionResult:
         try:
             frame = self.frame_source.grab(0)
         except Exception as exc:
