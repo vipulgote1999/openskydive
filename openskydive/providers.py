@@ -34,6 +34,15 @@ class MockProvider:
 
     name = "mock"
 
+    def plan_stream(self, instruction: str, frames: list[Frame],
+                    history: list[str]) -> list[Action]:
+        """Frame-sequence entry point (F1): the mock planner is
+        keyword-based and frame-content-independent except for the
+        centre point, so it plans from the newest frame."""
+        if not frames:
+            return []
+        return self.plan(instruction, frames[-1], history)
+
     def plan(self, instruction: str, frame: Frame, history: list[str]) -> list[Action]:
         script = self._script(instruction, frame)
         # History-aware step planner: the session re-asks after every
@@ -155,16 +164,7 @@ class OpenAICompatibleProvider:
         with urllib.request.urlopen(req, timeout=self.timeout) as resp:
             return json.loads(resp.read().decode())
 
-    def plan(self, instruction: str, frame: Frame, history: list[str]) -> list[Action]:
-        image = base64.b64encode(frame_png(frame)).decode()
-        messages = [{"role": "system", "content": _SYSTEM}]
-        for past in list(history)[-10:]:
-            messages.append({"role": "assistant", "content": str(past)})
-        messages.append({"role": "user", "content": [
-            {"type": "text", "text": instruction},
-            {"type": "image_url",
-             "image_url": {"url": f"data:image/png;base64,{image}"}},
-        ]})
+    def _call_messages(self, messages: list[dict]) -> list[Action]:
         payload = {
             "model": self.model,
             "messages": messages,
@@ -179,6 +179,51 @@ class OpenAICompatibleProvider:
         except Exception as exc:
             raise ProviderError(f"provider request/parse failed: {exc}") from exc
         return [Action.from_dict(a, self.name) for a in parsed.get("actions", [])]
+
+    def _history_messages(self, history) -> list[dict]:
+        return [{"role": "assistant", "content": str(past)}
+                for past in list(history)[-10:]]
+
+    def plan(self, instruction: str, frame: Frame, history: list[str]) -> list[Action]:
+        image = base64.b64encode(frame_png(frame)).decode()
+        messages = ([{"role": "system", "content": _SYSTEM}]
+                    + self._history_messages(history)
+                    + [{"role": "user", "content": [
+                        {"type": "text", "text": instruction},
+                        {"type": "image_url",
+                         "image_url": {"url": f"data:image/png;base64,{image}"}},
+                    ]}])
+        return self._call_messages(messages)
+
+    def plan_stream(self, instruction: str, frames: list[Frame],
+                    history: list[str]) -> list[Action]:
+        """Model-facing frame stream (F1): send a chronological sequence
+        of recent frames — each labelled with seq + timestamp so the
+        model gets motion and passage-of-time context — in one request,
+        instead of only the newest PNG. This is still one request per
+        plan step (not token-level streaming while acting); see SPEC F1.
+        """
+        if not frames:
+            raise ProviderError("plan_stream needs at least one frame")
+        t0 = frames[0].timestamp
+        timing = "\n".join(
+            f"frame seq={f.seq} timestamp={f.timestamp:.3f} "
+            f"(t+{f.timestamp - t0:.3f}s)"
+            for f in frames)
+        content: list[dict] = [
+            {"type": "text", "text": instruction},
+            {"type": "text", "text":
+             "Recent desktop frames in chronological order "
+             f"(oldest first, newest last):\n{timing}"},
+        ]
+        for f in frames:
+            image = base64.b64encode(frame_png(f)).decode()
+            content.append({"type": "image_url",
+                            "image_url": {"url": f"data:image/png;base64,{image}"}})
+        messages = ([{"role": "system", "content": _SYSTEM}]
+                    + self._history_messages(history)
+                    + [{"role": "user", "content": content}])
+        return self._call_messages(messages)
 
 
 _GESTURE_KIND = {
