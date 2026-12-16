@@ -416,6 +416,14 @@ replay matching also compares denied/blocked action lists (not
 just executed/overlay), so recorded safety decisions must
 reproduce exactly to pass. Loop-31 replay tooling, hardened.
 
+## Loop 45 — replay strict structured comparison (done, ongoing cycle)
+
+Replay matching now also compares structured `action_args`
+(recorded via Loop 44 events) when present in the recording:
+tampering with recorded args alone now fails the replay even if
+describe strings still match. Legacy recordings without
+`action_args` still compare by describe strings.
+
 ## Permanently out of scope (unchanged)
 
 macOS/Windows, proprietary OpenAI code/models/benchmark claims,
