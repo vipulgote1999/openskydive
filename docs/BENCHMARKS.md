@@ -1378,3 +1378,118 @@ User report: red Stop OpenSkydive button hid dock/taskbar buttons.
 widget (`stop_button_default_pos` -> (960, 56) on 1920x1080) and is
 draggable (drag suppresses stop-command activation). Live Tk smoke on :0:
 button root pos (830,56) size 260x36. Unit test added.
+### End-to-end Skydive-style scenario rerun on live X11 desktop (2026-12-16)
+
+Environment: Xvfb `:99` 1920x1080 + `metacity --no-composite`, real
+Chrome window (1600x1000) opened on a local mock Skydive-style site
+(`127.0.0.1:8777`: recipe -> ingredients -> shop -> order, inbox ->
+email -> map -> chart -> reply, music player), real X11 frame capture
+and xdotool input, visible Tk overlay, planner
+`opencode/zen deepseek-v4.1-flash`, grounder Dexter-1
+(`ws://127.0.0.1:18765/ws`). Harness:
+`/tmp/opencode/e2e/scripts/e2e_harness.py`; per-action before/after
+screenshots, events, provider traces and summaries are under
+`/tmp/opencode/e2e/runs/<name>/`.
+
+Verified scenarios (each has step screenshots):
+- `web-recipe-order-v5` (planned-hybrid): all 4 clicks grounded and
+  executed; navigated index -> Pancake Recipe -> Ingredients -> Online
+  Grocery -> Order Confirmed in **8.43s**, 8 actions, 0 denied.
+  Clicks: (159,341), (168,417), (203,473), (177,529).
+- `web-email-map-chart-reply` (planned-hybrid): reached **Reply sent
+  to Leah!** in **13.71s**, 12 actions, 0 denied. Note one 5px
+  grounding miss on the map overlay button (212,748 on a button whose
+  top edge is ~752): the next planned click (212,790) hit it and the
+  flow still converged; steps then shifted by one (typed on the
+  already-navigated confirmation page).
+- `web-music-player` (planned-hybrid): Play (115,430) -> status
+  "Now playing", Stop (268,428) -> status "Stopped", overlay_text
+  confirmations, 6.43s, 6 actions.
+- `xed-type-note-v2` (planned-hybrid): `open_app xed` (mapped to
+  desktop id `org.x.editor`) launched Text Editor, typed
+  "OpenSkydive E2E verification 2026"; window title `*Unsaved
+  Document 2`; 34.07s, 3 actions. Screenshot
+  `/tmp/opencode/e2e/runs/xed-type-note-v2/screens/03-after-type_text.png`.
+- `calc-add` (planned-hybrid): `open_app Calculator` (desktop id
+  `org.gnome.Calculator`), typed `123+456`, Enter -> display `579`;
+  36.94s, 5 actions. Screenshot `05-after.png`.
+- `stop-button-click`: physical xdotool click at (960,72) on the red
+  Stop button after 4s -> session stopped with `stopped_by=stop` in
+  4.23s (screenshot shows mouse on Stop).
+- `esc-esc-stop-v2`: global Esc-Esc watcher live; two xdotool Escape
+  presses at 3s -> `stopped_by=stop` in 5.28s after one click.
+- `user-takeover-v2`: external pointer move to (1400,900) at 5s after
+  one click -> `takeover` event, `stopped_by=takeover` in 7.13s,
+  pointer screenshot at (1400,900).
+- `overlay-annotate-circle`: TkOverlay annotate rendered a 450px-radius
+  yellow ring + label; desktop pixels outside the ring unchanged
+  (transparent XShape working), floating status pill pulsing busy;
+  screenshot `02-after.png`.
+- Pointer accuracy: `ptr-exact-coords` "click at 960,540" ->
+  `click x=960 y=540` in 2.69s; `ptr-center-planned` "click the center
+  of the screen" -> click (960,540) in 4.94s; Dexter-only
+  `ptr-center-dexter` -> near-exact move/click at (959,540) then
+  (958,540)..(952,540) drift (1px/step) until max-steps (no
+  completion signal), 10.07s.
+- `dexter-only-inbox`: "Click the Inbox card" -> Dexter clicked
+  (124,429), navigated to Inbox, then kept issuing move-only chunks at
+  1px drift until max-steps (7.45s). Dexter alone grounds clicks well
+  enough for coarse targets but has no planner/goal-completion signal;
+  planned-hybrid is the viable multi-step backend.
+- Voice/audio input: libespeak-ng synthesized `tts-music.wav`
+  ("On the demo page, click the Music Player.") -> faster-whisper
+  small.en transcribe (0.86s, transcript exact) -> real CLI
+  `openskydive --voice --backend planned --display-backend x11
+  --overlay tk --events-json ...` clicked (495,531) and opened Music
+  Player (4.1s between perceived/executed events; `voice-cli.log`,
+  `voice-events.jsonl`, screenshot `screens/voice-cli-after.png`).
+  Downloaded speech was also transcribed (`jfk.wav` -> "And so, my
+  fellow Americans, ask not what your country can do for you. Ask
+  what you can do for your country.", 1.03s), confirming the sample
+  audio path.
+
+Bugs found and fixed during this E2E pass:
+1. **Dexter streamed observations requested the wrong frame.**
+   `DexterProvider._vla_plan` sent `request: True` on every obs in the
+   stream; the server starts a model call on the first request and the
+   client broke on that response, so multi-step `plan_stream` grounded
+   the current step against the OLDEST frame (previous page). Fixed to
+   send `request=True` only on the last obs after replaying the stream;
+   regression test `test_plan_stream_requests_action_on_newest_obs_only`.
+   Live recipe flow went from stale/missed clicks to 4/4 accurate
+   clicks in 8.43s.
+2. **PlannedHybrid discarded Dexter's grounded move position on
+   move-only grounding.** When Dexter returned `move` without a press,
+   the provider substituted the LLM's planned click coordinates
+   (live: planned (220,440) missed "Place order now"; Dexter's move
+   (175,528) was on the button). Fixed to synthesize the planned press
+   at the grounded move position; test
+   `test_move_only_grounding_clicks_at_grounded_position`.
+3. **`open_app` desktop-id mapping for xed/Calculator.** Live
+   `open_app xed` blocked with `gtk-launch: no such application 'xed'`
+   while the desktop ids on this host are `org.x.editor` and
+   `org.gnome.Calculator`. Added mappings for xed/Text Editor and
+   Calculator; test assertions in `test_app_candidates_normalize_display_names`.
+   Retest: xed typing and Calculator 123+456=579 both succeeded.
+4. **Esc-Esc global grab silently dead under a WM owning any Esc
+   combo.** `XGrabKey(..., AnyModifier)` is atomic and failed
+   `BadAccess` because metacity already owns Alt+Escape, so the
+   watcher printed "started" but received zero keys (verified minimal
+   probe: mods=0 succeeded, AnyModifier raised BadAccess). Fixed to
+   grab concrete lock-state masks (0, LockMask, Mod2Mask,
+   LockMask|Mod2Mask) individually and ungrab each; regression test
+   `test_escape_grab_uses_concrete_masks_not_anymodifier`. Live retest:
+   Esc-Esc stop works (`esc-esc-stop-v2`).
+
+Environment notes:
+- TkOverlay full-screen dimming observed ONLY with metacity's XRender
+  compositing enabled (`compositing-manager true`): screenshot bg went
+  (247,249,252) -> (90,91,92) while overlay active, including a minimal
+  shaped raw X window. Under `metacity --no-composite` and under muffin
+  0.9.5 (Cinnamon's WM/compositor) desktop pixels outside drawn marks
+  stay unchanged. E2E ran with `metacity --no-composite`; no app change.
+- xed's optional OpenSkydive side panel reports "failed to start" in
+  this test environment because the plugin spawns system
+  `/usr/bin/python3` (no tkinter here) while the project venv has
+  tkinter; core xed typing flow unaffected.
+- Suite after fixes: 460 tests OK (skipped=42).
