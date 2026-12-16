@@ -371,6 +371,157 @@ class TestDexterProvider(unittest.TestCase):
                 p.plan("click", FRAME, [])
 
 
+class TestDexterRowsToActions(unittest.TestCase):
+    """Real Dexter-1 server rows ([x_norm, y_norm, left, right, scroll])
+    -> OpenSkydive Actions. Buttons > 0.5 = down, |scroll| >= 0.5
+    (upstream PlayNumbers thresholds); positive scroll = up."""
+
+    def _acts(self, rows, capture=(0, 0, 1000, 500), frame=(1000, 500)):
+        from openskydive.providers import dexter_rows_to_actions
+        return dexter_rows_to_actions(rows, capture, frame[0], frame[1])
+
+    def test_click_on_press_onset(self):
+        rows = [[0.5, 0.5, 0, 0, 0], [0.5, 0.5, 1, 0, 0],
+                [0.5, 0.5, 0, 0, 0], [0.5, 0.5, 0, 0, 0]]
+        acts = self._acts(rows)
+        self.assertEqual([a.kind for a in acts], ["click"])
+        self.assertEqual(acts[0].args, {"x": 500, "y": 250})
+
+    def test_double_click_two_onsets_same_place(self):
+        rows = [[0.2, 0.4, 1, 0, 0], [0.2, 0.4, 0, 0, 0],
+                [0.21, 0.4, 1, 0, 0], [0.21, 0.4, 0, 0, 0]]
+        acts = self._acts(rows)
+        self.assertEqual([a.kind for a in acts], ["double_click"])
+        self.assertEqual(acts[0].args, {"x": 200, "y": 200})
+
+    def test_right_click_onset(self):
+        rows = [[0.1, 0.2, 0, 1, 0], [0.1, 0.2, 0, 0, 0]]
+        acts = self._acts(rows)
+        self.assertEqual([a.kind for a in acts], ["right_click"])
+        self.assertEqual(acts[0].args, {"x": 100, "y": 100})
+
+    def test_scroll_direction(self):
+        up = self._acts([[0.5, 0.5, 0, 0, 1.0]])
+        self.assertEqual(up[0].kind, "scroll")
+        self.assertEqual(up[0].args["direction"], "up")
+        self.assertGreaterEqual(up[0].args["amount"], 1)
+        down = self._acts([[0.5, 0.5, 0, 0, -1.0]])
+        self.assertEqual(down[0].args["direction"], "down")
+
+    def test_move_only_chunk_uses_last_row(self):
+        rows = [[0.1, 0.1, 0, 0, 0], [0.3, 0.2, 0, 0, 0], [0.4, 0.6, 0, 0, 0]]
+        acts = self._acts(rows)
+        self.assertEqual([a.kind for a in acts], ["move"])
+        self.assertEqual(acts[0].args, {"x": 400, "y": 300})
+
+    def test_capture_offset_and_frame_clamping(self):
+        # capture rect sits inside the frame; out-of-range norms clamp
+        # to the frame edge instead of escaping it.
+        acts = self._acts([[0.5, 0.5, 1, 0, 0]], capture=(100, 50, 800, 400))
+        self.assertEqual(acts[0].args, {"x": 500, "y": 250})
+        acts = self._acts([[2.0, 2.0, 1, 0, 0]], capture=(100, 50, 800, 400))
+        self.assertEqual(acts[0].args, {"x": 999, "y": 499})
+
+
+class TestDexterProbeVerdict(unittest.TestCase):
+    def test_close_code_classification(self):
+        from openskydive.providers import dexter_probe_verdict
+        self.assertEqual(dexter_probe_verdict(4400), "dexter")
+        self.assertEqual(dexter_probe_verdict(1008), "busy")
+        self.assertEqual(dexter_probe_verdict(4401), "key-refused")
+        self.assertEqual(dexter_probe_verdict(1006), "not-dexter")
+        self.assertEqual(dexter_probe_verdict(None), "not-dexter")
+
+
+class TestDexterVlaSession(unittest.TestCase):
+    def test_plan_speaks_vla_protocol_and_maps_rows(self):
+        try:
+            import msgpack  # noqa: F401
+            from PIL import Image  # noqa: F401
+        except ImportError:
+            self.skipTest("dexter client deps (msgpack/Pillow) not installed")
+        import msgpack
+        from openskydive.providers import DexterProvider
+
+        sent: list[dict] = []
+
+        class FakeWS:
+            """Scripted Dexter-1 server speaking vla_protocol over a
+            duck-typed websockets-sync connection (send/recv/close)."""
+
+            def __init__(self):
+                self.session_id = None
+                self.obs_seen = 0
+
+            def send(self, data):
+                sent.append(msgpack.unpackb(data))
+
+            def recv(self, timeout=None):
+                last = sent[-1]
+                kind = last["type"]
+                if kind == "config":
+                    reply = {"type": "server_config", "protocol_version": 106,
+                             "control_hz": 30,
+                             "image_schedule": {"request_stride": 4,
+                                                "images_per_request": 1,
+                                                "image_stride": 1,
+                                                "image_on_every_capture": True},
+                             "play": {"button_threshold": 0.5,
+                                      "cursor_deadzone": 0.0,
+                                      "scroll_threshold": 0.5,
+                                      "scroll_gain": 1.0},
+                             "combine": {"name": "play_steps", "numbers": {}},
+                             "model": "dexter-1-0.8b"}
+                elif kind == "view":
+                    reply = {"type": "view_set",
+                             "capture": {"x": 0, "y": 0, "w": 320, "h": 200}}
+                elif kind == "warmup":
+                    reply = {"type": "warmup_done"}
+                elif kind == "session_begin":
+                    self.session_id = last["session_id"]
+                    reply = {"type": "session_ready",
+                             "session_id": self.session_id}
+                elif kind == "obs":
+                    self.obs_seen = last["frame_id"]
+                    if last["frame_id"] >= 11:
+                        reply = {"type": "actions",
+                                 "session_id": self.session_id,
+                                 "rows": [[0.5, 0.5, 1, 0, 0],
+                                          [0.5, 0.5, 0, 0, 0]],
+                                 "first_frame_id": last["frame_id"] + 2,
+                                 "read_frame_id": last["frame_id"],
+                                 "inference_ms": 12.0,
+                                 "step_status": "none"}
+                    else:
+                        reply = {"type": "obs_ack",
+                                 "session_id": self.session_id,
+                                 "frame_id": last["frame_id"]}
+                elif kind == "session_end":
+                    reply = {"type": "session_ended",
+                             "session_id": last["session_id"]}
+                else:  # instruction: no direct reply expected
+                    raise AssertionError(f"unexpected recv after {kind}")
+                return msgpack.packb(reply)
+
+            def close(self):
+                pass
+
+        fake = FakeWS()
+        provider = DexterProvider(url="ws://127.0.0.1:8765/ws",
+                                  ws_connect=lambda *a, **k: fake)
+        acts = provider.plan("click the box", FRAME, [])
+        self.assertEqual([a.kind for a in acts], ["click"])
+        self.assertEqual(acts[0].args, {"x": 160, "y": 100})
+        self.assertEqual([m["type"] for m in sent[:5]],
+                         ["config", "view", "warmup", "session_begin",
+                          "instruction"])
+        obs = [m for m in sent if m["type"] == "obs"]
+        self.assertTrue(obs)
+        self.assertTrue(obs[0]["frame"].startswith(b"\xff\xd8"))  # JPEG
+        self.assertEqual(obs[0]["text"] if "text" in obs[0] else "ok", "ok")
+        self.assertEqual(provider.server_model, "dexter-1-0.8b")
+
+
 class TestFallbackProvider(unittest.TestCase):
     def test_first_success_after_failure(self):
         class Boom:
@@ -426,6 +577,21 @@ class TestResolve(unittest.TestCase):
 
     def test_resolve_dexter_reachable_ok(self):
         import os
+        with patch.dict(os.environ,
+                        {"OPENSKYDIVE_DEXTER_WS_URL": "ws://127.0.0.1:8766/ws"}):
+            os.environ.pop("OPENSKYDIVE_DEXTER_CMD", None)
+            with patch("openskydive.providers._probe_dexter_ws",
+                       return_value="dexter-1-0.8b") as probe:
+                prov, note = resolve_provider("dexter")
+                self.assertEqual(prov.name, "dexter")
+                self.assertIn("model=dexter-1-0.8b", note)
+                probe.assert_called_once_with("ws://127.0.0.1:8766/ws")
+
+    def test_resolve_dexter_plain_tcp_listener_is_not_dexter(self):
+        # Regression: the old TCP-only probe accepted ANY process holding
+        # the port (e.g. an unrelated app on 8765). A raw socket listener
+        # must not pass as a Dexter-1 server.
+        import os
         import socket
         listener = socket.socket()
         listener.bind(("127.0.0.1", 0))
@@ -435,8 +601,8 @@ class TestResolve(unittest.TestCase):
             with patch.dict(os.environ,
                             {"OPENSKYDIVE_DEXTER_WS_URL": f"ws://127.0.0.1:{port}/ws"}):
                 os.environ.pop("OPENSKYDIVE_DEXTER_CMD", None)
-                prov, _note = resolve_provider("dexter")
-                self.assertEqual(prov.name, "dexter")
+                with self.assertRaises(ProviderError):
+                    resolve_provider("dexter")
         finally:
             listener.close()
 

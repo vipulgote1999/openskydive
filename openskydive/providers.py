@@ -6,8 +6,9 @@ Providers never execute anything and never retain frames. Three backends:
 - ``OpenAICompatibleProvider`` — any OpenAI-compatible chat endpoint the
   user configures with *their own* key (env ``OPENAI_API_KEY`` etc.).
 - ``DexterProvider`` — optional Steelman Labs Dexter-1 0.8B VLA server
-  (``ws://127.0.0.1:8765/ws``); gestures are mapped to Actions and still
-  pass the safety guard. See ``docs/DEXTER.md``.
+  speaking binary ``vla_protocol`` (default ``ws://127.0.0.1:8765/ws``);
+  ActionsMessage rows are mapped to Actions and still pass the safety
+  guard. See ``docs/DEXTER.md``.
 """
 from __future__ import annotations
 
@@ -266,17 +267,105 @@ def gestures_to_actions(gestures: list[dict], source: str = "dexter") -> list[Ac
     return out
 
 
+DEXTER_PROTOCOL_VERSION = 106  # vla_protocol (Steelman-Labs/dexter src/interfaces)
+_DEXTER_BUTTON_THRESHOLD = 0.5
+_DEXTER_SCROLL_THRESHOLD = 0.5
+_DEXTER_OBS_FRAMES = 12  # obs sent per plan (upstream test client sends 12)
+
+
+def dexter_rows_to_actions(rows, capture, frame_width: int,
+                           frame_height: int, source: str = "dexter") -> list[Action]:
+    """Translate one Dexter-1 ActionsMessage chunk into discrete Actions.
+
+    ``rows`` are ``[x_norm, y_norm, left, right, scroll]`` (buttons in
+    0..1 after the server clamp, scroll in -1..1; positive = up).
+    ``capture`` is the ``(x, y, w, h)`` rect in frame pixels that the
+    JPEG sent to the server represents; norms map through it and clamp
+    inside the frame. A press onset becomes click/double_click/
+    right_click at that row's position; a chunk with no press or
+    scroll becomes a move to the last row's position."""
+    cx, cy, cw, ch = (int(v) for v in capture)
+
+    def point(row) -> tuple[int, int]:
+        x = min(max(cx + float(row[0]) * cw, 0.0), max(0, frame_width - 1))
+        y = min(max(cy + float(row[1]) * ch, 0.0), max(0, frame_height - 1))
+        return int(round(x)), int(round(y))
+
+    clean = [r for r in rows if r is not None and len(r) >= 5]
+    onsets = [i for i, r in enumerate(clean)
+              if float(r[2]) > _DEXTER_BUTTON_THRESHOLD
+              and not (i and float(clean[i - 1][2]) > _DEXTER_BUTTON_THRESHOLD)]
+    doubled_first: dict[int, int] = {}  # first onset index -> second onset
+    consumed: set[int] = set()
+    for a, b in zip(onsets, onsets[1:]):
+        if a in consumed:
+            continue
+        (x1, y1), (x2, y2) = point(clean[a]), point(clean[b])
+        if abs(x2 - x1) <= max(8, 0.02 * cw) and abs(y2 - y1) <= max(8, 0.02 * ch):
+            doubled_first[a] = b
+            consumed.add(b)
+
+    acts: list[Action] = []
+    prev_left = prev_right = False
+    scroll_emitted = False
+    scroll_total = sum(float(r[4]) for r in clean
+                       if abs(float(r[4])) >= _DEXTER_SCROLL_THRESHOLD)
+    for i, row in enumerate(clean):
+        left = float(row[2]) > _DEXTER_BUTTON_THRESHOLD
+        right = float(row[3]) > _DEXTER_BUTTON_THRESHOLD
+        if left and not prev_left:
+            x, y = point(row)
+            kind = "double_click" if i in doubled_first else "click"
+            if i not in consumed:
+                acts.append(Action(kind, {"x": x, "y": y}, source))
+        if right and not prev_right:
+            x, y = point(row)
+            acts.append(Action("right_click", {"x": x, "y": y}, source))
+        if (not scroll_emitted and scroll_total
+                and abs(float(row[4])) >= _DEXTER_SCROLL_THRESHOLD):
+            acts.append(Action("scroll", {
+                "direction": "up" if scroll_total > 0 else "down",
+                "amount": max(1, min(10, int(round(abs(scroll_total))))),
+            }, source))
+            scroll_emitted = True
+        prev_left, prev_right = left, right
+    if not acts and clean:
+        x, y = point(clean[-1])
+        acts.append(Action("move", {"x": x, "y": y}, source))
+    return acts
+
+
+def dexter_probe_verdict(code) -> str:
+    """Classify a Dexter server websocket close code (vla_protocol):
+    4400 refused = a Dexter server answered, 1008 busy, 4401 key."""
+    return {4400: "dexter", 1008: "busy", 4401: "key-refused"}.get(
+        code, "not-dexter")
+
+
+_DEXTER_DEPS_HINT = ("pip install 'websockets>=16,<17' 'msgpack>=1' Pillow "
+                     "(or: pip install openskydive[dexter])")
+
+
+def _dexter_ws_connect():
+    """Import the websockets sync client, with a version-aware error."""
+    import websockets.sync.client as ws_client
+    return ws_client
+
+
 class DexterProvider:
     """Dexter-1 VLA server client (optional; see docs/DEXTER.md).
 
-    ``transport(instruction, png_bytes) -> dict`` is injectable for tests.
-    The default transport uses the third-party ``websockets`` package
-    against ``OPENSKYDIVE_DEXTER_WS_URL`` and says so plainly if absent.
+    Default transport speaks the real Steelman ``vla_protocol`` (binary
+    msgpack over websocket, protocol v106): config handshake -> view ->
+    warmup (server runs its probe forward pass) -> session -> instruction
+    -> JPEG observations -> ActionsMessage rows mapped to Actions.
+    ``transport(instruction, png_bytes) -> dict`` remains injectable for
+    the legacy OPENSKYDIVE_DEXTER_CMD bridge and tests.
     """
 
     name = "dexter"
 
-    def __init__(self, url: str | None = None, transport=None):
+    def __init__(self, url: str | None = None, transport=None, ws_connect=None):
         self.url = url or os.environ.get("OPENSKYDIVE_DEXTER_WS_URL",
                                          "ws://127.0.0.1:8765/ws")
         try:
@@ -287,6 +376,12 @@ class DexterProvider:
         self.transport = transport
         if self.transport is None and os.environ.get("OPENSKYDIVE_DEXTER_CMD"):
             self.transport = self._command_transport
+        self._ws_connect = ws_connect  # callable(url, **kw) -> conn; tests
+        self._key = os.environ.get("OPENSKYDIVE_DEXTER_KEY") or None
+        self.server_model: str | None = None
+        self._cursor_norm = (0.5, 0.5)
+        self._done_instruction: str | None = None  # complete/impossible latch
+        self._stream_frames: list[Frame] | None = None
         self._prev_png: bytes | None = None  # in-memory only (200 ms-earlier frame)
 
     def _command_transport(self, instruction: str, png: bytes) -> dict:
@@ -313,41 +408,259 @@ class DexterProvider:
         except Exception as exc:
             raise ProviderError(f"dexter command returned non-JSON: {exc}") from exc
 
-    def _ws_transport(self, instruction: str, png: bytes) -> dict:
+    # -- real vla_protocol transport (default) -------------------------
+
+    def _dexter_imports(self):
         try:
-            import asyncio
-            import websockets.sync.client as ws_client
+            import msgpack
         except ImportError as exc:
             raise ProviderError(
-                "Dexter backend needs the 'websockets' package and a running "
-                "Dexter server (Steelman-Labs/dexter, ws://127.0.0.1:8765/ws). "
+                f"Dexter backend needs 'msgpack': {_DEXTER_DEPS_HINT}. "
                 "See docs/DEXTER.md.") from exc
+        try:
+            from PIL import Image
+        except ImportError as exc:
+            raise ProviderError(
+                f"Dexter backend needs Pillow: {_DEXTER_DEPS_HINT}. "
+                "See docs/DEXTER.md.") from exc
+        return msgpack, Image
 
-        async def _call():
-            with ws_client.connect(self.url, timeout=self.timeout) as ws:
-                ws.send(json.dumps({
-                    "instruction": instruction,
-                    "frame_png_b64": base64.b64encode(png).decode(),
-                    "prev_frame_png_b64": (base64.b64encode(self._prev_png).decode()
-                                           if self._prev_png else None),
-                }))
-                return json.loads(ws.recv(timeout=self.timeout))
+    def _connect(self):
+        if self._ws_connect is not None:
+            try:
+                return self._ws_connect(self.url)
+            except TypeError:
+                return self._ws_connect(self.url, timeout=self.timeout)
+        try:
+            ws_client = _dexter_ws_connect()
+        except ImportError as exc:
+            try:
+                import websockets
+                have = getattr(websockets, "__version__", "?")
+                detail = (f"installed websockets {have} is too old "
+                          "(sync client needs >=16)" if have != "?"
+                          else "websockets sync client unavailable")
+            except ImportError:
+                detail = "websockets is not installed"
+            raise ProviderError(
+                f"Dexter backend needs the websockets sync client ({detail}): "
+                f"{_DEXTER_DEPS_HINT}. See docs/DEXTER.md.") from exc
+        try:
+            if self._key:
+                return ws_client.connect(
+                    self.url, compression=None, open_timeout=self.timeout,
+                    additional_headers={"Authorization": f"Bearer {self._key}"})
+            return ws_client.connect(self.url, compression=None,
+                                     open_timeout=self.timeout)
+        except Exception as exc:
+            raise ProviderError(
+                f"dexter server unreachable at {self.url} ({exc}); start it "
+                "per docs/DEXTER.md. Note: another application may be "
+                "holding this port — pick a free one with "
+                "OPENSKYDIVE_DEXTER_WS_URL=ws://127.0.0.1:<port>/ws") from exc
 
-        return asyncio.run(_call())
+    def _vla_send(self, ws, msgpack, payload: dict) -> None:
+        try:
+            ws.send(msgpack.packb(payload))
+        except Exception as exc:
+            raise ProviderError(
+                f"dexter server connection failed while sending "
+                f"{payload.get('type')}: {exc}") from exc
+
+    def _vla_recv(self, ws, msgpack) -> dict:
+        try:
+            data = ws.recv(timeout=self.timeout)
+        except TimeoutError as exc:
+            raise ProviderError(
+                f"timed out after {self.timeout:g}s waiting for the dexter "
+                f"server at {self.url} (CPU inference is slow: raise "
+                "OPENSKYDIVE_PROVIDER_TIMEOUT)") from exc
+        except Exception as exc:
+            code = getattr(getattr(exc, "rcvd", None), "code", None)
+            verdict = dexter_probe_verdict(code)
+            extra = {"busy": " (server busy: another client is connected)",
+                     "key-refused": " (set OPENSKYDIVE_DEXTER_KEY)"}.get(verdict, "")
+            raise ProviderError(
+                f"dexter server at {self.url} closed the connection "
+                f"(code={code}){extra}: {exc}") from exc
+        if isinstance(data, str):
+            raise ProviderError(
+                f"dexter server at {self.url} sent text, expected binary "
+                "vla_protocol — is a Dexter-1 server really on this port?")
+        try:
+            msg = msgpack.unpackb(data, raw=False)
+        except Exception as exc:
+            raise ProviderError(
+                f"dexter server at {self.url} sent non-msgpack data ({exc}); "
+                "is a Dexter-1 server really on this port?") from exc
+        if not isinstance(msg, dict) or "type" not in msg:
+            raise ProviderError(f"dexter server sent a malformed message: {msg!r}")
+        return msg
+
+    @staticmethod
+    def _frame_image(frame: Frame, Image):
+        if frame.pixels is not None and frame.width and frame.height:
+            return Image.frombytes("RGB", (frame.width, frame.height), frame.pixels)
+        if frame.encoded:
+            import io
+            with Image.open(io.BytesIO(frame.encoded)) as img:
+                return img.convert("RGB")
+        raise ProviderError(
+            "dexter backend needs a frame with pixels or encoded image data")
+
+    def _vla_plan(self, instruction: str, frames: list[Frame]):
+        """One-shot vla_protocol session: returns (actions, status)."""
+        import io
+        msgpack, Image = self._dexter_imports()
+        ws = self._connect()
+        try:
+            session_id = "osd-" + uuid.uuid4().hex[:12]
+            self._vla_send(ws, msgpack, {
+                "type": "config", "protocol_version": DEXTER_PROTOCOL_VERSION,
+                "package_version": "openskydive-0.2.0", "platform": "linux",
+                "features": []})
+            cfg = self._vla_recv(ws, msgpack)
+            if cfg.get("type") != "server_config":
+                raise ProviderError(
+                    f"expected server_config from dexter server, got "
+                    f"{cfg.get('type')!r} — is a Dexter-1 server on {self.url}?")
+            self.server_model = str(cfg.get("model") or "unknown")
+
+            image0 = self._frame_image(frames[-1], Image)
+            fw, fh = image0.size
+            view = {"type": "view",
+                    "display": {"x": 0, "y": 0, "w": fw, "h": fh},
+                    "wanted": {"x": 0, "y": 0, "w": fw, "h": fh}}
+            self._vla_send(ws, msgpack, view)
+            reply = self._vla_recv(ws, msgpack)
+            stretch = False
+            if reply.get("type") == "view_refused":
+                # Frame too small for any served grid (e.g. synthetic):
+                # claim a served-size virtual display and stretch to it.
+                virtual = {"x": 0, "y": 0, "w": 1366, "h": 768}
+                self._vla_send(ws, msgpack, {"type": "view",
+                                             "display": virtual,
+                                             "wanted": virtual})
+                reply = self._vla_recv(ws, msgpack)
+                stretch = True
+            if reply.get("type") != "view_set":
+                raise ProviderError(
+                    f"dexter server refused the view: "
+                    f"{reply.get('reason') or reply.get('type')!r}")
+            cap = reply["capture"]
+            cap_rect = (int(cap["x"]), int(cap["y"]), int(cap["w"]), int(cap["h"]))
+
+            def to_jpeg(img):
+                if stretch:
+                    region = img
+                    mapping = (0, 0, fw, fh)
+                else:
+                    x0, y0 = cap_rect[0], cap_rect[1]
+                    box = (min(max(x0, 0), fw), min(max(y0, 0), fh),
+                           min(x0 + cap_rect[2], fw), min(y0 + cap_rect[3], fh))
+                    region = img.crop(box)
+                    mapping = (box[0], box[1], box[2] - box[0], box[3] - box[1])
+                buf = io.BytesIO()
+                region.resize((cap_rect[2], cap_rect[3]),
+                              Image.LANCZOS).save(buf, "JPEG", quality=88)
+                return buf.getvalue(), mapping
+
+            jpeg0, mapping = to_jpeg(image0)
+            self._vla_send(ws, msgpack, {"type": "warmup", "frame": jpeg0})
+            done = self._vla_recv(ws, msgpack)
+            if done.get("type") != "warmup_done":
+                raise ProviderError(
+                    f"expected warmup_done from dexter server, got "
+                    f"{done.get('type')!r}")
+            self._vla_send(ws, msgpack, {"type": "session_begin",
+                                         "session_id": session_id})
+            ready = self._vla_recv(ws, msgpack)
+            if ready.get("type") != "session_ready":
+                raise ProviderError(
+                    f"expected session_ready, got {ready.get('type')!r}")
+            self._vla_send(ws, msgpack, {"type": "instruction",
+                                         "session_id": session_id,
+                                         "text": instruction, "frame_id": 0})
+
+            jpegs = [to_jpeg(self._frame_image(f, Image))[0] for f in frames]
+            jpegs = jpegs[-_DEXTER_OBS_FRAMES:]
+            while len(jpegs) < _DEXTER_OBS_FRAMES:
+                jpegs.append(jpegs[-1])
+            state = [float(self._cursor_norm[0]), float(self._cursor_norm[1]),
+                     0.0, 0.0, 0.0]
+            actions_msg = None
+            for i, jpeg in enumerate(jpegs):
+                self._vla_send(ws, msgpack, {
+                    "type": "obs", "session_id": session_id, "frame": jpeg,
+                    "state": state, "frame_id": i, "t": i / 30.0,
+                    "request": True})
+                while actions_msg is None:
+                    msg = self._vla_recv(ws, msgpack)
+                    if msg.get("type") == "actions":
+                        actions_msg = msg
+                        break
+                    if (msg.get("type") == "obs_ack"
+                            and msg.get("frame_id") == i):
+                        break
+                if actions_msg is not None:
+                    break
+            while actions_msg is None:
+                msg = self._vla_recv(ws, msgpack)
+                if msg.get("type") == "actions":
+                    actions_msg = msg
+            rows = actions_msg.get("rows") or []
+            if rows:
+                try:
+                    self._cursor_norm = (
+                        min(max(float(rows[-1][0]), 0.0), 1.0),
+                        min(max(float(rows[-1][1]), 0.0), 1.0))
+                except Exception:
+                    pass
+            status = str(actions_msg.get("step_status") or "").lower()
+            acts = dexter_rows_to_actions(rows, mapping, fw, fh, self.name)
+            try:
+                self._vla_send(ws, msgpack, {"type": "session_end",
+                                             "session_id": session_id})
+                self._vla_recv(ws, msgpack)
+            except Exception:
+                pass  # session end is best-effort; actions already received
+            return acts, status
+        finally:
+            try:
+                ws.close()
+            except Exception:
+                pass
 
     def plan(self, instruction: str, frame: Frame, history: list[str]) -> list[Action]:
-        png = frame_png(frame)
-        try:
-            resp = (self.transport or self._ws_transport)(instruction, png)
-            gestures = resp.get("gestures") or resp.get("actions") or []
-            acts = gestures_to_actions(gestures, self.name)
-        except ProviderError:
-            raise
-        except Exception as exc:
-            raise ProviderError(f"dexter request failed: {exc}") from exc
-        self._prev_png = png
-        status = str(resp.get("status", "")).lower()
+        if self.transport is not None:
+            png = frame_png(frame)
+            try:
+                resp = self.transport(instruction, png)
+                gestures = resp.get("gestures") or resp.get("actions") or []
+                acts = gestures_to_actions(gestures, self.name)
+            except ProviderError:
+                raise
+            except Exception as exc:
+                raise ProviderError(f"dexter request failed: {exc}") from exc
+            self._prev_png = png
+            status = str(resp.get("status", "")).lower()
+        else:
+            frames = self._stream_frames or [frame]
+            self._stream_frames = None
+            acts, status = self._vla_plan(instruction, frames)
+            try:
+                self._prev_png = frame_png(frame)
+            except Exception:
+                pass
+        if status == "complete":
+            if self._done_instruction == instruction:
+                return []  # completing actions already executed last step
+            self._done_instruction = instruction
+            return acts
         if status == "impossible":
+            if self._done_instruction == instruction:
+                return []
+            self._done_instruction = instruction
             acts.append(Action("overlay_text",
                                {"text": "Dexter reports this task is impossible"},
                                self.name))
@@ -355,12 +668,14 @@ class DexterProvider:
 
     def plan_stream(self, instruction: str, frames: list[Frame],
                     history: list[str]) -> list[Action]:
-        """Dexter perceives motion from newest + previous frame: seed
-        prev from the second-newest streamed frame, then plan newest."""
+        """Dexter reads a frame stream: seed prev from the second-newest
+        streamed frame (legacy bridge) and pass the whole stream as the
+        observation sequence (vla_protocol transport)."""
         if not frames:
             raise ProviderError("plan_stream needs at least one frame")
         if len(frames) >= 2:
             self._prev_png = frame_png(frames[-2])
+        self._stream_frames = list(frames)
         return self.plan(instruction, frames[-1], history)
 
 
@@ -409,19 +724,72 @@ class FallbackProvider:
             "all fallback providers failed: " + "; ".join(errors))
 
 
-def _probe_dexter_ws(url: str, timeout: float = 1.0) -> None:
-    import socket
-    from urllib.parse import urlparse
-    parsed = urlparse(url)
-    host = parsed.hostname or "127.0.0.1"
-    port = parsed.port or 8765
+def _probe_dexter_ws(url: str, timeout: float = 5.0) -> str:
+    """Real dexter check: complete the vla_protocol config handshake and
+    return the served model name. (The old TCP-connect probe passed for
+    any process holding the port — e.g. an unrelated app on 8765.) The
+    upstream server only listens after the model weights are loaded, so
+    a answered handshake also proves SteelmanLabs/Dexter-1-0.8B loaded."""
     try:
-        with socket.create_connection((host, port), timeout=timeout):
-            return
-    except OSError as exc:
+        import msgpack
+        ws_client = _dexter_ws_connect()
+    except ImportError as exc:
         raise ProviderError(
-            f"dexter server unreachable at {url} ({exc}); start it per "
-            "docs/DEXTER.md or use --backend fallback/mock") from exc
+            f"Dexter backend needs 'websockets>=16,<17', msgpack and "
+            f"Pillow: {_DEXTER_DEPS_HINT}. See docs/DEXTER.md.") from exc
+    key = os.environ.get("OPENSKYDIVE_DEXTER_KEY") or None
+    ws = None
+    try:
+        if key:
+            ws = ws_client.connect(
+                url, compression=None, open_timeout=timeout,
+                additional_headers={"Authorization": f"Bearer {key}"})
+        else:
+            ws = ws_client.connect(url, compression=None,
+                                   open_timeout=timeout)
+        ws.send(msgpack.packb({
+            "type": "config", "protocol_version": DEXTER_PROTOCOL_VERSION,
+            "package_version": "openskydive-0.2.0", "platform": "linux",
+            "features": []}))
+        data = ws.recv(timeout=timeout)
+    except Exception as exc:
+        code = getattr(getattr(exc, "rcvd", None), "code", None)
+        verdict = dexter_probe_verdict(code)
+        status = getattr(getattr(exc, "response", None), "status_code", None)
+        if verdict == "busy":
+            raise ProviderError(
+                f"dexter server at {url} is busy (another client is "
+                "connected); only one session holds it at a time") from exc
+        if verdict == "key-refused":
+            raise ProviderError(
+                f"dexter server at {url} refused the key; set "
+                "OPENSKYDIVE_DEXTER_KEY") from exc
+        if status:
+            raise ProviderError(
+                f"something answers HTTP {status} at {url} but it is not "
+                "a Dexter-1 server; pick a free port with "
+                "OPENSKYDIVE_DEXTER_WS_URL=ws://127.0.0.1:<port>/ws") from exc
+        raise ProviderError(
+            f"no Dexter-1 server at {url} (code={code}: {exc}); start it "
+            "per docs/DEXTER.md (a non-Dexter process may be holding this "
+            "port) or use --backend fallback/mock") from exc
+    finally:
+        if ws is not None:
+            try:
+                ws.close()
+            except Exception:
+                pass
+    try:
+        msg = msgpack.unpackb(data, raw=False)
+    except Exception as exc:
+        raise ProviderError(
+            f"something at {url} answered non-msgpack data; it is not a "
+            "Dexter-1 server") from exc
+    if not isinstance(msg, dict) or msg.get("type") != "server_config":
+        raise ProviderError(
+            f"something at {url} answered {msg!r}; it is not a Dexter-1 "
+            "server (expected a vla_protocol server_config)")
+    return str(msg.get("model") or "dexter-1-0.8b")
 
 
 class RealtimeAudioProvider:
@@ -537,9 +905,11 @@ def resolve_provider(kind: str):
         return MockProvider(), "mock provider (offline, deterministic)"
     if kind == "dexter":
         provider = DexterProvider()
-        if provider.transport is None:  # ws transport: fail fast if unreachable
-            _probe_dexter_ws(provider.url)
-        return provider, f"dexter provider ({provider.url})"
+        if provider.transport is None:  # vla_protocol ws: real handshake probe
+            model = _probe_dexter_ws(provider.url)
+            provider.server_model = model
+            return provider, f"dexter provider ({provider.url}, model={model})"
+        return provider, f"dexter provider ({provider.url} via OPENSKYDIVE_DEXTER_CMD)"
     if kind == "openai-compatible":
         return OpenAICompatibleProvider.from_env(), "OpenAI-compatible provider (user-supplied key)"
     if kind == "realtime-audio":
