@@ -20,6 +20,11 @@ from .frames import BackendUnavailable, FrameProducer, LatestFrameBuffer, frame_
 from .safety import ActionBlocked, SafetyGuard
 from .input_backends import ActionExecutor, ActionPreempted
 
+# Actions allowed in guide mode (never touch the desktop) and actions that
+# are still shown live in dry-run because they only draw/speak.
+_GUIDE_ALLOWED = {"annotate", "overlay_text", "overlay_style", "speak"}
+_DRY_RUN_ALLOWED = {"annotate", "overlay_text", "overlay_style", "speak"}
+
 
 @dataclass
 class Event:
@@ -38,6 +43,7 @@ class SessionResult:
     executed: list[str] = field(default_factory=list)
     blocked: list[str] = field(default_factory=list)
     denied: list[str] = field(default_factory=list)
+    would_execute: list[str] = field(default_factory=list)  # dry-run preview
     stopped_by: str | None = None   # None | "stop" | "takeover" | "no-frame"
     steered: list[str] = field(default_factory=list)  # mid-task steering texts applied
     frames_produced: int = 0
@@ -64,6 +70,14 @@ class SessionConfig:
     stream_frames: int = 8               # recent frames sent to plan_stream providers (F1)
     first_frame_timeout: float = 2.0     # initial frame wait (slow sources: portal)
     announce_actions: bool = False           # speak each executed action
+    # Control mode (Skydive/Freefall parity): "drive" acts for real;
+    # "dry-run" plans and previews but sends no desktop input; "guide"
+    # only annotates/speaks and refuses every acting command.
+    mode: str = "drive"
+    instant_commands: bool = True            # match trivial commands without model
+    decider: object | None = None            # optional fast decision backend
+    confirm_via_ui: bool = False             # web UI approval card for risky actions
+    confirm_timeout_s: float = 30.0          # auto-deny after this long
 
 
 def _clamp_coords(action: Action, width: int, height: int) -> Action:
@@ -133,6 +147,11 @@ class AgentSession:
         self.overlay = overlay
         self.speech_output = speech_output
         self.config = config or SessionConfig()
+        if self.config.mode not in ("drive", "dry-run", "guide"):
+            raise ValueError(
+                f"unknown mode: {self.config.mode!r} "
+                "(expected drive, dry-run or guide)")
+        self._last_scroll: tuple[float, str, int] | None = None
         self.executor = ActionExecutor(input_backend, self.config.cursor_speed,
                                        poll=self._steer_pending)
         self.history: list[str] = []
@@ -165,6 +184,7 @@ class AgentSession:
         # Optional external queue (CLI type-ahead inbox): lines typed
         # while a task runs are drained as steering between steps.
         self.steer_inbox = None
+        self._sync_provider_mode_hint()
 
     def queue_steer(self, text: str) -> int:
         """Queue a mid-task steering instruction; it takes effect
@@ -284,6 +304,44 @@ class AgentSession:
             except Exception:
                 pass
         return ev
+
+    def set_mode(self, mode: str) -> str:
+        """Switch control mode while idle: drive | dry-run | guide."""
+        if mode not in ("drive", "dry-run", "guide"):
+            raise ValueError(f"unknown mode: {mode!r} "
+                             "(expected drive, dry-run or guide)")
+        self.config.mode = mode
+        return mode
+
+    def _sync_provider_mode_hint(self) -> None:
+        """Tell prompt-based planners about the active control mode."""
+        hints = {
+            "guide": (
+                "Mode: guide. Never click, type, scroll, drag, press keys or open "
+                "apps. Explain briefly and use annotate/overlay_text/speak to point "
+                "the user at what to do; any acting command is refused."
+            ),
+            "dry-run": (
+                "Mode: dry-run. Produce the real action plan; the harness previews "
+                "each action without sending desktop input."
+            ),
+            "drive": "",
+        }
+        hint = hints.get(self.config.mode, "")
+
+        def apply(p, depth=0):
+            if p is None or depth > 6:
+                return
+            try:
+                p.mode_hint = hint
+            except Exception:
+                pass
+            for attr in ("llm", "realtime"):
+                apply(getattr(p, attr, None), depth + 1)
+            for sub in getattr(p, "providers", None) or []:
+                apply(sub, depth + 1)
+
+        apply(self.provider)
 
     def _safe_pointer(self):
         try:
@@ -455,6 +513,7 @@ class AgentSession:
         result = SessionResult(instruction="<audio>", input_mode=input_mode)
         self._steer_applied = 0
         self.state = "running"
+        self._sync_provider_mode_hint()
         self._event(result, "instruction", "<audio>")
         self._event(result, "input_mode", input_mode)
         self._set_listening(0.0)
@@ -554,6 +613,22 @@ class AgentSession:
             self._event(result, "denied-risky", str(exc), action)
             self.state = "idle"
             return result
+        if (self.config.mode == "guide"
+                and action.kind not in _GUIDE_ALLOWED):
+            result.blocked.append(action.describe())
+            self._event(result, "guide-refused",
+                        "Guide mode only points, draws and speaks; no input was sent",
+                        action)
+            self.state = "idle"
+            return result
+        if (self.config.mode == "dry-run"
+                and action.kind not in _DRY_RUN_ALLOWED):
+            result.would_execute.append(action.describe())
+            self.history.append(action.describe())
+            self._event(result, "dry-run",
+                        "would execute — dry-run mode sent no input", action)
+            self.state = "idle"
+            return result
         if action.kind == "speak":
             self._speak(result, str(action.args.get("text", "")))
         elif action.kind in ("annotate", "overlay_text"):
@@ -615,6 +690,7 @@ class AgentSession:
         start_t = time.monotonic()
         self._steer_applied = 0
         self.state = "running"
+        self._sync_provider_mode_hint()
         self._expected_pointer = self._safe_pointer()
         self._event(result, "instruction", instruction)
         self._event(result, "input_mode", input_mode)
@@ -694,32 +770,53 @@ class AgentSession:
                         result.stopped_by = abort
                         break
                     self.state = "running"
+                instant_action = False
                 if pending:
                     # Gesture chunk still executing (Dexter-style):
                     # no replan until the chunk is consumed.
                     action = pending.popleft()
                 else:
-                    try:
-                        self._sync_provider_pointer(current)
-                        actions, timed_out, terr = self._plan_with_timeout(
-                            instruction, current, list(seen), frames=list(recent))
-                    except Exception as exc:
-                        result.stopped_by = "stop"
-                        self._event(result, "provider-error", str(exc))
-                        break
-                    if timed_out:
-                        if terr == "steered":
-                            # In-flight plan abandoned for a queued steer;
-                            # loop top applies it and replans.
-                            continue
-                        result.stopped_by = "provider-timeout"
-                        self._event(result, "provider-timeout", terr or "")
-                        break
-                    result.planned += len(actions)
-                    if not actions:
-                        self._event(result, "planner-done",
-                                    "planner returned no further actions")
-                        break
+                    instant_hit = None
+                    if steps == 0 and self.config.instant_commands:
+                        try:
+                            from .instant import instant_actions
+                            instant_hit = instant_actions(
+                                instruction,
+                                width=current.width, height=current.height,
+                                pointer=self._safe_pointer(),
+                                last_scroll=self._last_scroll,
+                                now=time.monotonic(), platform="linux")
+                        except Exception:
+                            instant_hit = None
+                    if instant_hit is not None:
+                        actions, intent = instant_hit
+                        instant_action = True
+                        result.planned += len(actions)
+                        self._event(
+                            result, "instant",
+                            f"matched {intent.kind} without a model call")
+                    else:
+                        try:
+                            self._sync_provider_pointer(current)
+                            actions, timed_out, terr = self._plan_with_timeout(
+                                instruction, current, list(seen), frames=list(recent))
+                        except Exception as exc:
+                            result.stopped_by = "stop"
+                            self._event(result, "provider-error", str(exc))
+                            break
+                        if timed_out:
+                            if terr == "steered":
+                                # In-flight plan abandoned for a queued steer;
+                                # loop top applies it and replans.
+                                continue
+                            result.stopped_by = "provider-timeout"
+                            self._event(result, "provider-timeout", terr or "")
+                            break
+                        result.planned += len(actions)
+                        if not actions:
+                            self._event(result, "planner-done",
+                                        "planner returned no further actions")
+                            break
                     # Chunk mode (DexterProvider.execute_chunk or config):
                     # execute the provider's whole returned chunk
                     # guard-checked per action before replanning;
@@ -745,52 +842,27 @@ class AgentSession:
                     seen.append(action.describe())
                     self._event(result, "denied-risky", str(exc), action)
                 else:
-                    if action.kind == "speak":
-                        self._speak(result, str(action.args.get("text", "")))
-                    elif action.kind in ("annotate", "overlay_text"):
-                        self._dispatch_overlay(result, action)
-                        self._event(result, "overlay", action.describe(), action)
-                    elif action.kind == "overlay_style":
-                        setter = getattr(self.overlay, "set_style", None)
-                        if setter is not None:
-                            setter(bg=action.args.get("bg"),
-                                   fg=action.args.get("fg"),
-                                   font_size=action.args.get("font_size"))
-                        self._event(result, "overlay", action.describe(), action)
-                    else:
-                        try:
-                            self.executor.execute(action)
-                        except ActionPreempted:
-                            # Backend action happened; pacing was cut
-                            # short by a queued steer (F3 during-action).
-                            preempted = True
-                        except BackendUnavailable as exc:
-                            # e.g. gtk-launch unknown app id: record and
-                            # let the loop continue (model can recover).
-                            backend_failed = True
-                            fail_reason = str(exc)
-                        if backend_failed:
-                            self._event(result, "action-failed",
-                                        fail_reason, action)
-                        else:
-                            self._expected_pointer = self._safe_pointer()
-                            risk, _reasons = self.guard.score(action)
-                            ev_text = f"risk={risk}"
-                            if action.kind in ("type", "key"):
-                                ml = self.guard.ml_risk(
-                                    str(action.args.get("text", "")))
-                                ev_text += f" ml={ml:.2f}"
-                            self._event(result, "executed", ev_text, action)
-                    if backend_failed:
+                    guide_refused = (
+                        self.config.mode == "guide"
+                        and action.kind not in _GUIDE_ALLOWED)
+                    dry_run_preview = (
+                        not guide_refused
+                        and self.config.mode == "dry-run"
+                        and action.kind not in _DRY_RUN_ALLOWED)
+                    if guide_refused:
                         result.blocked.append(action.describe())
                         seen.append(action.describe())
-                    else:
-                        result.executed.append(action.describe())
+                        self._event(
+                            result, "guide-refused",
+                            "Guide mode only points, draws and speaks; no input was sent",
+                            action)
+                    elif dry_run_preview:
+                        result.would_execute.append(action.describe())
                         self.history.append(action.describe())
                         seen.append(action.describe())
-                        # Repeat backstop: identical consecutive executions
-                        # (a looping live model) stop deterministically
-                        # instead of burning steps until max_steps/deadline.
+                        self._event(
+                            result, "dry-run",
+                            "would execute — dry-run mode sent no input", action)
                         if action.describe() == last_desc:
                             repeat_count += 1
                         else:
@@ -800,7 +872,69 @@ class AgentSession:
                                 and repeat_count >= self.config.max_identical_repeats):
                             repeat_hit = True
                         if self.config.announce_actions and action.kind != "speak":
-                            self._speak(result, action.describe())
+                            self._speak(result, "Would " + action.describe())
+                    else:
+                        if action.kind == "speak":
+                            self._speak(result, str(action.args.get("text", "")))
+                        elif action.kind in ("annotate", "overlay_text"):
+                            self._dispatch_overlay(result, action)
+                            self._event(result, "overlay", action.describe(), action)
+                        elif action.kind == "overlay_style":
+                            setter = getattr(self.overlay, "set_style", None)
+                            if setter is not None:
+                                setter(bg=action.args.get("bg"),
+                                       fg=action.args.get("fg"),
+                                       font_size=action.args.get("font_size"))
+                            self._event(result, "overlay", action.describe(), action)
+                        else:
+                            try:
+                                self.executor.execute(action)
+                            except ActionPreempted:
+                                # Backend action happened; pacing was cut
+                                # short by a queued steer (F3 during-action).
+                                preempted = True
+                            except BackendUnavailable as exc:
+                                # e.g. gtk-launch unknown app id: record and
+                                # let the loop continue (model can recover).
+                                backend_failed = True
+                                fail_reason = str(exc)
+                            if backend_failed:
+                                self._event(result, "action-failed",
+                                            fail_reason, action)
+                            else:
+                                self._expected_pointer = self._safe_pointer()
+                                risk, _reasons = self.guard.score(action)
+                                ev_text = f"risk={risk}"
+                                if action.kind in ("type", "key"):
+                                    ml = self.guard.ml_risk(
+                                        str(action.args.get("text", "")))
+                                    ev_text += f" ml={ml:.2f}"
+                                self._event(result, "executed", ev_text, action)
+                                if action.kind == "scroll":
+                                    self._last_scroll = (
+                                        time.monotonic(),
+                                        str(action.args.get("direction", "down")),
+                                        int(action.args.get("amount", 3) or 3))
+                        if backend_failed:
+                            result.blocked.append(action.describe())
+                            seen.append(action.describe())
+                        else:
+                            result.executed.append(action.describe())
+                            self.history.append(action.describe())
+                            seen.append(action.describe())
+                            # Repeat backstop: identical consecutive executions
+                            # (a looping live model) stop deterministically
+                            # instead of burning steps until max_steps/deadline.
+                            if action.describe() == last_desc:
+                                repeat_count += 1
+                            else:
+                                last_desc = action.describe()
+                                repeat_count = 1
+                            if (self.config.max_identical_repeats > 0
+                                    and repeat_count >= self.config.max_identical_repeats):
+                                repeat_hit = True
+                            if self.config.announce_actions and action.kind != "speak":
+                                self._speak(result, action.describe())
                 pump = getattr(self.overlay, "pump", None)
                 if pump is not None:
                     try:
@@ -808,6 +942,10 @@ class AgentSession:
                     except Exception:
                         pass
                 steps += 1
+                if instant_action and not pending:
+                    self._event(result, "planner-done",
+                                "instant command completed without a model call")
+                    break
                 if repeat_hit:
                     result.stopped_by = "repeat-limit"
                     self._event(result, "repeat-limit",
