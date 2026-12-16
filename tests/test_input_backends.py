@@ -138,5 +138,46 @@ class TestX11DragIncremental(unittest.TestCase):
             self.assertLess(lines.index("mousedown"), lines.index("mouseup"))
 
 
+class TestSwayDragFallback(unittest.TestCase):
+    def test_sway_ipc_drag_moves_container_by_delta(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            record = os.path.join(d, "swaymsg-calls.txt")
+            bin_dir = os.path.join(d, "bin")
+            os.makedirs(bin_dir)
+            script = os.path.join(bin_dir, "swaymsg")
+            with open(script, "w") as fh:
+                fh.write("#!/usr/bin/env python3\n"
+                         "import json, sys\n"
+                         "if '-t' in sys.argv:\n"
+                         "    print(json.dumps({'nodes': [{'id': 5, "
+                         "'app_id': 'foot', 'rect': {'x': 100, 'y': 100, "
+                         "'width': 700, 'height': 400}, 'nodes': [], "
+                         "'floating_nodes': []}], 'floating_nodes': []}))\n"
+                         "else:\n"
+                         f"    open({record!r}, 'a').write(' '.join(sys.argv[1:]) + chr(10))\n"
+                         "    print(json.dumps([{'success': True}]))\n")
+            os.chmod(script, 0o755)
+            saved = (os.environ.get("PATH"), os.environ.get("SWAYSOCK"),
+                     os.environ.get("WAYLAND_DISPLAY"))
+            os.environ["PATH"] = bin_dir + os.pathsep + (saved[0] or "")
+            os.environ["SWAYSOCK"] = "/tmp/fake-sway.sock"
+            os.environ["WAYLAND_DISPLAY"] = "wayland-test"
+            try:
+                from openskydive.input_backends import WaylandInputBackend
+                backend = WaylandInputBackend()
+                self.assertEqual(backend.tool, "wlvirtual")
+                backend.drag(300, 200, 420, 280)
+            finally:
+                for key, val in zip(("PATH", "SWAYSOCK", "WAYLAND_DISPLAY"), saved):
+                    if val is None:
+                        os.environ.pop(key, None)
+                    else:
+                        os.environ[key] = val
+            calls = open(record).read()
+            self.assertIn("[con_id=5] move right 120 px", calls)
+            self.assertIn("[con_id=5] move down 80 px", calls)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -13,6 +13,8 @@ independently here:
 """
 from __future__ import annotations
 
+import json
+
 import os
 import shutil
 import subprocess
@@ -175,6 +177,59 @@ class WaylandInputBackend:
             self._ptr = WlVirtualPointerClient()
         return self._ptr
 
+    def _sway_drag(self, x1, y1, x2, y2) -> bool:
+        """Sway IPC move fallback: find the container at (x1,y1) via
+        get_tree and move it by the drag delta with relative moves
+        (avoids sway's absolute-position titlebar offset)."""
+        if not os.environ.get("SWAYSOCK") or not shutil.which("swaymsg"):
+            return False
+        try:
+            out = subprocess.run(["swaymsg", "-t", "get_tree"],
+                                 capture_output=True, text=True, timeout=15)
+            tree = json.loads(out.stdout)
+        except Exception:
+            return False
+        target = None
+
+        def walk(n):
+            nonlocal target
+            rect = n.get("rect") or {}
+            if (n.get("app_id")
+                    and rect.get("x", 0) <= x1 < rect.get("x", 0) + rect.get("width", 0)
+                    and rect.get("y", 0) <= y1 < rect.get("y", 0) + rect.get("height", 0)):
+                area = rect.get("width", 0) * rect.get("height", 0)
+                if target is None or area < target[1]:
+                    target = (n["id"], area)
+            for c in n.get("nodes", []):
+                walk(c)
+            for c in n.get("floating_nodes", []):
+                walk(c)
+
+        walk(tree)
+        if target is None:
+            return False
+        cid = target[0]
+        dx, dy = x2 - x1, y2 - y1
+        cmds = []
+        if dx > 0:
+            cmds.append(f"[con_id={cid}] move right {dx} px")
+        elif dx < 0:
+            cmds.append(f"[con_id={cid}] move left {-dx} px")
+        if dy > 0:
+            cmds.append(f"[con_id={cid}] move down {dy} px")
+        elif dy < 0:
+            cmds.append(f"[con_id={cid}] move up {-dy} px")
+        for cmd in cmds:
+            try:
+                r = subprocess.run(["swaymsg", cmd], capture_output=True,
+                                   text=True, timeout=15)
+                res = json.loads(r.stdout or "[]")
+                if not res or not res[0].get("success"):
+                    return False
+            except Exception:
+                return False
+        return True
+
     def close(self) -> None:
         if self._vk is not None:
             self._vk.close()
@@ -211,6 +266,8 @@ class WaylandInputBackend:
         if self.tool == "ydotool":
             self.move(x1, y1)
             self._ydotool("mousedown", "0xC0"); self.move(x2, y2); self._ydotool("mouseup", "0xC0")
+        elif self._sway_drag(x1, y1, x2, y2):
+            return
         else:
             self._pointer().drag(x1, y1, x2, y2)
     def scroll(self, direction, amount=3, x=None, y=None):
