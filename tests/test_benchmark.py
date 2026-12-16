@@ -38,6 +38,32 @@ class TestBenchmark(unittest.TestCase):
         self.assertIn("278", text)
         self.assertIn("clicks/min", text)
 
+    def test_scored_benchmark_multi_step_tasks(self):
+        # OSWorld-style scored harness (F14, local): multi-action
+        # sequences pass only on the exact ordered executed-kind
+        # sequence, with per-step latency recorded; includes a
+        # fixture-transport provider task (real provider interface).
+        from openskydive.benchmark import (
+            SCORED_TASKS, format_scored_report, run_scored_benchmark,
+        )
+        report = run_scored_benchmark()
+        self.assertTrue(report["all_passed"], report["tasks"])
+        self.assertEqual(report["total"], len(SCORED_TASKS))
+        self.assertEqual(report["score"], report["total"])
+        multi = [t for t in report["tasks"] if len(t["expected"]) >= 2]
+        self.assertGreaterEqual(len(multi), 3)
+        for t in multi:
+            self.assertEqual(t["actual"], t["expected"], t)
+            self.assertIsNotNone(t["step_median_ms"], t)
+            self.assertEqual(len(t["action_latencies_ms"]),
+                             len(t["expected"]), t)
+        providers = {t["provider"] for t in report["tasks"]}
+        self.assertIn("mock", providers)
+        self.assertIn("fixture-transport", providers)
+        text = format_scored_report(report)
+        self.assertIn(f"SCORE: {report['score']}/{report['total']}", text)
+        self.assertIn("PASS", text)
+
     def test_live_benchmark_requires_display(self):
         import os
         from openskydive.benchmark import run_live_benchmark
