@@ -1,9 +1,20 @@
 import type { Snapshot } from "./types";
 
+/** HTTP error surfaced by the local controller API. */
+export class ApiError extends Error {
+  status: number;
+
+  constructor(message: string, status: number) {
+    super(message);
+    this.name = "ApiError";
+    this.status = status;
+  }
+}
+
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const res = await fetch(path, {
-    headers: { "Content-Type": "application/json", ...(init?.headers || {}) },
     ...init,
+    headers: { "Content-Type": "application/json", ...(init?.headers || {}) },
   });
   let data: unknown = null;
   try {
@@ -16,7 +27,7 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
       typeof data === "object" && data && "error" in data
         ? String((data as { error: unknown }).error)
         : `Request failed (${res.status})`;
-    throw new Error(message);
+    throw new ApiError(message, res.status);
   }
   return data as T;
 }
