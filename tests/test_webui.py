@@ -1239,9 +1239,12 @@ class TestWebUiVerification(unittest.TestCase):
         self.assertIn("stopped: unverified", turn["summary"])
         self.assertIn("effect not observed", turn["summary"])
         self.assertEqual(turn["summary"],
-                         "Done (0 executed · stopped: unverified: "
+                         "Verification failed (0 executed · stopped: unverified: "
                          "effect not observed · verify-error: "
                          "pixel diff too large)")
+        self.assertIs(turn.get("verified"), False)
+        self.assertEqual(turn.get("verificationReason"), "effect not observed")
+        self.assertTrue(turn.get("verificationError"))
         kinds = [e["kind"] for e in turn["events"]]
         self.assertIn("verify", kinds)
         self.assertIn("verify-error", kinds)

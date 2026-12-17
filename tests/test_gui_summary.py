@@ -50,29 +50,29 @@ class TestResultSummary(unittest.TestCase):
         self.assertEqual(
             _result_summary(_result(executed=["a"], verified=False,
                                     verification_reason="state mismatch")),
-            "Done (1 executed · unverified: state mismatch)")
+            "Not verified (1 executed · unverified: state mismatch)")
         self.assertEqual(
             _result_summary(_result(executed=["a"], verified=False)),
-            "Done (1 executed · unverified)")
+            "Not verified (1 executed · unverified)")
         self.assertEqual(
             _result_summary(_result(executed=["a"], verified=False,
                                     verification_reason="")),
-            "Done (1 executed · unverified)")
+            "Not verified (1 executed · unverified)")
 
     def test_stopped_unverified_with_and_without_reason_no_duplicate(self):
         self.assertEqual(
             _result_summary(_result(executed=[], stopped_by="unverified",
                                     verified=False,
                                     verification_reason="no effect")),
-            "Done (0 executed · stopped: unverified: no effect)")
+            "Not verified (0 executed · stopped: unverified: no effect)")
         self.assertEqual(
             _result_summary(_result(executed=[], stopped_by="unverified",
                                     verified=False)),
-            "Done (0 executed · stopped: unverified)")
+            "Not verified (0 executed · stopped: unverified)")
         self.assertEqual(
             _result_summary(_result(executed=[], stopped_by="unverified",
                                     verification_reason="no proof")),
-            "Done (0 executed · stopped: unverified: no proof)")
+            "Not verified (0 executed · stopped: unverified: no proof)")
 
     def test_unset_verifier_with_reason_is_ignored(self):
         # verified is None and not stopped unverified -> legacy exact string.
@@ -89,7 +89,7 @@ class TestResultSummary(unittest.TestCase):
         self.assertEqual(
             _result_summary(_result(executed=[], events=[
                 _ev("verify-error", "")])),
-            "Done (0 executed · verify-error)")
+            "Verification failed (0 executed · verify-error)")
 
 
 class TestLogResult(unittest.TestCase):
