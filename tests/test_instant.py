@@ -106,6 +106,53 @@ class TestInstantMatch(unittest.TestCase):
         self.assertIsNone(instant.match("click the red button"))
         self.assertIsNone(instant.match(""))
 
+    def test_undo_phrase_matches_only_standalone(self):
+        from openskydive.safety import SafetyGuard
+        for phrase in ("undo", "Undo!", "undo that.", "Take that back!",
+                       "  UNDO  "):
+            with self.subTest(phrase=phrase):
+                intent = instant.match(phrase)
+                self.assertIsNotNone(intent, phrase)
+                self.assertEqual(intent.kind, "undo", phrase)
+                acts = instant.plan(intent, 320, 200)
+                self.assertEqual(len(acts), 1, phrase)
+                self.assertEqual(acts[0].kind, "key", phrase)
+                self.assertEqual(acts[0].args, {"keys": ["ctrl", "z"]}, phrase)
+                self.assertEqual(SafetyGuard().check(acts[0]).verdict, "ok")
+        for phrase in ("undo the settings change", "take that back to the store",
+                       "undo that and open settings", "don't undo",
+                       "undo everything in the folder"):
+            with self.subTest(prose=phrase):
+                intent = instant.match(phrase)
+                self.assertTrue(intent is None or intent.kind != "undo",
+                                phrase)
+        self.assertEqual(instant.match("type undo").kind, "type")
+
+    def test_press_chords_preserve_trailing_period(self):
+        from openskydive.safety import SafetyGuard
+        cases = [
+            ("press ctrl+.", ("ctrl", ".")),
+            ("press cmd+.", ("super", ".")),
+            ("Press Cmd+.", ("super", ".")),
+            ("press ctrl+alt+.", ("ctrl", "alt", ".")),
+            ("press cmd++", ("super", "+")),
+            ("press cmd++.", ("super", "+")),
+            ("press ctrl+l.", ("ctrl", "l")),
+        ]
+        for phrase, expected in cases:
+            with self.subTest(phrase=phrase):
+                intent = instant.match(phrase)
+                self.assertIsNotNone(intent, phrase)
+                self.assertEqual(intent.keys, expected, phrase)
+                self.assertNotEqual(intent.keys, ("super",), phrase)
+                acts = instant.plan(intent, 320, 200)
+                self.assertEqual(acts[0].kind, "key", phrase)
+                self.assertEqual(SafetyGuard().check(acts[0]).verdict, "ok")
+        acts = instant.plan(instant.match("press cmd+."), 320, 200)
+        self.assertEqual(acts[0].args["modifiers"], ["super"])
+        self.assertEqual(acts[0].args["key"], ".")
+        self.assertEqual(acts[0].args["keys"], ["super", "."])
+
     def test_platform_shortcuts(self):
         self.assertEqual(instant.match("next tab", platform="macos").keys,
                          ("super", "Tab"))
@@ -252,6 +299,16 @@ class TestSessionInstantCommands(unittest.TestCase):
         r = session.run_instruction("scroll down and open settings")
         self.assertEqual(provider.calls, 2)
         self.assertEqual(r.executed, ["move x=3 y=4"])
+
+    def test_undo_instant_command_executes_ctrl_z_without_provider(self):
+        session, backend, provider = make_session()
+        result = session.run_instruction("take that back.")
+        self.assertEqual(provider.calls, 0)
+        self.assertEqual(len(backend.executed), 1)
+        self.assertEqual(backend.executed[0].kind, "key")
+        self.assertEqual(backend.executed[0].args.get("keys"),
+                         ["ctrl", "z"])
+        self.assertTrue(result.executed)
 
     def test_natural_press_phrases_go_to_provider(self):
         for phrase in ("press the button", "press save"):
