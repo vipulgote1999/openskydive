@@ -1212,11 +1212,11 @@ class TestPlannedHybridProvider(unittest.TestCase):
         self.assertEqual(kinds[0], "open_url")
         self.assertEqual(acts[0].args["url"],
                          "https://mail.google.com/mail/u/0/#inbox?compose=new")
-        click = next(a for a in acts if a.kind == "click")
-        self.assertIn("Recipients", click.args["target"])
+        # compose=new focuses To; no fragile coordinate click is needed.
+        self.assertNotIn("click", [a.kind for a in acts])
         typed = [a.args["text"] for a in acts if a.kind == "type"]
         self.assertEqual(typed, ["OpenSkydive Test Draft", "Hello from OpenSkydive"])
-        # Keyboard flow: click To -> Tab(Subject) -> type -> Tab(Body) -> type.
+        # Keyboard flow: Tab(Subject) -> type -> Tab(Body) -> type.
         kinds = [a.kind for a in acts]
         self.assertEqual(kinds[-5:],
                          ["key", "type", "key", "type", "wait"])
