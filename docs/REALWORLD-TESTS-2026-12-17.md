@@ -399,3 +399,12 @@ pointer-heavy tasks on the 6 GB GPU host used Dexter grounding + LLM verifier.
 - **Fix**: `providers._extract_mock_browser_query` now extracts quoted search/play phrases verbatim before falling back to clause regex, preserving verbs inside quotes (`tests/test_providers.py` asserts `https://duckduckgo.com/?q=Excalidraw+open+source+whiteboard`).
 - **Verified rerun `real51.log`**: same instruction executed 2 deterministic actions (`open_url` full encoded URL + wait 3) with no recovery; Ollaya D1 rejected low confidence (`completed=0.22`, completed_prob 0.39 below floor), LLM escalation verified **0.97** (“Chrome is on duckduckgo.com with query 'Excalidraw open source whiteboard' and search results (Miro, GitHub Excalidraw, Excalidraw Whiteboard) are visible”). Active window **`Excalidraw open source whiteboard at DuckDuckGo - Google Chrome`**; independent screenshot `/tmp/opencode/e2e/indep-real51.png` shows search box full phrase and those results — **MATCH**.
 - **Full suite**: `Ran 1463 tests in 83.471s — OK (skipped=43)`.
+
+## New browser form workflow: Wikipedia on-page search
+
+- **Real52.log**: “Open Google Chrome, go to https://en.wikipedia.org, use the search box to search for 'Excalidraw', and confirm the Excalidraw article page is visible.”
+  - Attempt 1: planner navigated via address bar, clicked search box, typed `Excalidraw`, Return; verification caught a localhost connection-error frame (page load/frame timing) and rejected (LLM 0.98).
+  - Attempt 2: recovery navigated back to `https://en.wikipedia.org`; verification caught the Wikipedia main page (load timing) and rejected (LLM 0.97).
+  - Attempt 3: planner clicked the Wikipedia search box (560,184), typed `Excalidraw`, Return; D1 rejected low completed probability (`completed_prob=0.38 < 0.40`), LLM escalation verified **0.95** (“Chrome is open on the Wikipedia Excalidraw article page, with title and article content visible”).
+  - Active window: **`Excalidraw - Wikipedia - Google Chrome`**; independent screenshot `/tmp/opencode/e2e/indep-real52.png` shows browser URL `en.wikipedia.org/wiki/Excalidraw`, page title **Excalidraw**, and article content — **MATCH**.
+  - Observed efficiency gap: LLM omitted a settle wait after address-bar Return/search Return, so early verifications saw the previous page/frame and recovery was needed; final result and verifier decisions were correct. No false completion observed.
