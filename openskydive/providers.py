@@ -937,11 +937,39 @@ def _fast_browser_actions(text: str, *, video_lookup=None,
         r"compose|reply|send|delete|paste|select|choose|comment|like|"
         r"scroll|drag|upload|download)\b", lower)
     direct = _extract_mock_browser_url(text)
+    query, kind = _extract_mock_browser_query(text)
     if direct and not extra_ui_verbs:
+        if query:
+            host = (urlparse(direct).hostname or "").lower()
+            encoded = quote_plus(query)
+            if host in ("github.com", "www.github.com"):
+                return [
+                    Action("open_url", {
+                        "url": f"https://github.com/search?q={encoded}"
+                               "&type=repositories"}, "fast-path"),
+                    Action("wait", {"seconds": 3}, "fast-path"),
+                ]
+            if host in ("duckduckgo.com", "www.duckduckgo.com"):
+                return [
+                    Action("open_url", {
+                        "url": f"https://duckduckgo.com/?q={encoded}"},
+                        "fast-path"),
+                    Action("wait", {"seconds": 3}, "fast-path"),
+                ]
+            if _is_youtube_instruction(lower) or host in (
+                    "youtube.com", "www.youtube.com", "youtu.be"):
+                return [
+                    Action("open_url", {
+                        "url": _mock_search_url(query, True)},
+                        "fast-path"),
+                    Action("wait", {"seconds": 3}, "fast-path"),
+                ]
+            # Unknown site with a requested search: defer to the planner
+            # rather than dropping the search step by opening the homepage.
+            return None
         return [Action("open_url", {"url": direct}, "fast-path")]
     if extra_ui_verbs:
         return None
-    query, kind = _extract_mock_browser_query(text)
     if query and _is_youtube_instruction(lower):
         if _wants_play(lower, kind):
             lookup = video_lookup or _fetch_youtube_first_video_id
