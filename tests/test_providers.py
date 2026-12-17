@@ -1180,6 +1180,36 @@ class TestPlannedHybridProvider(unittest.TestCase):
         self.assertEqual([(a.kind, a.args["url"]) for a in acts],
                          [("open_url", "http://127.0.0.1:18080/page2")])
 
+    def test_libreoffice_writer_save_fast_path_types_and_saves_odt(self):
+        from openskydive.providers import (
+            _fast_browser_actions, _fast_libreoffice_writer_actions,
+        )
+        text = ("Open LibreOffice Writer, type 'OpenSkydive Writer Save "
+                "Test 55' into the new document, save it as "
+                "/tmp/opencode/e2e/real55-writer.odt, and confirm the saved "
+                "file is visible.")
+        acts = _fast_browser_actions(text)
+        self.assertIsNotNone(acts)
+        self.assertEqual(acts[0].kind, "open_app")
+        self.assertEqual(acts[0].args["app"], "LibreOffice Writer")
+        keys = [a.args["keys"] for a in acts if a.kind == "key"]
+        self.assertIn(["ctrl", "shift", "s"], keys)
+        self.assertIn(["alt", "n"], keys)
+        self.assertIn(["ctrl", "a"], keys)
+        self.assertIn(["Return"], keys)
+        typed = [a.args["text"] for a in acts if a.kind == "type"]
+        self.assertEqual(typed, [
+            "OpenSkydive Writer Save Test 55",
+            "/tmp/opencode/e2e/real55-writer.odt"])
+        clicks = [a for a in acts if a.kind == "click"]
+        self.assertEqual(len(clicks), 1)
+        self.assertEqual((clicks[0].args["x"], clicks[0].args["y"]),
+                         (960, 540))
+        self.assertIsNone(_fast_libreoffice_writer_actions(
+            "Open LibreOffice Writer and type 'hello'"))
+        self.assertIsNone(_fast_libreoffice_writer_actions(
+            "Open LibreOffice Writer, type 'hello', save it as /tmp/x.txt"))
+
     def test_nemo_rename_fast_path_searches_and_renames(self):
         from openskydive.providers import (
             _fast_browser_actions, _fast_nemo_rename_actions,
