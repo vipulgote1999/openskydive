@@ -22,6 +22,7 @@ import subprocess
 import tempfile
 import threading
 import time
+import unicodedata
 from typing import Any
 
 from . import logging_utils as _logging_utils
@@ -488,6 +489,74 @@ def resolve_speech_input():
 _ACTIONABLE_RE = re.compile(
     r"\b(open|click|type|write|send|delete|circle|highlight|show|close|launch|press|scroll)\b",
     re.I)
+
+_STOP_PHRASES = frozenset({
+    ("stop",),
+    ("stop", "it"),
+    ("stop", "now"),
+    ("stop", "that"),
+    ("never", "mind"),
+    ("nevermind",),
+    ("cancel",),
+    ("cancel", "it"),
+    ("halt",),
+    ("stopp",),
+    ("arrête",),
+    ("arrete",),
+    ("arrête", "toi"),
+    ("detente",),
+    ("detén",),
+    ("para",),
+    ("pare",),
+    ("alto",),
+    ("basta",),
+    ("fermati",),
+    ("ruko",),
+    ("bas",),
+})
+_STOP_TOKEN_RE = re.compile(r"[^\W_]+(?:'[^\W_]+)*", re.UNICODE)
+
+
+def is_stop_utterance(text: str) -> bool:
+    """True when the whole transcript is one or more stop phrases.
+
+    Punctuation and repetitions are allowed ("Stop! Stop it! Never mind."),
+    but every token must be covered by a stop phrase (plus an optional
+    "please"). Mixed tasks ("stop stop the music") and negations
+    ("don't stop") return False.
+    """
+    if not isinstance(text, str):
+        return False
+    normalized = unicodedata.normalize("NFC", text).strip().lower()
+    if not normalized:
+        return False
+    normalized = normalized.replace("’", "'")
+    tokens = _STOP_TOKEN_RE.findall(normalized)
+    if not tokens:
+        return False
+    n = len(tokens)
+    memo: dict[tuple[int, bool], bool] = {}
+
+    def walk(index: int, seen_stop: bool) -> bool:
+        if index == n:
+            return seen_stop
+        key = (index, seen_stop)
+        if key in memo:
+            return memo[key]
+        result = False
+        if tokens[index] == "please":
+            result = walk(index + 1, seen_stop)
+        if not result:
+            for phrase in _STOP_PHRASES:
+                end = index + len(phrase)
+                if end <= n and tuple(tokens[index:end]) == phrase:
+                    if walk(end, True):
+                        result = True
+                        break
+        memo[key] = result
+        return result
+
+    return walk(0, False)
 
 
 def is_actionable_partial(text: str) -> bool:
