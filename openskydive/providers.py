@@ -137,10 +137,80 @@ def _scale_actions(actions, factor: float):
 
 
 class ProviderError(RuntimeError):
-    pass
+    """Provider failure with optional routing/retry metadata.
+
+    ``provider`` names the backend that failed, ``status`` carries an HTTP
+    status when applicable, and ``retryable`` tells wrappers such as
+    :class:`FallbackProvider` whether another backend may be tried.  The
+    constructor stays compatible with plain ``ProviderError("msg")`` use and
+    preserves ``.args``.
+    """
+
+    def __init__(self, message="", *args, provider=None, status=None,
+                 retryable=False):
+        super().__init__(message, *args)
+        self.provider = provider
+        self.status = status
+        self.retryable = bool(retryable)
 
 
 _LINE_BREAK_RE = re.compile(r"[\r\n\v\f\x85\u2028\u2029]+")
+
+# Chat-template / role markers and markdown syntax that untrusted desktop
+# context (window titles, action history) must never be able to inject into
+# the planner prompt as instructions or conversation turns.
+_CHAT_TEMPLATE_TOKEN_RE = re.compile(r"<\|[^<>|]{0,64}\|>")
+_CHAT_ROLE_PREFIX_RE = re.compile(
+    r"<\|im_start\|>\s*(?:system|assistant|user|developer|tool)\b",
+    re.IGNORECASE)
+_ROLE_TAG_RE = re.compile(
+    r"</?(?:system|assistant|user|developer|tool|notes?|context|"
+    r"instructions?|prompt|human|ai|message|messages|im_start|im_end|"
+    r"start_of_turn|end_of_turn|scratchpad|thinking|system_prompt|"
+    r"function_call|observation|observations|input|output)\b[^<>]*>",
+    re.IGNORECASE)
+_MD_FENCE_LINE_RE = re.compile(
+    r"(?m)^[ \t]*(?:`{3,}|~{3,})[^\r\n]*$")
+_MD_FENCE_RE = re.compile(r"(?:`{3,}|~{3,})")
+_MD_HEADING_RE = re.compile(r"(?m)^[ \t]*(?:#{1,6}[ \t]+|#{1,6}[ \t]*$)")
+_MD_RULE_RE = re.compile(r"(?m)^[ \t]*(?:[-*_][ \t]*){3,}$")
+_CONTEXT_WS_RE = re.compile(
+    r"[\s\x00-\x1f\x7f-\x9f\u2028\u2029]+")
+_MARKER_ONLY_RE = re.compile(r"[#>*_~`|\-\s]+")
+
+
+def _sanitize_context_text(text, limit: int = 300) -> str:
+    """Flatten untrusted context into one plain, marker-free line.
+
+    Window titles and history entries are data, never planner instructions.
+    Collapse CR/LF and control whitespace, remove chat-template/role tags,
+    markdown fences, heading/rule markers, drop marker-only values, and cap
+    the result to ``limit`` characters.  Ordinary action text is unchanged.
+    """
+    if text is None:
+        return ""
+    try:
+        value = str(text)
+    except Exception:
+        return ""
+    value = _CHAT_ROLE_PREFIX_RE.sub(" ", value)
+    value = _CHAT_TEMPLATE_TOKEN_RE.sub(" ", value)
+    value = _ROLE_TAG_RE.sub(" ", value)
+    value = _MD_FENCE_LINE_RE.sub(" ", value)
+    value = _MD_FENCE_RE.sub(" ", value)
+    value = _MD_RULE_RE.sub(" ", value)
+    value = _MD_HEADING_RE.sub(" ", value)
+    value = _CONTEXT_WS_RE.sub(" ", value).strip()
+    if not value or _MARKER_ONLY_RE.fullmatch(value):
+        return ""
+    if limit is not None:
+        try:
+            cap = int(limit)
+        except (TypeError, ValueError):
+            cap = 300
+        if cap >= 0:
+            value = value[:cap].rstrip()
+    return value
 
 
 def _redact_error(value, extra=()) -> str:
@@ -932,8 +1002,12 @@ def _done_context(history) -> str | None:
     blindly repeating a failed action or treating it as completed.
     Conversation renderings ('user:'/'agent:' prefixes in the shared
     history list) are excluded — they are not executed actions."""
-    recent = [str(h) for h in list(history)[-10:]
-              if str(h) and not str(h).startswith(("user:", "agent:"))]
+    recent = []
+    for entry in list(history)[-10:]:
+        cleaned = _sanitize_context_text(entry, 300)
+        if not cleaned or cleaned.startswith(("user:", "agent:")):
+            continue
+        recent.append(cleaned)
     done = [h for h in recent if not _is_failure_history_entry(h)]
     failed = [h for h in recent if _is_failure_history_entry(h)]
     parts = []
@@ -949,7 +1023,7 @@ def _done_context(history) -> str | None:
             "try an alternative route, app, website, or tool, and keep "
             "going until the requested result is achieved): "
             + "; ".join(failed))
-    return "\n".join(parts) if parts else None
+    return " ".join(parts) if parts else None
 
 
 _INTERNAL_WINDOW_TITLES = ("openskydive cursor",)
@@ -980,10 +1054,13 @@ def _windows_context(window_lister) -> str | None:
     titles = []
     for w in wins or []:
         try:
-            t = str(w.get("title", "") if isinstance(w, dict) else w).strip()
+            raw_title = w.get("title", "") if isinstance(w, dict) else w
         except Exception:
             continue
-        if t and not _is_internal_overlay_title(t):
+        if _is_internal_overlay_title(raw_title):
+            continue
+        t = _sanitize_context_text(raw_title, 160)
+        if t:
             titles.append(t)
     if not titles:
         return None
@@ -1119,7 +1196,8 @@ class OpenAICompatibleProvider:
     def _ensure_open(self) -> None:
         with self._lock:
             if self._closed:
-                raise ProviderError("provider is closed")
+                raise ProviderError("provider is closed",
+                                    provider=self.name, retryable=False)
 
     def _image_b64(self, frame: Frame):
         """Return (base64 PNG string, downscale factor), cached by content."""
@@ -1134,7 +1212,8 @@ class OpenAICompatibleProvider:
         value = (base64.b64encode(png).decode(), factor)
         with self._lock:
             if self._closed:
-                raise ProviderError("provider is closed")
+                raise ProviderError("provider is closed",
+                                    provider=self.name, retryable=False)
             self._image_cache[key] = value
             self._image_cache.move_to_end(key)
             while len(self._image_cache) > 16:
@@ -1220,8 +1299,9 @@ class OpenAICompatibleProvider:
         err = obj.get("error")
         if err:
             raise ProviderError(
-                "provider stream error: "
-                + _redact_error(err, extra=(self.api_key,)))
+                f"provider {self.name} stream error: "
+                + _redact_error(err, extra=(self.api_key,)),
+                provider=self.name, retryable=False)
         usage = obj.get("usage")
         if isinstance(usage, dict):
             state["usage"] = usage
@@ -1275,7 +1355,9 @@ class OpenAICompatibleProvider:
         if callable(readline):
             while not state.get("done"):
                 if deadline is not None and time.monotonic() > deadline:
-                    raise ProviderError("provider stream timed out")
+                    raise ProviderError(
+                        f"provider {self.name} stream timed out",
+                        provider=self.name, retryable=True)
                 raw = readline()
                 if not raw:
                     break
@@ -1307,7 +1389,17 @@ class OpenAICompatibleProvider:
 
     def _http(self, payload: dict) -> dict:
         if self.transport is not None:
-            return self.transport(payload)
+            try:
+                return self.transport(payload)
+            except ProviderError:
+                raise
+            except (urllib.error.URLError, TimeoutError, ConnectionError,
+                    OSError) as exc:
+                raise ProviderError(
+                    f"provider {self.name} request failed: "
+                    + _redact_error(getattr(exc, "reason", exc),
+                                    extra=(self.api_key,)),
+                    provider=self.name, retryable=True) from exc
         streaming = bool(payload.get("stream"))
         req = urllib.request.Request(
             f"{self.base_url}/chat/completions",
@@ -1329,7 +1421,13 @@ class OpenAICompatibleProvider:
                 raw = resp.read()
                 if isinstance(raw, (bytes, bytearray)):
                     raw = bytes(raw).decode("utf-8", "replace")
-                return json.loads(str(raw))
+                try:
+                    return json.loads(str(raw))
+                except Exception as exc:
+                    raise ProviderError(
+                        f"provider {self.name} returned invalid JSON: "
+                        + _redact_error(exc, extra=(self.api_key,)),
+                        provider=self.name, retryable=False) from exc
         except ProviderError:
             raise
         except urllib.error.HTTPError as exc:
@@ -1342,13 +1440,36 @@ class OpenAICompatibleProvider:
             except Exception:
                 body = ""
             detail = f": {body}" if body else ""
+            status = exc.code
+            try:
+                status_int = int(status)
+            except (TypeError, ValueError):
+                status_int = status
+            retryable = (
+                isinstance(status_int, int)
+                and (status_int in (408, 409, 425, 429)
+                     or 500 <= status_int <= 599)
+            )
             raise ProviderError(
-                f"provider HTTP {exc.code} error{detail}") from exc
+                f"provider {self.name} HTTP {status} error{detail}",
+                provider=self.name, status=status_int,
+                retryable=retryable) from exc
         except urllib.error.URLError as exc:
             raise ProviderError(
-                "provider request failed: "
+                f"provider {self.name} request failed: "
                 + _redact_error(getattr(exc, "reason", exc),
-                                extra=(self.api_key,))) from exc
+                                extra=(self.api_key,)),
+                provider=self.name, retryable=True) from exc
+        except (TimeoutError, ConnectionError) as exc:
+            raise ProviderError(
+                f"provider {self.name} request failed: "
+                + _redact_error(exc, extra=(self.api_key,)),
+                provider=self.name, retryable=True) from exc
+        except ValueError as exc:
+            raise ProviderError(
+                f"provider {self.name} request failed: "
+                + _redact_error(exc, extra=(self.api_key,)),
+                provider=self.name, retryable=False) from exc
 
     def _response_dict(self, data) -> dict:
         if isinstance(data, dict):
@@ -1407,8 +1528,11 @@ class OpenAICompatibleProvider:
                 raise
             except Exception as exc:
                 raise ProviderError(
-                    f"provider request/parse failed: "
-                    f"{_redact_error(exc, extra=(self.api_key,))}") from exc
+                    f"provider {self.name} request/parse failed: "
+                    f"{_redact_error(exc, extra=(self.api_key,))}",
+                    provider=self.name,
+                    status=getattr(exc, "status", None),
+                    retryable=False) from exc
             # Tolerant parse (live models occasionally emit malformed
             # entries like {"wait": 2} or junk): skip bad entries, keep
             # valid ones — one bad action must not kill the whole plan.
@@ -1440,8 +1564,9 @@ class OpenAICompatibleProvider:
                     return self._call_messages(messages + nudge,
                                                retry_malformed=False)
                 raise ProviderError(
-                    "provider returned only malformed actions "
-                    f"({len(raw_actions)} entries) — refusing to treat as done")
+                    f"provider {self.name} returned only malformed actions "
+                    f"({len(raw_actions)} entries) — refusing to treat as done",
+                    provider=self.name, retryable=False)
             return actions
         except BaseException as exc:
             error_for_log = _redact_error(exc, extra=(self.api_key,))
@@ -1486,14 +1611,18 @@ class OpenAICompatibleProvider:
                     pass
 
     def _history_messages(self, history) -> list[dict]:
-        return [{"role": "assistant", "content": str(past)}
-                for past in list(history)[-10:]]
+        messages: list[dict] = []
+        for past in list(history)[-10:]:
+            cleaned = _sanitize_context_text(past, 500)
+            if cleaned:
+                messages.append({"role": "assistant", "content": cleaned})
+        return messages
 
     def _windows_text(self) -> str | None:
         return _windows_context(getattr(self, "window_lister", None))
 
     def _mode_part(self) -> dict | None:
-        hint = getattr(self, "mode_hint", "")
+        hint = _sanitize_context_text(getattr(self, "mode_hint", ""), 300)
         if not hint:
             return None
         return {"type": "text", "text": hint}
@@ -1588,7 +1717,8 @@ class OpenAICompatibleProvider:
         plan step (not token-level streaming while acting); see SPEC F1.
         """
         if not frames:
-            raise ProviderError("plan_stream needs at least one frame")
+            raise ProviderError("plan_stream needs at least one frame",
+                                provider=self.name, retryable=False)
         if not _history_has_actions(history):
             fast = _fast_browser_actions(instruction)
             if fast:
@@ -2679,11 +2809,44 @@ def _close_providers(providers) -> None:
                 pass
 
 
+def _provider_failure_is_retryable(exc: BaseException) -> bool:
+    """Whether a fallback chain may try the next provider for ``exc``.
+
+    Classified ``ProviderError`` values opt in explicitly.  Transient
+    transport exceptions are retryable, parse/schema errors are not, and
+    unclassified legacy failures keep the historical fallback behavior.
+    """
+    if isinstance(exc, ProviderError):
+        return bool(getattr(exc, "retryable", False))
+    if isinstance(exc, (TimeoutError, ConnectionError,
+                        urllib.error.URLError)):
+        return True
+    if isinstance(exc, (ValueError, KeyError, TypeError)):
+        return False
+    return True
+
+
+def _named_fallback_error(provider_name: str, exc: BaseException, *,
+                          retryable: bool) -> ProviderError:
+    """Build a named, redacted ProviderError for a propagated failure."""
+    text = _redact_error(exc) or type(exc).__name__
+    if provider_name and provider_name not in text:
+        text = f"{provider_name}: {text}"
+    status = (getattr(exc, "status", None)
+              if isinstance(exc, ProviderError) else None)
+    provider = (getattr(exc, "provider", None)
+                if isinstance(exc, ProviderError) else None)
+    return ProviderError(text, provider=provider or provider_name,
+                         status=status, retryable=retryable)
+
+
 class FallbackProvider:
     """Try providers in order; first success wins, failures collected.
 
     A provider returning [] (planner-done) is a success, not a failure.
-    Every returned action still passes the session safety guard."""
+    Non-retryable failures (auth, bad request, parse errors) propagate
+    immediately without calling later providers.  Every returned action
+    still passes the session safety guard."""
 
     name = "fallback"
 
@@ -2724,15 +2887,46 @@ class FallbackProvider:
             try:
                 acts = provider.plan(instruction, frame, history)
             except Exception as exc:
-                errors.append(f"{pname}: {_redact_error(exc)}")
+                retryable = _provider_failure_is_retryable(exc)
+                detail = _redact_error(exc)
+                status = (getattr(exc, "status", None)
+                          if isinstance(exc, ProviderError) else None)
+                errors.append(f"{pname}: {detail}")
                 if active:
                     _log_provider_event(
                         "fallback_error",
                         {"wrapper": "fallback", "provider": pname,
                          "index": index, "mode": "plan",
-                         "error": _redact_error(exc),
+                         "error": detail,
+                         "error_type": type(exc).__name__,
+                         "retryable": retryable, "status": status,
                          "duration_ms": (time.perf_counter() - start) * 1000.0},
                         level=logging.WARNING,
+                        component="provider.fallback")
+                if not retryable:
+                    self.errors = errors
+                    if active:
+                        _log_provider_event(
+                            "fallback_abort",
+                            {"wrapper": "fallback", "provider": pname,
+                             "index": index, "mode": "plan",
+                             "reason": "non_retryable", "error": detail,
+                             "status": status},
+                            level=logging.ERROR,
+                            component="provider.fallback")
+                    raise _named_fallback_error(
+                        pname, exc, retryable=False) from exc
+                if active and index + 1 < len(self.providers):
+                    next_provider = self.providers[index + 1]
+                    next_name = getattr(next_provider, "name",
+                                        type(next_provider).__name__)
+                    _log_provider_event(
+                        "fallback_switch",
+                        {"wrapper": "fallback", "provider": pname,
+                         "from": pname, "to": next_name, "index": index,
+                         "next_index": index + 1, "mode": "plan",
+                         "reason": "retryable_error", "error": detail,
+                         "status": status},
                         component="provider.fallback")
                 continue
             if active:
@@ -2753,7 +2947,8 @@ class FallbackProvider:
                 {"wrapper": "fallback", "mode": "plan", "errors": errors},
                 level=logging.ERROR, component="provider.fallback")
         raise ProviderError(
-            "all fallback providers failed: " + "; ".join(errors))
+            "all fallback providers failed: " + "; ".join(errors),
+            provider=self.name, retryable=True)
 
     def plan_stream(self, instruction: str, frames: list[Frame],
                     history: list[str]) -> list[Action]:
@@ -2782,15 +2977,46 @@ class FallbackProvider:
                 else:
                     acts = provider.plan(instruction, frames[-1], history)
             except Exception as exc:
-                errors.append(f"{pname}: {_redact_error(exc)}")
+                retryable = _provider_failure_is_retryable(exc)
+                detail = _redact_error(exc)
+                status = (getattr(exc, "status", None)
+                          if isinstance(exc, ProviderError) else None)
+                errors.append(f"{pname}: {detail}")
                 if active:
                     _log_provider_event(
                         "fallback_error",
                         {"wrapper": "fallback", "provider": pname,
                          "index": index, "mode": "plan_stream",
-                         "error": _redact_error(exc),
+                         "error": detail,
+                         "error_type": type(exc).__name__,
+                         "retryable": retryable, "status": status,
                          "duration_ms": (time.perf_counter() - start) * 1000.0},
                         level=logging.WARNING,
+                        component="provider.fallback")
+                if not retryable:
+                    self.errors = errors
+                    if active:
+                        _log_provider_event(
+                            "fallback_abort",
+                            {"wrapper": "fallback", "provider": pname,
+                             "index": index, "mode": "plan_stream",
+                             "reason": "non_retryable", "error": detail,
+                             "status": status},
+                            level=logging.ERROR,
+                            component="provider.fallback")
+                    raise _named_fallback_error(
+                        pname, exc, retryable=False) from exc
+                if active and index + 1 < len(self.providers):
+                    next_provider = self.providers[index + 1]
+                    next_name = getattr(next_provider, "name",
+                                        type(next_provider).__name__)
+                    _log_provider_event(
+                        "fallback_switch",
+                        {"wrapper": "fallback", "provider": pname,
+                         "from": pname, "to": next_name, "index": index,
+                         "next_index": index + 1, "mode": "plan_stream",
+                         "reason": "retryable_error", "error": detail,
+                         "status": status},
                         component="provider.fallback")
                 continue
             if active:
@@ -2813,7 +3039,8 @@ class FallbackProvider:
                  "errors": errors},
                 level=logging.ERROR, component="provider.fallback")
         raise ProviderError(
-            "all fallback providers failed: " + "; ".join(errors))
+            "all fallback providers failed: " + "; ".join(errors),
+            provider=self.name, retryable=True)
 
 
 # Instructions needing semantic planning/typing go to the chat LLM;
