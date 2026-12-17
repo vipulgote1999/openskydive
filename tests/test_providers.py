@@ -1180,6 +1180,35 @@ class TestPlannedHybridProvider(unittest.TestCase):
         self.assertEqual([(a.kind, a.args["url"]) for a in acts],
                          [("open_url", "http://127.0.0.1:18080/page2")])
 
+    def test_nemo_rename_fast_path_searches_and_renames(self):
+        from openskydive.providers import (
+            _fast_browser_actions, _fast_nemo_rename_actions,
+        )
+        text = ("Open Files (Nemo), go to /tmp/opencode/e2e, rename "
+                "real41-rename-source.txt to real41-renamed.txt, and "
+                "confirm the renamed file is visible.")
+        acts = _fast_browser_actions(text)
+        self.assertIsNotNone(acts)
+        self.assertEqual(acts[0].kind, "open_app")
+        self.assertEqual(acts[0].args["app"], "Files")
+        keys = [a.args["keys"] for a in acts if a.kind == "key"]
+        self.assertIn(["ctrl", "l"], keys)
+        self.assertIn(["ctrl", "f"], keys)
+        self.assertIn(["F2"], keys)
+        self.assertIn(["ctrl", "a"], keys)
+        typed = [a.args["text"] for a in acts if a.kind == "type"]
+        self.assertEqual(typed, [
+            "/tmp/opencode/e2e", "real41-rename-source.txt",
+            "real41-renamed.txt"])
+        clicks = [a.args for a in acts if a.kind == "click"]
+        self.assertEqual(len(clicks), 1)
+        self.assertTrue(clicks[0]["target"].startswith(
+            "real41-rename-source.txt"))
+        self.assertIsNone(_fast_nemo_rename_actions(
+            "Open Files (Nemo), go to /tmp/opencode/e2e"))
+        self.assertIsNone(_fast_nemo_rename_actions(
+            "Open Files (Nemo), rename /a/b to c.txt"))
+
     def test_evince_pdf_fast_path_opens_file_via_chooser(self):
         from openskydive.providers import (
             _fast_browser_actions, _fast_evince_actions,
@@ -1203,9 +1232,8 @@ class TestPlannedHybridProvider(unittest.TestCase):
     def test_filename_in_native_file_task_is_not_http_url(self):
         from openskydive.providers import _fast_browser_actions
         self.assertIsNone(_fast_browser_actions(
-            "Open Files (Nemo), go to /tmp/opencode/e2e, rename "
-            "real41-rename-source.txt to real41-renamed.txt, and confirm "
-            "the renamed file is visible."))
+            "Open Text Editor (xed), rename real41-rename-source.txt "
+            "to real41-renamed.txt, and confirm the renamed file is visible."))
         # Explicit web/browser paths still fast-open their URL.
         self.assertEqual(
             _fast_browser_actions("Open Chrome and go to example.com")[0]
