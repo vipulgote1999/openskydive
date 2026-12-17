@@ -1243,6 +1243,33 @@ class TestPlannedHybridProvider(unittest.TestCase):
         self.assertEqual(typed, ["Vipul Gote", "Quick Follow-Up",
                                  "Hello from OpenSkydive"])
 
+    def test_editor_save_fast_path_uses_keyboard_save_as_flow(self):
+        from openskydive.providers import _fast_browser_actions
+        acts = _fast_browser_actions(
+            "Open the Text Editor (xed), type the text OpenSkydive real "
+            "file test into the document, save it as "
+            "/home/vipul/Documents/openskydive-real-test.txt, and confirm "
+            "the saved file name is visible in the editor.")
+        self.assertIsNotNone(acts)
+        self.assertEqual(acts[0].kind, "open_app")
+        self.assertEqual(acts[0].args["app"], "xed")
+        typed = [a.args["text"] for a in acts if a.kind == "type"]
+        self.assertEqual(typed, ["OpenSkydive real file test",
+                                 "/home/vipul/Documents/openskydive-real-test.txt"])
+        keys = [a.args["keys"] for a in acts if a.kind == "key"]
+        self.assertIn(["ctrl", "n"], keys)
+        self.assertIn(["ctrl", "shift", "s"], keys)
+        self.assertIn(["alt", "n"], keys)
+        self.assertIn(["Return"], keys)
+
+    def test_editor_fast_path_requires_abs_path_and_ignores_plain_open(self):
+        from openskydive.providers import _fast_browser_actions
+        self.assertIsNone(_fast_browser_actions(
+            "Open the Text Editor (xed) and type hello into the document"))
+        self.assertIsNone(_fast_browser_actions(
+            "Open the Text Editor (xed), type hello into the document, "
+            "save it as notes.txt"))
+
     def test_plain_open_gmail_does_not_use_compose_fast_path(self):
         from openskydive.providers import _fast_browser_actions
         self.assertIsNone(_fast_browser_actions("Open Gmail in Chrome"))

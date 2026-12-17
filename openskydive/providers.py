@@ -675,6 +675,63 @@ def _fast_mail_actions(text: str) -> list[Action] | None:
     return acts
 
 
+def _fast_editor_actions(text: str) -> list[Action] | None:
+    """Deterministic xed/gedit new-document save flow.
+
+    Live-tested keyboard path: the GTK Save As dialog opens with
+    Ctrl+Shift+S (plain Ctrl+S is a no-op for unsaved xed docs), Alt+N
+    focuses the Name field, Ctrl+A selects the old name, typing an
+    absolute path and Return saves the file.  Ctrl+N starts a clean
+    untitled document (xed may restore stale session tabs on launch).
+    """
+    raw = str(text or "")
+    low = raw.lower()
+    if not re.search(r"\b(xed|gedit|text\s+editor)\b", low):
+        return None
+    if not re.search(r"\b(save|saving)\b", low):
+        return None
+    path = None
+    m = re.search(r"(?<![\w/])/(?:[\w.\-]+/)*[\w.\-]+\.[A-Za-z0-9]{1,8}\b",
+                  raw)
+    if m:
+        path = m.group(0).rstrip(".,;:")
+    if not path:
+        return None
+    content = None
+    for pat in (
+            r"\btype\s+(?:the\s+text\s+)?([\"'])(?P<val>.+?)\1\s+into\s+the\s+"
+            r"(?:document|editor|file)",
+            r"\btype\s+(?:the\s+text\s+)?(?P<val>.+?)\s+into\s+the\s+"
+            r"(?:document|editor|file)",
+            r"\b(?:with\s+)?(?:the\s+)?(?:text|content)\s+([\"'])(?P<val2>.+?)\1"):
+        m = re.search(pat, raw, re.I)
+        if m:
+            content = (m.groupdict().get("val")
+                       or m.groupdict().get("val2") or "").strip()
+            break
+    if content is None:
+        return None
+    # Strip trailing clause punctuation that may be attached to unquoted text.
+    content = re.sub(r"\s*[.,;]\s*$", "", content).strip()
+    if not content:
+        return None
+    app = "gedit" if re.search(r"\bgedit\b", low) else "xed"
+    return [
+        Action("open_app", {"app": app}, "fast-path"),
+        Action("wait", {"seconds": 2}, "fast-path"),
+        Action("key", {"keys": ["ctrl", "n"]}, "fast-path"),
+        Action("wait", {"seconds": 1}, "fast-path"),
+        Action("type", {"text": content}, "fast-path"),
+        Action("key", {"keys": ["ctrl", "shift", "s"]}, "fast-path"),
+        Action("wait", {"seconds": 2}, "fast-path"),
+        Action("key", {"keys": ["alt", "n"]}, "fast-path"),
+        Action("key", {"keys": ["ctrl", "a"]}, "fast-path"),
+        Action("type", {"text": path}, "fast-path"),
+        Action("key", {"keys": ["Return"]}, "fast-path"),
+        Action("wait", {"seconds": 2}, "fast-path"),
+    ]
+
+
 def _fast_browser_actions(text: str, *,
                           video_lookup=None) -> list[Action] | None:
     """Deterministic direct-URL fast path for obvious web search/play tasks.
@@ -687,6 +744,9 @@ def _fast_browser_actions(text: str, *,
     mail = _fast_mail_actions(text)
     if mail is not None:
         return mail
+    editor = _fast_editor_actions(text)
+    if editor is not None:
+        return editor
     # A simple "open <url>" can skip the planner, but mixed instructions
     # ("open <url>, click Compose, draft a mail") need the full planner —
     # returning only open_url would discard the remaining steps.
