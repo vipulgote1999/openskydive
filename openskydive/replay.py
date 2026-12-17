@@ -14,6 +14,8 @@ from __future__ import annotations
 
 import json
 import math
+import os
+import stat
 import time
 import warnings
 
@@ -146,8 +148,28 @@ def _read_records(path, *, partial: bool = False):
     path_str = str(path)
     _log("load_start", {"path": path_str, "partial": bool(partial)}, level="DEBUG")
     try:
+        # Reject directories, FIFOs, devices, sockets etc. before opening:
+        # reading a device such as /dev/zero can exhaust memory and opening a
+        # FIFO with no writer blocks indefinitely.
+        info = os.stat(path)
+        if stat.S_ISDIR(info.st_mode):
+            _log("load_failed", {"path": path_str, "partial": bool(partial),
+                                 "reason": "is_directory"},
+                 level="WARNING")
+            raise ReplayError(
+                "is a directory, expected an events JSONL file",
+                path=path_str)
+        if not stat.S_ISREG(info.st_mode):
+            _log("load_failed", {"path": path_str, "partial": bool(partial),
+                                 "reason": "not_regular"},
+                 level="WARNING")
+            raise ReplayError(
+                "not a regular file, expected an events JSONL file",
+                path=path_str)
         with open(path, encoding="utf-8") as fh:
             lines = fh.readlines()
+    except ReplayError:
+        raise
     except FileNotFoundError as exc:
         _log("load_failed", {"path": path_str, "partial": bool(partial),
                              "reason": "file_not_found",
