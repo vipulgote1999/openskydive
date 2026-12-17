@@ -180,3 +180,22 @@ pointer-heavy tasks on the 6 GB GPU host used Dexter grounding + LLM verifier.
   screenshot `/tmp/opencode/e2e/indep-notes-calc2.png` shows `8×8 = 64` —
   **MATCH**.
 - Full suite: `Ran 1417 tests in 81.749s — OK (skipped=43)`.
+
+## Capture gates (frame-hold, exclude-app, display selection)
+
+- **FrameHoldGate** (`capture_gates.py`): generation-tracked hold/release
+  gate; pre-hold frames and dispatch tokens stay stale after release (no
+  reuse), second hold during recovery refuses recorded token; counters for
+  held/refused events. 3 unit-test groups in `tests/test_capture_gates.py`.
+- **`--exclude-app APP` fail-closed**: X11/Wayland/portal cannot hide
+  excluded windows, so CLI refuses with a clear error before capture
+  instead of silently capturing excluded apps (Freefall PR #1623).
+  Live: `--exclude-app Gmail` printed `--exclude-app (Gmail) is not
+  supported by the x11 capture backend; refusing rather than silently
+  capturing excluded apps`.
+- **`--display N` selection gate**: primary 0 allowed; missing display
+  (`--display 9`) refused with `does not exist (available display indexes:
+  0)`; existing non-primary refused because only primary capture supported
+  (Freefall PR #1563/#576/#275). Live: `--display 9` printed clear error
+  without capture; `--display 0` real Chrome task verified D1 0.61 in 5 s,
+  active window `Example Domain - Google Chrome` — MATCH.
