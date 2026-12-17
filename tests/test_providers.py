@@ -1180,6 +1180,26 @@ class TestPlannedHybridProvider(unittest.TestCase):
         self.assertEqual([(a.kind, a.args["url"]) for a in acts],
                          [("open_url", "http://127.0.0.1:18080/page2")])
 
+    def test_explicit_site_search_builds_results_url_not_homepage(self):
+        from openskydive.providers import _fast_browser_actions
+        acts = _fast_browser_actions(
+            "Open Google Chrome, go to https://github.com, search for "
+            "'excalidraw', and confirm repository search results are visible.")
+        self.assertIsNotNone(acts)
+        self.assertEqual(acts[0].kind, "open_url")
+        self.assertEqual(
+            acts[0].args["url"],
+            "https://github.com/search?q=excalidraw&type=repositories")
+        self.assertEqual(acts[1].kind, "wait")
+        acts2 = _fast_browser_actions(
+            "Open Google Chrome, go to https://duckduckgo.com, search for "
+            "'Excalidraw', and confirm search results are visible.")
+        self.assertEqual(acts2[0].args["url"],
+                         "https://duckduckgo.com/?q=Excalidraw")
+        # Unknown host + requested search must not collapse to homepage.
+        self.assertIsNone(_fast_browser_actions(
+            "Go to https://example.com and search for widgets"))
+
     def test_mid_distance_dexter_grounding_also_rejected(self):
         from openskydive.providers import PlannedHybridProvider
 
