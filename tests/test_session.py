@@ -110,6 +110,135 @@ class TestCompletionSettle(unittest.TestCase):
         self.assertIn(_completion_settle_seconds(actions), seen)
 
 
+class TestAdaptiveVerificationSettle(unittest.TestCase):
+    class _TimedBuffer:
+        """Scripted frame buffer advancing frames on a wall-clock schedule."""
+
+        def __init__(self, current, schedule=()):
+            self.current = current
+            self._schedule = list(schedule)
+            self._t0 = time.monotonic()
+            self.get_newer_calls = 0
+
+        def _advance(self):
+            elapsed = time.monotonic() - self._t0
+            while self._schedule and self._schedule[0][0] <= elapsed:
+                self.current = self._schedule.pop(0)[1]
+            return self.current
+
+        def get_newer_than(self, seq, timeout=0.5):
+            self.get_newer_calls += 1
+            deadline = time.monotonic() + timeout
+            while True:
+                frame = self._advance()
+                if frame.seq > seq:
+                    return frame
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return None
+                time.sleep(min(0.01, remaining))
+
+        def get_latest(self, timeout=1.0):
+            self._advance()
+            return self.current
+
+    @staticmethod
+    def _frame(seq, value=0):
+        w, h = 8, 8
+        return Frame(seq=seq, timestamp=time.monotonic(), width=w, height=h,
+                     source="test", pixels=bytes([value]) * (w * h * 3))
+
+    def test_fast_changed_frame_returns_before_navigation_settle(self):
+        s, _ = make_session()
+        current = self._frame(1, 0)
+        changed = self._frame(2, 220)
+        buf = self._TimedBuffer(current, [(0.05, changed)])
+        t0 = time.monotonic()
+        out = s._fresh_verification_frame(buf, current, settle_s=0.6)
+        elapsed = time.monotonic() - t0
+        self.assertEqual(out.seq, 2)
+        # 0.05s change + 0.10s quiescence is far below the 0.6s settle.
+        self.assertGreaterEqual(elapsed, 0.08)
+        self.assertLess(elapsed, 0.45)
+
+    def test_navigation_returns_newest_frame_after_quiescence(self):
+        s, _ = make_session()
+        current = self._frame(1, 0)
+        first = self._frame(2, 200)
+        second = self._frame(3, 240)
+        buf = self._TimedBuffer(current, [(0.03, first), (0.10, second)])
+        t0 = time.monotonic()
+        out = s._fresh_verification_frame(buf, current, settle_s=1.0)
+        elapsed = time.monotonic() - t0
+        self.assertEqual(out.seq, 3)
+        self.assertIsNot(out, current)
+        # Navigation quiescence returns well before the full 1.0s settle.
+        self.assertLess(elapsed, 0.8)
+
+    def test_unchanged_buffer_waits_and_falls_back_safely(self):
+        s, _ = make_session()
+        current = self._frame(1, 0)
+        buf = self._TimedBuffer(current)
+        t0 = time.monotonic()
+        out = s._fresh_verification_frame(buf, current, settle_s=0.1)
+        elapsed = time.monotonic() - t0
+        self.assertIs(out, current)
+        self.assertGreaterEqual(elapsed, 0.08)
+        # Polled the feed during settle and ran the newer-frame fallback.
+        self.assertGreater(buf.get_newer_calls, 1)
+
+    def test_stop_breaks_navigation_settle_early(self):
+        import threading as _threading
+
+        s, _ = make_session()
+        current = self._frame(1, 0)
+        buf = self._TimedBuffer(current)
+        _threading.Timer(0.1, s.stop).start()
+        t0 = time.monotonic()
+        out = s._fresh_verification_frame(buf, current, settle_s=3.5)
+        elapsed = time.monotonic() - t0
+        self.assertIs(out, current)
+        self.assertLess(elapsed, 0.6)
+
+    def test_steer_breaks_navigation_settle_early(self):
+        import threading as _threading
+
+        s, _ = make_session()
+        current = self._frame(1, 0)
+        buf = self._TimedBuffer(current)
+        _threading.Timer(0.1, s.queue_steer, args=("change plans",)).start()
+        t0 = time.monotonic()
+        out = s._fresh_verification_frame(buf, current, settle_s=3.5)
+        elapsed = time.monotonic() - t0
+        self.assertIs(out, current)
+        self.assertLess(elapsed, 0.6)
+
+    def test_default_small_settle_still_obtains_newer_frame(self):
+        s, _ = make_session()
+        current = self._frame(1, 0)
+        # Non-significant (pixel-identical) newer frame: no early return;
+        # preserve the short settle and return the fresh frame.
+        newer = self._frame(2, 0)
+        buf = self._TimedBuffer(current, [(0.02, newer)])
+        t0 = time.monotonic()
+        out = s._fresh_verification_frame(buf, current)
+        elapsed = time.monotonic() - t0
+        self.assertEqual(out.seq, 2)
+        self.assertGreaterEqual(elapsed, 0.3)
+
+    def test_small_settle_early_returns_after_changed_frame_quiescence(self):
+        s, _ = make_session()
+        current = self._frame(1, 0)
+        changed = self._frame(2, 220)
+        buf = self._TimedBuffer(current, [(0.02, changed)])
+        t0 = time.monotonic()
+        out = s._fresh_verification_frame(buf, current)
+        elapsed = time.monotonic() - t0
+        self.assertEqual(out.seq, 2)
+        self.assertGreaterEqual(elapsed, 0.08)
+        self.assertLess(elapsed, 0.28)
+
+
 class TestSession(unittest.TestCase):
     def test_sync_provider_pointer_forwards_real_cursor_norm(self):
         # Dexter's obs state previously always saw (0.5, 0.5); the
