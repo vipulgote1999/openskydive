@@ -784,6 +784,52 @@ def _safe_calc_value(expr: str) -> float | None:
         return None
 
 
+def _fast_libreoffice_calc_actions(text: str) -> list[Action] | None:
+    """Deterministic LibreOffice Calc A1 formula entry.
+
+    Uses --norestore launch, Ctrl+Home to force A1, types the formula and
+    confirms with Return. Avoids LLM coordinate clicks that land on the wrong
+    cell (live real39: formula landed in C12 while A1 was requested).
+    """
+    raw = str(text or "")
+    low = raw.lower()
+    if "libreoffice" not in low or "calc" not in low:
+        return None
+    cell = re.search(r"\bcell\s+([A-Z]{1,2})(\d{1,4})\b", raw, re.I)
+    if cell and (cell.group(1).upper() != "A" or cell.group(2) != "1"):
+        return None
+    tail = (r"(?=\s+in\s+(?:cell\s+)?[A-Z]{1,2}\d{1,4}\b"
+            r"|[,.]|\band\b|\bconfirm|\bshow|\bresult|$)")
+    expr = None
+    for pat in (
+            r"\b(?:compute|calculate|evaluate)\s+"
+            r"(?:the\s+formula\s+)?=?(?P<expr>[0-9\s+\-*/().×÷xX^]+?)" + tail,
+            r"\benter\s+(?:the\s+)?formula\s+=?(?P<expr>[0-9\s+\-*/().×÷xX^]+?)"
+            + tail,
+            r"\benter\s+=?(?P<expr>[0-9][0-9\s+\-*/().×÷xX^]+?)" + tail):
+        m = re.search(pat, raw, re.I)
+        if m:
+            expr = m.group("expr").strip()
+            break
+    if not expr:
+        return None
+    expr = (expr.replace("×", "*").replace("÷", "/").replace("^", "**"))
+    expr = re.sub(r"(?<=\d)\s*[xX]\s*(?=\d)", "*", expr)
+    expr = re.sub(r"\s+", "", expr)
+    if not expr or _safe_calc_value(expr) is None:
+        return None
+    return [
+        Action("open_app", {"app": "LibreOffice Calc"}, "fast-path"),
+        Action("wait", {"seconds": 6}, "fast-path"),
+        Action("key", {"keys": ["ctrl", "home"]}, "fast-path"),
+        Action("wait", {"seconds": 1}, "fast-path"),
+        Action("type", {"text": "=" + expr}, "fast-path"),
+        Action("wait", {"seconds": 1}, "fast-path"),
+        Action("key", {"keys": ["Return"]}, "fast-path"),
+        Action("wait", {"seconds": 2}, "fast-path"),
+    ]
+
+
 def _fast_calculator_actions(text: str) -> list[Action] | None:
     """Deterministic GNOME Calculator entry: keyboard expression + Return.
 
@@ -794,6 +840,11 @@ def _fast_calculator_actions(text: str) -> list[Action] | None:
     raw = str(text or "")
     low = raw.lower()
     if not re.search(r"\b(calculator|calc)\b", low):
+        return None
+    # "LibreOffice Calc" / spreadsheet cell tasks belong to the Calc app
+    # fast path, not GNOME Calculator.
+    if (re.search(r"\b(libreoffice\s+calc|spreadsheet)\b", low)
+            or re.search(r"\bcell\s+[A-Z]{1,3}\d{1,4}\b", raw, re.I)):
         return None
     m = re.search(
         r"\b(?:compute|calculate|evaluate|work\s+out)\s+"
@@ -923,6 +974,9 @@ def _fast_browser_actions(text: str, *, video_lookup=None,
     editor = _fast_editor_actions(text)
     if editor is not None:
         return editor
+    lo_calc = _fast_libreoffice_calc_actions(text)
+    if lo_calc is not None:
+        return lo_calc
     calc = _fast_calculator_actions(text)
     if calc is not None:
         return calc
