@@ -109,3 +109,23 @@ pointer-heavy tasks on the 6 GB GPU host used Dexter grounding + LLM verifier.
   `/tmp/opencode/e2e/indep-voice-calc.png` shows `88×47 = 4136` — **MATCH**.
 - Open items remain: delete/clean test Gmail drafts (two test drafts were
   left unsent), more Wave 2 parity items, and expanded task coverage.
+
+## Private capture mode + duplicate-instance fix
+
+- **Leftover test drafts cleaned**: both unsent test drafts (`Recipe Draft
+  One`, `Recipe Draft Two`) discarded via Gmail `Esc` + `Ctrl+Shift+D`
+  (draft count back to 110; compose windows closed).
+- **Privacy `--private APP|pid:N` wired** to CLI: enumerates visible X11
+  windows via `xdotool`/`xprop`+/proc start time into target candidates,
+  resolves the single bound instance, and captures only its own windows
+  onto a black canvas (`xlib-composite-private`, fail-closed).
+- **Bug found and fixed**: `open_app` launched a duplicate Calculator
+  instance via gtk-launch instead of focusing the existing window; private
+  capture remained bound to the old blank instance and the verifier
+  correctly rejected (screenshots showed blank target). `open_app` now
+  focuses an already-running app window before launching; after the fix
+  only one Calculator process existed, private frames showed the result,
+  and the real private run (`real19c-private-calc.log`) computed `7*8=56`,
+  verified D1 **0.82 in 6 s**; independent screenshot
+  `/tmp/opencode/e2e/indep-private-calc3.png` shows `7×8 = 56` — **MATCH**.
+- Full suite after changes: `Ran 1386 tests — OK (skipped=43)`.
