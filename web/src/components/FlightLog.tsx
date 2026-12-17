@@ -12,6 +12,7 @@ import {
   formatTime,
   presentEvent,
   turnStatusLabel,
+  verificationFailed,
   type Tone,
 } from "../format";
 import { ActionGlyph, AlertIcon, BrandGlyph, CheckIcon, PauseIcon } from "../icons";
@@ -199,7 +200,7 @@ export function FlightLog({ turns, state, onPickPrompt, onOpenSettings }: Flight
         ) : (
           <div className="turns">
             {turns.map((turn, i) => (
-              <TurnBlock key={turn.id} turn={turn} index={i} />
+              <TurnBlock key={turn.id} turn={turn} index={i} onOpenSettings={onOpenSettings} />
             ))}
           </div>
         )}
@@ -267,7 +268,22 @@ function EmptyState({ onPickPrompt }: { onPickPrompt: (text: string) => void }) 
   );
 }
 
-function TurnBlock({ turn, index }: { turn: Turn; index: number }) {
+function TurnBlock({
+  turn,
+  index,
+  onOpenSettings,
+}: {
+  turn: Turn;
+  index: number;
+  onOpenSettings: () => void;
+}) {
+  const verificationIssue =
+    !turn.status.startsWith("running") && verificationFailed(turn);
+  const verifierReason =
+    turn.verificationReason ||
+    turn.events.find((e) => e.kind === "verify-error")?.text ||
+    "The verifier could not confirm that the task was completed.";
+  const isAuthError = /\b(401|403)\b|forbidden|unauthorized/i.test(verifierReason);
   const active = turn.status === "running";
   const failedContext: false | { blocked?: boolean; demo?: boolean } =
     turn.status === "blocked"
@@ -336,6 +352,32 @@ function TurnBlock({ turn, index }: { turn: Turn; index: number }) {
               </li>
             )}
           </ol>
+        )}
+
+        {verificationIssue && (
+          <div className="verifierBanner" role="alert">
+            <span className="verifierBanner__icon" aria-hidden="true">
+              <AlertIcon size={17} />
+            </span>
+            <div className="verifierBanner__body">
+              <strong>
+                {turn.verificationError ? "Verification failed" : "Not verified"}
+              </strong>
+              <p>{verifierReason}</p>
+              <p className="verifierBanner__hint">
+                {isAuthError
+                  ? "The verifier was rejected by the provider (authentication/access). Check the verifier API key and model in Settings."
+                  : "Actions ran, but completion was not confirmed. Check the result on screen or adjust the verifier in Settings."}
+              </p>
+              <button
+                type="button"
+                className="verifierBanner__action"
+                onClick={onOpenSettings}
+              >
+                Open Settings
+              </button>
+            </div>
+          </div>
         )}
 
         {turn.status !== "running" && (
@@ -422,13 +464,27 @@ function ThinkingLabel({ elapsed }: { elapsed: number }) {
 function TurnReceipt({ turn, elapsed }: { turn: Turn; elapsed: number }) {
   let tone: Tone = "done";
   let icon = <CheckIcon size={15} />;
+  const verificationIssue = verificationFailed(turn);
   const hasFailures =
     turn.blocked.length > 0 ||
     turn.denied.length > 0 ||
-    turn.events.some((e) => e.kind === "action-failed" || e.kind === "error" || e.kind === "provider-error");
-  if (turn.status === "stopped") {
+    turn.events.some(
+      (e) =>
+        e.kind === "action-failed" ||
+        e.kind === "error" ||
+        e.kind === "provider-error" ||
+        e.kind === "verify-error" ||
+        e.kind === "unverified",
+    );
+  if (turn.status === "stopped" && verificationIssue) {
+    tone = "danger";
+    icon = <AlertIcon size={15} />;
+  } else if (turn.status === "stopped") {
     tone = "paused";
     icon = <PauseIcon size={15} />;
+  } else if (verificationIssue && turn.status === "done") {
+    tone = "danger";
+    icon = <AlertIcon size={15} />;
   } else if (turn.status === "error") {
     tone = "danger";
     icon = <AlertIcon size={15} />;
@@ -442,7 +498,13 @@ function TurnReceipt({ turn, elapsed }: { turn: Turn; elapsed: number }) {
     tone = "warn";
     icon = <AlertIcon size={15} />;
   }
-  const summary = turn.summary || (turn.status === "error" ? turn.error || "Something went wrong." : "Finished.");
+  const summary =
+    turn.summary ||
+    (verificationIssue
+      ? turn.verificationReason || "Not verified."
+      : turn.status === "error"
+        ? turn.error || "Something went wrong."
+        : "Finished.");
   const actions =
     turn.status === "running"
       ? turn.events.filter((e) => ["executed", "overlay", "speak", "dry-run"].includes(e.kind)).length
