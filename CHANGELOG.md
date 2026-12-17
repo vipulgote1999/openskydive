@@ -1,5 +1,24 @@
 # Changelog
 
+## [0.3.2]
+
+### Instruction understanding
+- Planner prompts (`_SYSTEM`, `_PLAN_SYSTEM`), verifier prompt, Ollaya
+  vision completion question, and voice decider prompt now interpret noisy
+  speech-to-text/typing by intent: repair obvious target identifier errors
+  (spoken emails like `name at gmail dot com`, noisy joined prefixes such as
+  `rategmail.com` in Gmail context), preserve requested literal wording, and
+  avoid literalizing filler noise into nonsense recipients/domains.
+- Form/email planning and verification now fill/require only fields actually
+  requested by the user (do not invent a Subject requirement when only a
+  recipient/message was requested), and planners are instructed to inspect
+  the next screenshot after typing and correct empty/misplaced fields.
+- Form/email planning prompt now prefers filling an existing compose window
+  and verifying recipient chips/field contents instead of blind repeated clicks.
+- Added regression tests for noisy-instruction guidance in planner, verifier,
+  Ollaya question and decider prompts. Full headless suite: **1490 tests OK
+  (skipped=43)**.
+
 ## [0.3.1]
 
 ### Performance
