@@ -1468,6 +1468,7 @@ class OpenAICompatibleProvider:
         # Optional control-mode hint ("dry-run" / "guide") injected by
         # AgentSession; empty in normal drive mode.
         self.mode_hint = ""
+        self.app_notes_hint = ""
         # Bounded in-memory cache of downscaled/base64 frames. plan_stream
         # resends overlapping recent frames every step; re-encoding the same
         # 1080p PNG 8x per step cost ~30 ms/frame on the CPU before this.
@@ -1922,6 +1923,12 @@ class OpenAICompatibleProvider:
             return None
         return {"type": "text", "text": hint}
 
+    def _app_notes_part(self) -> dict | None:
+        hint = _sanitize_context_text(getattr(self, "app_notes_hint", ""), 1400)
+        if not hint:
+            return None
+        return {"type": "text", "text": hint}
+
     def plan(self, instruction: str, frame: Frame, history: list[str]) -> list[Action]:
         # Fast path for obvious web search/play intents: open the target URL
         # directly instead of brittle homepage/manual-navigation plans.
@@ -1934,6 +1941,9 @@ class OpenAICompatibleProvider:
         mode_part = self._mode_part()
         if mode_part:
             content.append(mode_part)
+        notes_part = self._app_notes_part()
+        if notes_part:
+            content.append(notes_part)
         done = _done_context(history)
         if done:
             content.append({"type": "text", "text": done})
@@ -1964,6 +1974,9 @@ class OpenAICompatibleProvider:
         mode_part = self._mode_part()
         if mode_part:
             content.append(mode_part)
+        notes_part = self._app_notes_part()
+        if notes_part:
+            content.append(notes_part)
         done = _done_context(history)
         if done:
             content.append({"type": "text", "text": done})
@@ -2034,6 +2047,9 @@ class OpenAICompatibleProvider:
         mode_part = self._mode_part()
         if mode_part:
             content.append(mode_part)
+        notes_part = self._app_notes_part()
+        if notes_part:
+            content.append(notes_part)
         done = _done_context(history)
         if done:
             content.append({"type": "text", "text": done})

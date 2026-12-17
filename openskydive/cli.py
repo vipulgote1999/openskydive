@@ -484,6 +484,35 @@ def _resolve_private_binding(query: str):
     return resolve_target(query, _x11_private_candidates())
 
 
+def _resolve_app_notes(args, session, notices) -> None:
+    """Attach per-app notes store; apply --app-note/--forget-app-notes flags."""
+    from .app_notes import AppNotes, AppNotesError, default_notes_path
+    explicit_args = bool(getattr(args, "app_note", None)
+                         or getattr(args, "forget_app_notes", None))
+    if ("unittest" in sys.modules
+            and not os.environ.get("OPENSKYDIVE_APP_NOTES_FILE")
+            and not explicit_args):
+        return
+    try:
+        notes = AppNotes(default_notes_path())
+        for raw in getattr(args, "app_note", None) or []:
+            if "=" not in raw:
+                notices.append("app note ignored (expected APP=TEXT)")
+                continue
+            app, line = raw.split("=", 1)
+            stored, lines = notes.add(app, line)
+            notices.append(f"app note added for {stored} ({len(lines)} notes)")
+        for app in getattr(args, "forget_app_notes", None) or []:
+            removed = notes.remove(app)
+            if removed:
+                notices.append(f"app notes removed for {removed}")
+        session.app_notes = notes
+    except AppNotesError as exc:
+        notices.append(f"app notes: unavailable ({exc})")
+    except Exception as exc:
+        notices.append(f"app notes: unavailable ({type(exc).__name__}: {exc})")
+
+
 def build_session(args):
     notices: list[str] = []
     idle_s = getattr(args, "idle_unload_s", None)
@@ -669,6 +698,7 @@ def build_session(args):
     _resolve_cursor_for_session(args, session, notices)
     _resolve_guidance_for_session(args, session, notices)
     _resolve_recipe_store(args, session, notices)
+    _resolve_app_notes(args, session, notices)
     return session, speech_input, notices
 
 
@@ -1299,6 +1329,13 @@ def main(argv=None) -> int:
                         "floating guidance step cards over any app (Freefall-style); "
                         "auto on X11 DISPLAY, off for headless/demo; env "
                         "OPENSKYDIVE_GUIDANCE_OVERLAY=auto|1|0")
+    p.add_argument("--app-note", action="append", default=None,
+                   metavar="APP=TEXT",
+                   help="add one per-app note (repeatable; active app only, "
+                        "capped; stored 0600 in app-notes.json)")
+    p.add_argument("--forget-app-notes", action="append", default=None,
+                   metavar="APP",
+                   help="remove all per-app notes for APP")
     p.add_argument("--recipes", action=argparse.BooleanOptionalAction,
                    default=None,
                    help="learn and reuse verified-success task recipes "

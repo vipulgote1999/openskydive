@@ -351,6 +351,7 @@ class AgentSession:
         self.cursor_overlay = None
         self.guidance_overlay = None
         self.recipe_store = None
+        self.app_notes = None
         self.speech_output = speech_output
         self.config = config or SessionConfig()
         if self.config.mode not in ("drive", "dry-run", "guide"):
@@ -1304,20 +1305,72 @@ class AgentSession:
             "drive": "",
         }
         hint = hints.get(self.config.mode, "")
+        notes_hint = ""
+        notes = getattr(self, "app_notes", None)
+        if notes is not None:
+            try:
+                notes_hint = notes.prompt_block(self._active_window_terms()) or ""
+            except Exception:
+                notes_hint = ""
 
         def apply(p, depth=0):
             if p is None or depth > 6:
                 return
-            try:
-                p.mode_hint = hint
-            except Exception:
-                pass
-            for attr in ("llm", "realtime"):
-                apply(getattr(p, attr, None), depth + 1)
+            for target in (p, getattr(p, "inner", None)):
+                if target is None:
+                    continue
+                try:
+                    target.mode_hint = hint
+                except Exception:
+                    pass
+                try:
+                    target.app_notes_hint = notes_hint
+                except Exception:
+                    pass
+            for attr in ("llm", "realtime", "inner"):
+                nxt = getattr(p, attr, None)
+                if nxt is not None and nxt is not p:
+                    apply(nxt, depth + 1)
             for sub in getattr(p, "providers", None) or []:
                 apply(sub, depth + 1)
 
         apply(self.provider)
+
+    @staticmethod
+    def _active_window_terms() -> list[str]:
+        """Terms describing the frontmost X11 window for per-app notes."""
+        import os
+        import re
+        import subprocess
+        if not os.environ.get("DISPLAY"):
+            return []
+        terms: list[str] = []
+        try:
+            r = subprocess.run(["xdotool", "getactivewindow"],
+                               capture_output=True, text=True, timeout=2,
+                               stdin=subprocess.DEVNULL)
+            wid = (r.stdout or "").strip()
+            if not wid:
+                return []
+            title = subprocess.run(
+                ["xdotool", "getwindowname", wid], capture_output=True,
+                text=True, timeout=2, stdin=subprocess.DEVNULL).stdout.strip()
+            if title:
+                terms.append(title)
+                for part in re.split(r"\s+-\s+|\s+[|(]\s+|\s+\)", title):
+                    if part.strip():
+                        terms.append(part.strip())
+            cls = subprocess.run(
+                ["xprop", "-id", wid, "WM_CLASS"], capture_output=True,
+                text=True, timeout=2, stdin=subprocess.DEVNULL).stdout
+            terms.extend(re.findall(r'"([^"]+)"', cls or ""))
+        except Exception:
+            pass
+        out = []
+        for t in terms:
+            if t and t not in out:
+                out.append(t)
+        return out
 
     def _safe_pointer(self):
         try:
@@ -1454,6 +1507,12 @@ class AgentSession:
 
     # -- main loop ---------------------------------------------------------
     def _plan_with_timeout(self, instruction, frame, seen, frames=None):
+        # Refresh active-app notes for the frontmost app (it may have changed
+        # after open_app/activate_window within this task).
+        try:
+            self._sync_provider_mode_hint()
+        except Exception:
+            pass
         """Returns (actions, timed_out, error).
 
         The plan runs on a daemon thread whenever a provider timeout
