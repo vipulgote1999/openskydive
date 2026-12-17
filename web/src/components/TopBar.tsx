@@ -86,16 +86,16 @@ export function TopBar({ state, turns, connected, onOpenSettings, onModeChange }
             <span className="chip__key">surface</span>
             <span className="chip__val">{backendLabel(state.backend)}</span>
           </span>
-          <span className="chip" title={`Completion verifier: ${state.verifier}`}>
+          <span className="chip chip--verify" title={`Completion verifier: ${state.verifier}`}>
             <span className="chip__key">verify</span>
             <span className="chip__val">{componentStatusLabel(state.verifier)}</span>
           </span>
-          <span className="chip" title={`Voice gate decider: ${state.decider}`}>
+          <span className="chip chip--decider" title={`Voice gate decider: ${state.decider}`}>
             <span className="chip__key">decider</span>
             <span className="chip__val">{componentStatusLabel(state.decider)}</span>
           </span>
           <span
-            className={`chip ${!state.speechInputAvailable ? "chip--warn" : ""}`}
+            className={`chip chip--voice ${!state.speechInputAvailable ? "chip--warn" : ""}`}
             title={`${state.speechInput} · ${state.sttState}${state.sttRecorder ? ` · mic ${state.sttRecorder}` : ""}`}
           >
             <span className="chip__key">voice</span>
