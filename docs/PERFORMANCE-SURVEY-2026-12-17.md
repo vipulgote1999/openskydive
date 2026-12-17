@@ -351,3 +351,52 @@ cursor flight 4–24%, voice gate fail-open, GUI poller log churn):
   validation logs deduplicated per state change/session, removing ~20
   events/sec idle log flood while keeping live state dynamic.
 - **Tests**: full headless suite **1527 tests OK (skipped=43)**.
+
+## Second improvement loop (v0.3.4)
+
+Post-v0.3.3 breakdown still showed deterministic fast paths dominated by
+remaining fixed sleeps (xed 6.7s of 8.19s; Calc 4.1s of 4.30s; Calculator
+2.1s of 3.06s; Evince 3.32s of 4.38s), plus expensive readiness polling:
+`list_windows()` via xdotool search + per-window getwindowname took ~63 ms,
+so condition waits paid that on every poll. `open_app` also slept 500 ms
+between new-window checks.
+
+### Fixes
+
+- **Fast X11 window enumeration (`input_backends.py`)**: `list_windows()` now
+  uses one `wmctrl -l` call (~3 ms vs ~63 ms) with xdotool fallback.
+- **Faster launch readiness polling (`input_backends.py`)**: template dialog,
+  `_focus_new_window`, and `open_app` poll every 100 ms (10x finer) while
+  preserving existing timeout budgets.
+- **Exact app-window matching bug fix (`input_backends.py`)**: xdotool
+  `--class` is a substring/regex match, so opening LibreOffice Calc with
+  GNOME Calculator running focused Calculator via token `calc` and typed the
+  formula into the wrong app. WM_CLASS candidates now require a whole class
+  component match, and title fallback uses word boundaries.
+- **Shortened deterministic fast paths (`providers.py`)**: short paint/focus
+  settles after `open_app`, bounded `Save` / `Open Document` / `Excalidraw`
+  window conditions, and file-exists save conditions. Excalidraw uses title
+  readiness plus a 0.7 s canvas settle; browser search title conditions were
+  intentionally not used because Chrome updates the title before results
+  render (kept the safe 3 s wait).
+
+### Live before/after (X11 ActionExecutor, repeated, outputs verified)
+
+| Fast path | v0.3.3 | v0.3.4 | Change |
+|---|---:|---:|---:|
+| Writer ODT save | 6.83 s | **2.99 s** | -56% |
+| Impress ODP save | 6.17 s | **3.50–3.63 s** | -43% |
+| xed text save | 8.19 s | **2.90 s** | -65% |
+| Nemo search+rename | 5.92 s | **2.90 s** | -51% |
+| Evince PDF open | 4.38 s | **1.89 s** | -57% |
+| Calc formula (cold) | 4.95 s | **1.62 s** | -67% |
+| Calculator compute | 3.06 s | **1.29 s** | -58% |
+| Excalidraw 45-action draw | 13.73 s | **8.65 s** | -37% |
+
+Verified content: Writer/Impress ODT/ODP XML text, xed file text, Nemo rename,
+Calc A1 shows 42 (screenshot), Calculator shows 42, Excalidraw clean-canvas
+screenshot has all blocks/title/arrows. End-to-end verified CLI runs from the
+modified source: Writer **7 s** (v0.3.3 audit run 10 s, original 25 s) verified
+attempt 1; Calc **7 s** verified attempt 1.
+
+Full headless suite: **1533 tests OK (skipped=43)**.
