@@ -445,6 +445,17 @@ class TestOpenAICompatibleProvider(unittest.TestCase):
         self.assertIn("newest frame", low)
         self.assertIn("not visible", low)
 
+    def test_prompts_handle_noisy_speech_typos_and_unrequested_fields(self):
+        from openskydive.providers import _PLAN_SYSTEM, _SYSTEM
+        for prompt in (_SYSTEM, _PLAN_SYSTEM):
+            low = prompt.lower()
+            self.assertIn("speech-to-text", low)
+            self.assertIn("gmail dot com", low)
+            self.assertIn("rategmail.com", low)
+            self.assertIn("leave unspecified optional fields blank", low)
+            self.assertIn("inspect the next screenshot", low)
+            self.assertIn("do not invent extra required fields", low)
+
     def test_prompts_require_actual_result_browser_fallback_and_open_url(self):
         from openskydive.providers import _PLAN_SYSTEM, _SYSTEM
         for prompt in (_SYSTEM, _PLAN_SYSTEM):
