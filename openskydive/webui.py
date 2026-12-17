@@ -64,6 +64,13 @@ STATIC_DIR = Path(__file__).resolve().parent / "webui" / "static"
 MAX_BODY = 64 * 1024
 _EVENT_SKIP = {"instruction", "input_mode", "perceived"}
 _LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
+# The state poller runs every 200 ms; cache expensive read-only status
+# discovery while keeping live session fields (running/listening/level)
+# dynamic on every poll.
+_STATUS_CACHE_TTL = 2.0
+_MODEL_STATUS_CACHE_TTL = 3.0
+_SPEECH_OUTPUT_CACHE_TTL = 5.0
+_SETTINGS_CACHE_TTL = 2.0
 
 
 def _logging_active() -> bool:
@@ -378,6 +385,10 @@ class WebUiController:
         self.global_shortcut_reason: str | None = None
         self.voice_listener = None
         self._settings_lock = threading.RLock()
+        self._voice_status_cache: tuple[float, dict] | None = None
+        self._speech_output_cache: tuple[float, str] | None = None
+        self._model_status_cache: tuple[float, tuple] | None = None
+        self._settings_cache: tuple[tuple, float, dict] | None = None
         # Lock order: _confirm_lock before _lock whenever both are held.
         self._confirm_lock = threading.Lock()
         self._confirm_event = threading.Event()
@@ -802,30 +813,78 @@ class WebUiController:
                     pass
 
     # -- state / snapshot ----------------------------------------------
+    def _invalidate_status_caches(self, *, settings: bool = False) -> None:
+        self._voice_status_cache = None
+        self._speech_output_cache = None
+        self._model_status_cache = None
+        if settings:
+            self._settings_cache = None
+
     def _model_status(self):
+        now = time.monotonic()
+        cache = self._model_status_cache
+        if cache is not None and now < cache[0]:
+            return cache[1]
         try:
             from . import server_lifecycle as _sl
-            return _sl.model_status()
+            result = _sl.model_status()
         except Exception:
-            return None, ""
+            result = (None, "")
+        self._model_status_cache = (now + _MODEL_STATUS_CACHE_TTL, result)
+        return result
+
+    def _load_settings_cached(self) -> dict:
+        try:
+            path = settings_store.config_path()
+        except Exception:
+            path = None
+        if path is not None:
+            try:
+                st = path.stat()
+                sig: tuple = (
+                    str(path), st.st_ino, st.st_mtime_ns, st.st_ctime_ns,
+                    st.st_size)
+            except OSError:
+                sig = (str(path), None, None, None, None)
+        else:
+            sig = ("", None, None)
+        now = time.monotonic()
+        cache = self._settings_cache
+        if cache is not None and cache[0] == sig and now < cache[1]:
+            return cache[2]
+        try:
+            settings = settings_store.load_settings()
+        except Exception:
+            settings = dict(settings_store.DEFAULT_SETTINGS)
+        self._settings_cache = (
+            sig, now + _SETTINGS_CACHE_TTL, settings)
+        return settings
 
     def _voice_input_state(self, persistent: bool) -> dict:
-        if voice_status is None:
-            status = {
-                "available": False, "backend": "unavailable",
-                "mode": "auto", "label": "Voice unavailable", "recorder": None,
-            }
+        now = time.monotonic()
+        cache = self._voice_status_cache
+        if cache is not None and now < cache[0]:
+            status = cache[1]
         else:
-            try:
-                listener = self.voice_listener
-                stt = _safe_attr(listener, "_stt", None)
-                status = voice_status(stt)
-            except Exception:
+            if voice_status is None:
                 status = {
                     "available": False, "backend": "unavailable",
                     "mode": "auto", "label": "Voice unavailable",
                     "recorder": None,
                 }
+            else:
+                try:
+                    listener = self.voice_listener
+                    stt = _safe_attr(listener, "_stt", None)
+                    status = voice_status(stt)
+                except Exception:
+                    status = {
+                        "available": False, "backend": "unavailable",
+                        "mode": "auto", "label": "Voice unavailable",
+                        "recorder": None,
+                    }
+            self._voice_status_cache = (
+                now + _STATUS_CACHE_TTL, status)
         listener_state = _safe_attr(self.voice_listener, "stt_state", None)
         if not status.get("available"):
             stt_state = "unavailable"
@@ -847,12 +906,19 @@ class WebUiController:
         }
 
     def _speech_output_label(self) -> str:
+        now = time.monotonic()
+        cache = self._speech_output_cache
+        if cache is not None and now < cache[0]:
+            return cache[1]
         try:
             from .voice import resolve_speech_output
             _out, notice = resolve_speech_output()
-            return str(notice)
+            label = str(notice)
         except Exception:
-            return "speech output unavailable"
+            label = "speech output unavailable"
+        self._speech_output_cache = (
+            now + _SPEECH_OUTPUT_CACHE_TTL, label)
+        return label
 
     def _state_locked(self) -> dict:
         session = self.session
@@ -877,10 +943,7 @@ class WebUiController:
         elif is_mock:
             model_display = "Offline mock (no model)"
         config = _safe_attr(session, "config", None)
-        try:
-            saved_settings = settings_store.load_settings()
-        except Exception:
-            saved_settings = dict(settings_store.DEFAULT_SETTINGS)
+        saved_settings = self._load_settings_cached()
         allow_mock = bool(getattr(session, "allow_mock", False)
                           or getattr(session, "mock_explicit", False))
         env_allow = os.environ.get("OPENSKYDIVE_ALLOW_MOCK", "").strip().lower()
@@ -1259,6 +1322,7 @@ class WebUiController:
             # Never crash the server on a session-like object that rejects
             # the transition; report the resulting state honestly.
             listen_error = _safe_log_text(f"{type(exc).__name__}: {exc}")
+        self._invalidate_status_caches()
         state = self.state()
         active = bool(state.get("listeningActive"))
         _log_webui("listen", {
@@ -1369,6 +1433,7 @@ class WebUiController:
                     "key_source": key_source,
                     **settings_store._settings_log_fields(saved),
                 }, level=logging.INFO)
+                self._invalidate_status_caches(settings=True)
                 state = self.state()
                 self._broadcast({"type": "state", "state": state})
                 return settings_store.safe_settings(saved)
