@@ -364,6 +364,50 @@ class TestOllayaVerifier(unittest.TestCase):
             bad.verify("task", frame=frame)
 
 
+class TestVerifierPromptCreationGuard(unittest.TestCase):
+    def test_prompt_rejects_preexisting_content_without_creation_actions(self):
+        from openskydive import verify
+        self.assertIn("already exists on screen", verify._SYSTEM_PROMPT)
+        self.assertIn("action history shows the agent created", verify._SYSTEM_PROMPT)
+
+
+class TestCreationProvenanceGuard(unittest.TestCase):
+    def test_draw_task_with_only_navigation_is_rejected(self):
+        from openskydive.verify import creation_provenance_error
+        hist = ["open_app app='Google Chrome'", "wait seconds=2",
+                "key keys=['ctrl', 'L']",
+                "type text='https://excalidraw.com'",
+                "key keys=['Return']", "wait seconds=4"]
+        err = creation_provenance_error(
+            "Open Chrome and go to Excalidraw and draw a transformer architecture",
+            hist)
+        self.assertIsNotNone(err)
+        self.assertIn("no creation/modification", err)
+
+    def test_draw_task_with_pointer_or_content_type_passes(self):
+        from openskydive.verify import creation_provenance_error
+        task = "Open Excalidraw and draw a transformer architecture"
+        base = ["open_url url='https://excalidraw.com'", "wait seconds=3"]
+        self.assertIsNone(creation_provenance_error(
+            task, base + ["drag x1=10 y1=10 x=200 y=100"]))
+        self.assertIsNone(creation_provenance_error(
+            task, base + ["type text='Input Embedding'"]))
+        # Paths/URLs typed in a location bar are navigation, not creation.
+        self.assertIsNotNone(creation_provenance_error(
+            task, base + ["type text='/home/user/file.txt'"]))
+        self.assertIsNotNone(creation_provenance_error(
+            task, base + ["type text='https://example.com'"]))
+        # Plain open/search tasks do not need creation evidence.
+        self.assertIsNone(creation_provenance_error(
+            "Open Wikipedia in Chrome", base + ["wait seconds=1"]))
+        # Gmail compose has typed content after navigation.
+        gmail = ["open_url url='https://mail.google.com/mail/u/0/#inbox?compose=new'",
+                 "wait seconds=5", "type text='vipulgote5@gmail.com'",
+                 "key keys=['Return']", "type text='Hello'"]
+        self.assertIsNone(creation_provenance_error(
+            "Draft an email in Gmail to vipulgote5@gmail.com", gmail))
+
+
 class TestOpenAICompatibleVerifier(unittest.TestCase):
     def api_response(self, content):
         return {"choices": [{"message": {"content": content}}]}

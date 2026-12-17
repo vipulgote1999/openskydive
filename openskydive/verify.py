@@ -346,13 +346,62 @@ _SYSTEM_PROMPT = (
     "browser, website or URL does not complete a task that asks to search, "
     "navigate, play or otherwise reach a result: require the final outcome "
     "(for example, the requested video is actually playing, or the requested "
-    "content/page state is visible). failed actions, blocked/preview events "
+    "content/page state is visible). For tasks that ask to create, edit, "
+    "draw, type, write or otherwise modify content, check that the executed "
+    "actions actually performed the requested creation/modification; do not "
+    "accept merely because a matching diagram, document or content already "
+    "exists on screen unless the action history shows the agent created or "
+    "changed it (or the task only asked to open/view existing content). "
+    "failed actions, blocked/preview events "
     "and dry-run previews are not evidence that the task completed. If the "
     "target or expected result is not visible, answer verified false. Reply "
     "with ONLY a JSON object of the form "
     '{"verified": true or false, "reason": "<one short sentence>", '
     '"confidence": <number from 0.0 to 1.0>}.'
 )
+
+
+_CREATIVE_INSTRUCTION_RE = re.compile(
+    r"\b(draw|create|write|type|edit|modify|paint|sketch|annotate|"
+    r"draft|compose|fill\s+(?:in|out)|insert)\b", re.I)
+_ACTION_LINE_RE = re.compile(r"^([A-Za-z_]+)\b")
+_TYPE_TEXT_RE = re.compile(r"\btext=(['\"])(.*?)\1", re.S)
+
+
+def _looks_like_navigation_text(text: str) -> bool:
+    t = str(text or "").strip().lower()
+    return t.startswith(("http://", "https://", "www.", "file://", "/", "~/"))
+
+
+def creation_provenance_error(instruction: str, history) -> str | None:
+    """Deterministic gate for creation/edit instructions.
+
+    If the user asked to draw/create/write/edit content, a verified screen
+    containing matching content is not enough when the executed actions
+    only navigated/waited (e.g. Excalidraw restored an existing drawing).
+    Requires at least one non-navigation creation/modification action.
+    """
+    if not _CREATIVE_INSTRUCTION_RE.search(str(instruction or "")):
+        return None
+    for raw in list(history or []):
+        line = str(raw or "").strip()
+        if not line or line.startswith(("user:", "agent:", "FAILED")):
+            continue
+        m = _ACTION_LINE_RE.match(line)
+        if not m:
+            continue
+        kind = m.group(1).lower()
+        if kind in ("click", "double_click", "right_click", "drag",
+                    "annotate", "overlay_text"):
+            return None
+        if kind == "type":
+            tm = _TYPE_TEXT_RE.search(line)
+            if tm:
+                text = tm.group(2)
+                if text and not _looks_like_navigation_text(text):
+                    return None
+    return ("instruction asks to create/edit content, but executed actions "
+            "show no creation/modification step (only navigation/waits)")
 
 
 def _strip_json_fence(content: str) -> str:
