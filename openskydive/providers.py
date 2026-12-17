@@ -915,6 +915,20 @@ def _done_context(history) -> str | None:
     return "\n".join(parts) if parts else None
 
 
+_INTERNAL_WINDOW_TITLES = ("openskydive cursor",)
+
+
+def _is_internal_overlay_title(title: str) -> bool:
+    """True for our own cursor overlay window (never an app target)."""
+    t = str(title or "").strip().lower()
+    if not t:
+        return False
+    for internal in _INTERNAL_WINDOW_TITLES:
+        if t == internal or t.startswith(internal):
+            return True
+    return False
+
+
 def _windows_context(window_lister) -> str | None:
     """'Open windows' text part for plan payloads (P1): titles only,
     capped ~300 chars. Fetched lazily per call by the caller; any
@@ -932,7 +946,7 @@ def _windows_context(window_lister) -> str | None:
             t = str(w.get("title", "") if isinstance(w, dict) else w).strip()
         except Exception:
             continue
-        if t:
+        if t and not _is_internal_overlay_title(t):
             titles.append(t)
     if not titles:
         return None
