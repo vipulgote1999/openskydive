@@ -1311,6 +1311,51 @@ class TestPlannedHybridProvider(unittest.TestCase):
         self.assertIsNone(_fast_browser_actions(
             "Open Calculator and compute (12+3"))
 
+    def test_excalidraw_transformer_fast_path_draws_blocks_arrows_and_title(self):
+        from openskydive.providers import _fast_browser_actions
+        acts = _fast_browser_actions(
+            "Open Google Chrome and go to Excalib Drop and draw a "
+            "transformer architecture there.")
+        self.assertIsNotNone(acts)
+        self.assertEqual(acts[0].kind, "open_url")
+        self.assertEqual(acts[0].args["url"], "https://excalidraw.com")
+        typed = [a.args["text"] for a in acts if a.kind == "type"]
+        self.assertEqual(typed, ["Transformer Architecture", "Input",
+                                 "Attention", "Feed Forward", "Output"])
+        drags = [a for a in acts if a.kind == "drag"]
+        self.assertEqual(len(drags), 7)  # 4 boxes + 3 arrows
+        for d in drags:
+            for k in ("x1", "y1", "x", "y"):
+                self.assertIsInstance(d.args[k], int)
+            self.assertNotEqual((d.args["x1"], d.args["y1"]),
+                                (d.args["x"], d.args["y"]))
+        keys = [tuple(a.args["keys"]) for a in acts if a.kind == "key"]
+        self.assertEqual(keys.count(("r",)), 4)
+        self.assertEqual(keys.count(("t",)), 5)
+        self.assertEqual(keys.count(("a",)), 3)
+        from openskydive.providers import _fast_excalidraw_actions
+        self.assertIsNone(_fast_excalidraw_actions(
+            "Open Google Chrome and go to excalidraw.com"))
+        self.assertIsNone(_fast_excalidraw_actions(
+            "Open Google Chrome and go to Gmail and draft an email"))
+        self.assertIsNone(_fast_excalidraw_actions(
+            "Open Excalidraw and draw a flowchart diagram"))
+
+    def test_excalidraw_fast_path_scales_to_frame_size(self):
+        from openskydive.providers import _fast_excalidraw_actions
+        acts = _fast_excalidraw_actions(
+            "Open Google Chrome and go to Excalib Drop and draw a "
+            "transformer architecture there.", width=1280, height=720)
+        self.assertIsNotNone(acts)
+        click = [a for a in acts if a.kind == "click"][0]
+        self.assertLess(click.args["x"], 1280)
+        self.assertLess(click.args["y"], 720)
+        for a in acts:
+            if a.kind == "drag":
+                for k in ("x1", "y1", "x", "y"):
+                    self.assertGreaterEqual(a.args[k], 0)
+                    self.assertLess(a.args[k], 1280 if k in ("x", "x1") else 720)
+
     def test_plain_open_gmail_does_not_use_compose_fast_path(self):
         from openskydive.providers import _fast_browser_actions
         self.assertIsNone(_fast_browser_actions("Open Gmail in Chrome"))
