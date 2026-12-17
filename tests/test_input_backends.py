@@ -293,6 +293,86 @@ class TestInputBackends(unittest.TestCase):
             backend.press_key(("TAB", "ENTER", "ctrl", "s"))
         self.assertEqual(sent[0][-1], "Tab+Return+ctrl+s")
 
+    def test_ensure_focus_follows_transient_dialog(self):
+        import openskydive.input_backends as ib
+        backend = object.__new__(ib.X11InputBackend)
+        backend._expected_window = "111"
+        backend._active_window_id = lambda: "222"
+        backend._window_pid = lambda wid: ""
+        backend._xprop_window = lambda wid, prop: (
+            "WM_TRANSIENT_FOR(WINDOW): window id # 0x6f"
+            if wid == "222" and prop == "WM_TRANSIENT_FOR" else "")
+        activated = []
+        backend._activate_window = lambda wid: activated.append(wid)
+        backend._ensure_focus()
+        self.assertEqual(activated, [])
+        self.assertEqual(backend._expected_window, "222")
+
+    def test_ensure_focus_follows_same_pid_window(self):
+        import openskydive.input_backends as ib
+        backend = object.__new__(ib.X11InputBackend)
+        backend._expected_window = "111"
+        backend._active_window_id = lambda: "333"
+        backend._xprop_window = lambda wid, prop: ""
+        backend._window_pid = lambda wid: "77" if wid in ("111", "333") else ""
+        activated = []
+        backend._activate_window = lambda wid: activated.append(wid)
+        backend._ensure_focus()
+        self.assertEqual(activated, [])
+        self.assertEqual(backend._expected_window, "333")
+
+    def test_ensure_focus_fails_closed_when_activation_does_not_take(self):
+        import openskydive.input_backends as ib
+        backend = object.__new__(ib.X11InputBackend)
+        backend._expected_window = "111"
+        backend._active_window_id = lambda: "999"
+        backend._same_app_or_dialog = lambda active, expected: False
+        backend._visible_window_ids = lambda: ["111"]
+        backend._activate_window = lambda wid: False
+        with self.assertRaises(ib.BackendUnavailable):
+            backend._ensure_focus()
+
+    def test_activate_window_polls_until_active_matches(self):
+        from unittest.mock import patch
+        import openskydive.input_backends as ib
+        backend = object.__new__(ib.X11InputBackend)
+        seq = ["999", "999", "111"]
+        backend._active_window_id = lambda: seq.pop(0) if seq else "111"
+        calls = []
+
+        class Result:
+            returncode = 0
+
+        with patch.object(ib.subprocess, "run",
+                          side_effect=lambda argv, **kw: calls.append(list(argv)) or Result()), \
+             patch.object(ib.time, "sleep", lambda s: None):
+            self.assertTrue(backend._activate_window("111"))
+        self.assertIn(["xdotool", "windowactivate", "111"], calls)
+        self.assertIn(["xdotool", "windowraise", "111"], calls)
+
+    def test_open_app_does_not_clobber_target_during_async_focus(self):
+        from unittest.mock import patch
+        import openskydive.input_backends as ib
+        b = object.__new__(ib.X11InputBackend)
+        seqs = [["1"], ["1", "2"], ["1", "2"]]
+        b._visible_window_ids = lambda: seqs.pop(0) if seqs else ["1", "2"]
+        b._find_app_window = lambda app: None
+        activated = []
+        b._activate_window = lambda wid: activated.append(wid)
+        b._expected_window = None
+        b._track_focus = lambda: (_ for _ in ()).throw(
+            AssertionError("must not overwrite launched target"))
+
+        def fake_launch(app, on_phase):
+            on_phase("before")
+            on_phase("after")
+
+        with patch.object(ib, "_launch_app", side_effect=fake_launch), \
+             patch.object(ib.time, "sleep", lambda s: None):
+            b.open_app("Calculator")
+        self.assertEqual(activated, ["2"])
+        self.assertEqual(b._expected_window, "2")
+
     def test_ensure_focus_reactivates_expected_window(self):
         # Focus drift (live Calc flow): another window came front
         # between steps; typing must re-activate the expected window
