@@ -117,9 +117,46 @@ class TestFlightMath(unittest.TestCase):
         self.assertAlmostEqual(ease_in_out_cubic(0.5), 0.5)
         self.assertAlmostEqual(ease_in_out_cubic(1.0), 1.0)
 
-    def test_duration_clamped(self):
-        self.assertEqual(flight_duration(0), 0.55)
-        self.assertEqual(flight_duration(1e9), 1.20)
+    def test_duration_clamped_monotonic_and_finite(self):
+        self.assertEqual(flight_duration(0), 0.06)
+        self.assertEqual(flight_duration(1e9), 0.22)
+        self.assertEqual(flight_duration(-500), 0.06)
+        self.assertEqual(flight_duration(float("nan")), 0.06)
+        self.assertEqual(flight_duration(float("inf")), 0.22)
+        self.assertEqual(flight_duration(float("-inf")), 0.06)
+        self.assertAlmostEqual(flight_duration(200.0), 0.10)
+        samples = [0, 10, 50, 100, 200, 440, 1000, 10000]
+        durations = [flight_duration(d) for d in samples]
+        for prev, cur in zip(durations, durations[1:]):
+            self.assertLessEqual(prev, cur)
+        for d, dur in zip(samples, durations):
+            self.assertGreaterEqual(dur, 0.06)
+            self.assertLessEqual(dur, 0.22)
+            self.assertTrue(math.isfinite(dur))
+            self.assertLess(dur, 0.55, d)
+        plan = flight_plan((0.0, 0.0), (600.0, 0.0), at=3.0)
+        self.assertEqual(plan["duration"], flight_duration(600.0))
+
+    def test_wait_for_flight_respects_duration_stop_and_timeout(self):
+        from openskydive.cursor_overlay import _wait_for_machine_flight
+        m = CursorStateMachine()
+        m.set_pointer(0.0, 0.0)
+        m.handle_event("executed", "", {"kind": "click", "x": 100, "y": 0},
+                       now=time.monotonic())
+        dur = m._flight["duration"]
+        elapsed = _wait_for_machine_flight(m, timeout=1.0)
+        self.assertGreaterEqual(elapsed, max(0.0, dur - 0.03))
+        self.assertLess(elapsed, 0.55)
+
+        m2 = CursorStateMachine()
+        m2.set_pointer(0.0, 0.0)
+        m2.handle_event("executed", "", {"kind": "click", "x": 600, "y": 0},
+                        now=time.monotonic())
+        stop = threading.Event()
+        stop.set()
+        self.assertLess(_wait_for_machine_flight(m2, stop_event=stop,
+                                                 timeout=1.0), 0.1)
+        self.assertLess(_wait_for_machine_flight(m2, timeout=0.01), 0.1)
 
 
 class TestStateMachine(unittest.TestCase):
@@ -734,7 +771,8 @@ class TestOwnCursorIndependence(unittest.TestCase):
         m.handle_event("executed", "", {"kind": "click", "x": 600, "y": 100},
                        now=5.0)
         dur = m._flight["duration"]
-        self.assertGreater(dur, 0.4)
+        self.assertGreater(dur, 0.05)
+        self.assertLessEqual(dur, 0.22)
         mid = m.tick(5.0 + dur * 0.5)
         self.assertEqual(mid.click_pulse, 0.0)
         self.assertGreater(len(mid.trail), 4)
