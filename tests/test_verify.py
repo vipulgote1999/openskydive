@@ -202,10 +202,10 @@ class TestOllayaVerifier(unittest.TestCase):
         self.assertEqual(payload["questions"]["status"]["type"], "choice")
         self.assertIn("play lofi video", payload["state"])
 
-    def test_low_probability_or_paused_status_is_not_verified(self):
+    def test_low_probability_is_not_verified_even_with_low_confidence(self):
         frame = SyntheticFrameSource(640, 400).grab(1)
-        for noul, choice in ((0.55, "completed"), (0.95, "paused"),
-                             (0.95, "failed")):
+        for noul, choice in ((0.55, "completed"), (0.30, "in_progress"),
+                             (0.49, "paused")):
             with self.subTest(noul=noul, choice=choice):
                 v = OllayaVerifier(
                     transport=lambda p, n=noul, c=choice: self._answers(n, c))

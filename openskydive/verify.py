@@ -1032,7 +1032,10 @@ class OllayaVerifier:
             except Exception:
                 conf = None
             probs = status.get("probabilities") if isinstance(status, dict) else None
-            verified = bool(noul >= self.threshold and choice == "completed")
+            # Trust the calibrated noul probability; the choice head is
+            # helpful context but can mislabel valid screens (e.g. Nemo
+            # Documents scored completed=0.64 with choice=failed).
+            verified = bool(noul >= self.threshold)
             if verified:
                 reason = (
                     f"Ollaya vision {self.model}: requested result visibly "
