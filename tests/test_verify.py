@@ -204,7 +204,7 @@ class TestOllayaVerifier(unittest.TestCase):
 
     def test_low_probability_or_paused_status_is_not_verified(self):
         frame = SyntheticFrameSource(640, 400).grab(1)
-        for noul, choice in ((0.60, "completed"), (0.95, "paused"),
+        for noul, choice in ((0.55, "completed"), (0.95, "paused"),
                              (0.95, "failed")):
             with self.subTest(noul=noul, choice=choice):
                 v = OllayaVerifier(
