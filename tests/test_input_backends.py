@@ -186,6 +186,39 @@ class TestInputBackends(unittest.TestCase):
         b._active_window_id = lambda: "999"
         self.assertEqual(b._find_app_window("Files"), "20")
 
+    def test_libreoffice_writer_launches_with_norestore_argv(self):
+        from unittest.mock import patch
+        import openskydive.input_backends as ib
+        calls = []
+        with patch.object(
+                ib.shutil, "which",
+                side_effect=lambda name: "/usr/bin/soffice"
+                if name in ("soffice", "libreoffice") else None), \
+                patch.object(ib, "_spawn_detached",
+                             side_effect=lambda argv: calls.append(argv)), \
+                patch.object(ib, "_gtk_launch",
+                             side_effect=AssertionError("must not gtk-launch")):
+            self.assertEqual(ib._launch_app("LibreOffice Writer"), "app")
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0][0], "/usr/bin/soffice")
+        self.assertIn("--norestore", calls[0])
+        self.assertIn("--writer", calls[0])
+        self.assertNotIn("gtk-launch", calls[0])
+
+    def test_libreoffice_calc_launches_with_norestore_argv(self):
+        from unittest.mock import patch
+        import openskydive.input_backends as ib
+        calls = []
+        with patch.object(
+                ib.shutil, "which",
+                side_effect=lambda name: "/usr/bin/soffice"
+                if name == "soffice" else None), \
+                patch.object(ib, "_spawn_detached",
+                             side_effect=lambda argv: calls.append(argv)):
+            self.assertEqual(ib._launch_app("LibreOffice Calc"), "app")
+        self.assertIn("--norestore", calls[0])
+        self.assertIn("--calc", calls[0])
+
     def test_open_app_reactivates_existing_window_when_no_new_window(self):
         from unittest.mock import patch
         import openskydive.input_backends as ib
