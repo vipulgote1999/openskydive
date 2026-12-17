@@ -132,6 +132,87 @@ class TestRedact(unittest.TestCase):
             self.assertEqual(redact("x-api-key: abcdef123456"), f"x-api-key: {MARK}")
             self.assertEqual(redact("password=hunter2"), f"password={MARK}")
 
+    def test_labelled_credentials_redacted(self):
+        with patch.dict(os.environ, {}, clear=True):
+            cases = [
+                ("private_key=abcdef123456", f"private_key={MARK}"),
+                ('"private_key": "abcdef123456"',
+                 f'"private_key": "{MARK}"'),
+                ("secret_key=abcdef123456", f"secret_key={MARK}"),
+                ("secret_access_key=abcdef123456",
+                 f"secret_access_key={MARK}"),
+                ("auth_token=abcdef123456", f"auth_token={MARK}"),
+                ("session_token=abcdef123456", f"session_token={MARK}"),
+                ("X-Auth-Token: abcdef123456",
+                 f"X-Auth-Token: {MARK}"),
+                ("PRIVATE-TOKEN: glpat-abcdef123456",
+                 f"PRIVATE-TOKEN: {MARK}"),
+                ("AWS_ACCESS_KEY_ID=AKIAIOSFODNN7EXAMPLE",
+                 f"AWS_ACCESS_KEY_ID={MARK}"),
+                ("aws_secret_access_key = "
+                 "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+                 f"aws_secret_access_key = {MARK}"),
+                ("leaked AKIAIOSFODNN7EXAMPLE end",
+                 f"leaked {MARK} end"),
+                ("Cookie: sessionid=abcdef123456; csrf=xyz789",
+                 f"Cookie: {MARK}"),
+                ('"Set-Cookie": "sid=abcdef123456; Path=/"',
+                 f'"Set-Cookie": "{MARK}"'),
+            ]
+            for text, expected in cases:
+                self.assertEqual(redact(text), expected, text)
+
+    def test_labelled_credentials_min_length_and_prose(self):
+        with patch.dict(os.environ, {}, clear=True):
+            for text in [
+                "password is too short",
+                "password=abc",
+                "auth_token=12345",
+                "private_key=short",
+                "secret_key: 12345",
+                "Cookie: short",
+            ]:
+                self.assertEqual(redact(text), text, text)
+
+    def test_pem_private_key_blocks_redacted(self):
+        blocks = [
+            "-----BEGIN PRIVATE KEY-----\n"
+            "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7\n"
+            "-----END PRIVATE KEY-----",
+            "-----BEGIN RSA PRIVATE KEY-----\n"
+            "MIIEowIBAAKCAQEA\n"
+            "-----END RSA PRIVATE KEY-----",
+            "-----BEGIN EC PRIVATE KEY-----\n"
+            "MHcCAQEEIabcdef\n"
+            "-----END EC PRIVATE KEY-----",
+            "-----BEGIN OPENSSH PRIVATE KEY-----\n"
+            "b3BlbnNzaC1rZXktdjEAAAA\n"
+            "-----END OPENSSH PRIVATE KEY-----",
+            "-----BEGIN ENCRYPTED PRIVATE KEY-----\n"
+            "MIIFDjBABgkqhkiG9w0BBQ0w\n"
+            "-----END ENCRYPTED PRIVATE KEY-----",
+            "-----BEGIN PGP PRIVATE KEY BLOCK-----\n"
+            "lQOYBF1234567890abcdef\n"
+            "-----END PGP PRIVATE KEY BLOCK-----",
+        ]
+        with patch.dict(os.environ, {}, clear=True):
+            for block in blocks:
+                self.assertEqual(redact(f"before\n{block}\nafter"),
+                                 f"before\n{MARK}\nafter", block)
+            combined = (f"first {blocks[0]} middle {blocks[1]} last")
+            self.assertEqual(redact(combined),
+                             f"first {MARK} middle {MARK} last")
+            truncated = (
+                "provider error:\n"
+                "-----BEGIN OPENSSH PRIVATE KEY-----\n"
+                "b3BlbnNzaC1rZXktdjEAAAA")
+            self.assertEqual(redact(truncated),
+                             f"provider error:\n{MARK}")
+            cert = ("-----BEGIN CERTIFICATE-----\n"
+                    "MIIBszCCAVugAwIBAgIJ\n"
+                    "-----END CERTIFICATE-----")
+            self.assertEqual(redact(cert), cert)
+
     def test_safe_text_unchanged(self):
         safe = [
             "request failed: HTTP 429 rate limit",
@@ -140,11 +221,22 @@ class TestRedact(unittest.TestCase):
             "short words: a b c d",
             "path /v1/models/gemini-2 returned 404",
             "the password policy is strict",
+            "password is too short",
             "retry after 30s (attempt 2)",
         ]
         with patch.dict(os.environ, {}, clear=True):
             for text in safe:
                 self.assertEqual(redact(text), text, text)
+
+    def test_data_urls_and_base64_unchanged(self):
+        data = (
+            "data:image/png;base64,"
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8"
+        )
+        html = f'<img src="{data}" alt="pixel">'
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(redact(html), html)
+            self.assertEqual(redact(data), data)
 
     def test_short_env_and_extra_values_ignored(self):
         with patch.dict(
