@@ -4028,3 +4028,75 @@ kbd {
     opacity: 0;
   }
 }
+
+/* Verifier failure banner (403 / unverified) */
+.verifierBanner {
+  display: flex;
+  gap: 12px;
+  align-items: flex-start;
+  margin: 14px 0 4px;
+  padding: 14px 16px;
+  border-radius: var(--r-md);
+  border: 1px solid rgba(227, 54, 90, 0.28);
+  background: #fff5f7;
+  color: var(--ink);
+}
+
+.verifierBanner__icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  flex: 0 0 auto;
+  border-radius: 999px;
+  background: rgba(227, 54, 90, 0.12);
+  color: var(--danger-text);
+}
+
+.verifierBanner__body {
+  min-width: 0;
+  flex: 1;
+}
+
+.verifierBanner__body strong {
+  display: block;
+  font-size: 0.95rem;
+  line-height: 1.3;
+  color: var(--danger-text);
+}
+
+.verifierBanner__body p {
+  margin: 4px 0 0;
+  font-size: 0.86rem;
+  line-height: 1.45;
+  color: var(--ink-2);
+  overflow-wrap: anywhere;
+}
+
+.verifierBanner__hint {
+  color: var(--muted);
+}
+
+.verifierBanner__action {
+  margin-top: 10px;
+  border: 1px solid var(--line-2);
+  background: var(--surface);
+  color: var(--ink);
+  border-radius: 999px;
+  padding: 6px 12px;
+  font: inherit;
+  font-size: 0.82rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.verifierBanner__action:hover {
+  border-color: var(--danger);
+  color: var(--danger-text);
+}
+
+.verifierBanner__action:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
