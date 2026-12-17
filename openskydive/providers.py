@@ -389,6 +389,10 @@ _MOCK_DOMAIN_RE = re.compile(
     r"(?<![@\w.-])(?:www\.)?"
     r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,24}"
     r"(?::\d{1,5})?(?:/[^\s<>\"']*)?", re.I)
+_MOCK_QUOTED_SEARCH_RE = re.compile(
+    r"\b(?:search|look\s+up)\s+(?:for\s+)?(['\"`])(.+?)\1", re.I)
+_MOCK_QUOTED_PLAY_RE = re.compile(
+    r"\b(?:play|watch)\s+(['\"`])(.+?)\1", re.I)
 _MOCK_SEARCH_QUERY_RE = re.compile(
     r"\b(?:search|look\s+up)\s+(?:for\s+)?(.+?)"
     r"(?=(?:\s+(?:and(?:\s+then)?|then)\b"
@@ -479,6 +483,19 @@ def _clean_mock_query(raw: str, kind: str) -> str | None:
 def _extract_mock_browser_query(text: str) -> tuple[str | None, str]:
     """Return (query, kind) from a search/play clause; kind is 'search',
     'play' or '' when nothing usable was found."""
+    # Quoted queries preserve the complete phrase verbatim, including
+    # words that look like clause verbs ("open source whiteboard" was
+    # previously truncated to "Excalidraw" at "open" in real50).
+    m = _MOCK_QUOTED_SEARCH_RE.search(text)
+    if m:
+        q = _clean_mock_query(m.group(2), "search")
+        if q:
+            return q, "search"
+    m = _MOCK_QUOTED_PLAY_RE.search(text)
+    if m:
+        q = _clean_mock_query(m.group(2), "play")
+        if q:
+            return q, "play"
     m = _MOCK_SEARCH_QUERY_RE.search(text)
     if m:
         q = _clean_mock_query(m.group(1), "search")
