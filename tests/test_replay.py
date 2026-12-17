@@ -3,6 +3,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 import warnings
 
@@ -297,6 +298,45 @@ class TestReplay(unittest.TestCase):
             finally:
                 os.chmod(path, 0o600)
 
+
+    def test_non_regular_paths_rejected_without_blocking(self):
+        with tempfile.TemporaryDirectory() as d:
+            fifo = os.path.join(d, "events.fifo")
+            os.mkfifo(fifo)
+            started = time.monotonic()
+            with self.assertRaises(ReplayError) as ctx:
+                load_records(fifo)
+            self.assertLess(time.monotonic() - started, 2.0)
+            err = ctx.exception
+            self.assertEqual(err.path, fifo)
+            self.assertIn("not a regular file", str(err))
+            self.assertIn(fifo, str(err))
+            with self.assertRaises(ReplayError) as ctx:
+                replay_events(fifo)
+            self.assertEqual(ctx.exception.path, fifo)
+            self.assertIn("not a regular file", str(ctx.exception))
+            r = subprocess.run(
+                [sys.executable, SCRIPT, fifo],
+                capture_output=True, text=True, timeout=15)
+            self.assertEqual(r.returncode, 2)
+            self.assertIn(fifo, r.stderr)
+            self.assertIn("not a regular file", r.stderr)
+
+            zero = "/dev/zero"
+            if os.path.exists(zero):
+                started = time.monotonic()
+                with self.assertRaises(ReplayError) as ctx:
+                    load_records(zero)
+                self.assertLess(time.monotonic() - started, 2.0)
+                self.assertEqual(ctx.exception.path, zero)
+                self.assertIn("not a regular file", str(ctx.exception))
+
+            directory = os.path.join(d, "dir.jsonl")
+            os.mkdir(directory)
+            with self.assertRaises(ReplayError) as ctx:
+                load_records(directory)
+            self.assertEqual(ctx.exception.path, directory)
+            self.assertIn("directory", str(ctx.exception))
 
     def test_instant_commands_replay_and_detect_mismatch(self):
         session = _new_session()
