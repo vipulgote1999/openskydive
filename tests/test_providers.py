@@ -481,6 +481,14 @@ class TestOpenAICompatibleProvider(unittest.TestCase):
             self.assertIn("mnemonic", low)
             self.assertIn("alt+s", low)
 
+    def test_prompts_discourage_long_fixed_waits_and_document_conditions(self):
+        from openskydive.providers import _PLAN_SYSTEM, _SYSTEM
+        for prompt in (_SYSTEM, _PLAN_SYSTEM):
+            low = prompt.lower()
+            self.assertIn("use wait sparingly", low)
+            self.assertIn("until_window_title", low)
+            self.assertIn("until_file_exists", low)
+
     def test_malformed_action_entries_are_skipped_not_fatal(self):
         # Live deepseek at stream_frames=1 returned {"wait": 2}
         # (no "kind") — one malformed entry must not kill the whole
@@ -1219,8 +1227,18 @@ class TestPlannedHybridProvider(unittest.TestCase):
                          (960, 300))
         self.assertIsNone(_fast_libreoffice_impress_actions(
             "Open LibreOffice Impress and type 'hello'"))
+        waits = [a for a in acts if a.kind == "wait"]
+        dialog_wait = next(
+            a for a in waits if a.args.get("until_window_title"))
+        self.assertEqual(dialog_wait.args["until_window_title"], "Save")
+        self.assertLessEqual(dialog_wait.args["seconds"], 1.5)
+        final_wait = waits[-1]
+        self.assertEqual(final_wait.args.get("until_file_exists"),
+                         "/tmp/opencode/e2e/real59-impress.odp")
+        self.assertEqual(final_wait.args.get("until_file_min_bytes"), 1)
+        self.assertLessEqual(final_wait.args["seconds"], 2.0)
         self.assertLessEqual(
-            sum(a.args["seconds"] for a in acts if a.kind == "wait"), 7.0)
+            sum(a.args["seconds"] for a in waits), 7.0)
         self.assertIsNone(_fast_libreoffice_impress_actions(
             "Open LibreOffice Impress, type 'hello', save it as /tmp/x.odt"))
 
@@ -1251,8 +1269,18 @@ class TestPlannedHybridProvider(unittest.TestCase):
                          (960, 540))
         self.assertIsNone(_fast_libreoffice_writer_actions(
             "Open LibreOffice Writer and type 'hello'"))
+        waits = [a for a in acts if a.kind == "wait"]
+        dialog_wait = next(
+            a for a in waits if a.args.get("until_window_title"))
+        self.assertEqual(dialog_wait.args["until_window_title"], "Save")
+        self.assertLessEqual(dialog_wait.args["seconds"], 1.5)
+        final_wait = waits[-1]
+        self.assertEqual(final_wait.args.get("until_file_exists"),
+                         "/tmp/opencode/e2e/real55-writer.odt")
+        self.assertEqual(final_wait.args.get("until_file_min_bytes"), 1)
+        self.assertLessEqual(final_wait.args["seconds"], 2.0)
         self.assertLessEqual(
-            sum(a.args["seconds"] for a in acts if a.kind == "wait"), 8.0)
+            sum(a.args["seconds"] for a in waits), 8.0)
         self.assertIsNone(_fast_libreoffice_writer_actions(
             "Open LibreOffice Writer, type 'hello', save it as /tmp/x.txt"))
 
@@ -1282,8 +1310,17 @@ class TestPlannedHybridProvider(unittest.TestCase):
             "real41-rename-source.txt"))
         self.assertIsNone(_fast_nemo_rename_actions(
             "Open Files (Nemo), go to /tmp/opencode/e2e"))
+        waits = [a for a in acts if a.kind == "wait"]
+        nav_wait = next(
+            a for a in waits if a.args.get("until_window_title"))
+        self.assertEqual(nav_wait.args["until_window_title"], "e2e")
+        self.assertLessEqual(nav_wait.args["seconds"], 1.0)
+        final_wait = waits[-1]
+        self.assertEqual(final_wait.args.get("until_file_exists"),
+                         "/tmp/opencode/e2e/real41-renamed.txt")
+        self.assertLessEqual(final_wait.args["seconds"], 1.2)
         self.assertLessEqual(
-            sum(a.args["seconds"] for a in acts if a.kind == "wait"), 6.5)
+            sum(a.args["seconds"] for a in waits), 6.5)
         self.assertIsNone(_fast_nemo_rename_actions(
             "Open Files (Nemo), rename /a/b to c.txt"))
 
@@ -1304,8 +1341,13 @@ class TestPlannedHybridProvider(unittest.TestCase):
         self.assertIn(["Return"], keys)
         typed = [a.args["text"] for a in acts if a.kind == "type"]
         self.assertEqual(typed, ["/tmp/opencode/e2e/real42.pdf"])
+        waits = [a for a in acts if a.kind == "wait"]
+        final_wait = waits[-1]
+        self.assertEqual(final_wait.args.get("until_window_title"),
+                         "real42.pdf")
+        self.assertLessEqual(final_wait.args["seconds"], 1.5)
         self.assertLessEqual(
-            sum(a.args["seconds"] for a in acts if a.kind == "wait"), 4.5)
+            sum(a.args["seconds"] for a in waits), 4.5)
         self.assertIsNone(_fast_evince_actions(
             "Open Files (Nemo), rename notes.txt to new.txt"))
 
@@ -1429,6 +1471,13 @@ class TestPlannedHybridProvider(unittest.TestCase):
         self.assertIn(["ctrl", "shift", "s"], keys)
         self.assertIn(["alt", "n"], keys)
         self.assertIn(["Return"], keys)
+        final_wait = acts[-1]
+        self.assertEqual(final_wait.kind, "wait")
+        self.assertEqual(
+            final_wait.args.get("until_file_exists"),
+            "/home/vipul/Documents/openskydive-real-test.txt")
+        self.assertEqual(final_wait.args.get("until_file_min_bytes"), 1)
+        self.assertLessEqual(final_wait.args["seconds"], 2.0)
 
     def test_editor_fast_path_accepts_quoted_type_without_into_phrase(self):
         from openskydive.providers import _fast_browser_actions
@@ -1446,6 +1495,11 @@ class TestPlannedHybridProvider(unittest.TestCase):
         self.assertIn(["ctrl", "shift", "s"], keys)
         self.assertIn(["alt", "n"], keys)
         self.assertEqual(keys[-1], ["Return"])
+        final_wait = acts[-1]
+        self.assertEqual(final_wait.kind, "wait")
+        self.assertEqual(final_wait.args.get("until_file_exists"),
+                         "/tmp/opencode/e2e/real24-note.txt")
+        self.assertLessEqual(final_wait.args["seconds"], 2.0)
 
     def test_editor_fast_path_requires_abs_path_and_ignores_plain_open(self):
         from openskydive.providers import _fast_browser_actions
