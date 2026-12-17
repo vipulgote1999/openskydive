@@ -263,7 +263,7 @@ A producer thread streams frames continuously into a latest-only buffer. Each st
 ## Documentation
 
 - [`SPEC.md`](SPEC.md) — F1–F17 parity matrix + E1–E9 evidence ledger: what Skydive does, what we do, what is measured vs unknown.
-- [`CHANGELOG.md`](CHANGELOG.md) — grouped release/change history (current version 0.3.0).
+- [`CHANGELOG.md`](CHANGELOG.md) — grouped release/change history (current version 0.3.1).
 - [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md) — every recorded run: latencies, speed/STT summaries, live desktop attempts (including failures), loop notes.
 - [`docs/SPEED-OPTIMIZATION.md`](docs/SPEED-OPTIMIZATION.md) — profiling/speed pass, before/after measurements, tradeoffs and remaining plan.
 - [`docs/REALWORLD-TESTS-2026-12-17.md`](docs/REALWORLD-TESTS-2026-12-17.md) — real-desktop task matrix, defects found/fixed, independent evidence, remaining gaps.
