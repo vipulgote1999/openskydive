@@ -877,6 +877,11 @@ class OllayaVerifier:
             except Exception:
                 threshold = 0.58
         self.threshold = float(threshold)
+        try:
+            self.min_completed_prob = float(os.environ.get(
+                "OPENSKYDIVE_OLLAYA_MIN_COMPLETED_PROB", "0.40"))
+        except Exception:
+            self.min_completed_prob = 0.40
         self.max_image_width = int(max_image_width or 0)
         self._transport = transport
         self.api_key = os.environ.get("OLLAYA_API_KEY", "").strip()
@@ -1033,22 +1038,40 @@ class OllayaVerifier:
             except Exception:
                 conf = None
             probs = status.get("probabilities") if isinstance(status, dict) else None
-            # Trust the calibrated noul probability; the choice head is
-            # helpful context but can mislabel valid screens (e.g. Nemo
-            # Documents scored completed=0.64 with choice=failed).
-            verified = bool(noul >= self.threshold)
+            # Trust the calibrated noul probability, but also require the
+            # choice head's completed probability floor: a blank Calculator
+            # screen scored noul=0.67 while completed prob was only 0.30-0.35
+            # (choice in_progress/completed low confidence).  Rejections go
+            # to EscalatingVerifier's stronger LLM check, so this only avoids
+            # false positives and lets genuine edge cases escalate.
+            completed_prob = None
+            if probs and isinstance(probs, dict):
+                try:
+                    completed_prob = float(probs.get("completed"))
+                except Exception:
+                    completed_prob = None
+            if completed_prob is None:
+                completed_prob = 1.0 if choice == "completed" else 0.0
+            verified = bool(noul >= self.threshold
+                            and completed_prob >= self.min_completed_prob)
             if verified:
                 reason = (
                     f"Ollaya vision {self.model}: requested result visibly "
-                    f"achieved on screen (completed={noul:.2f}, status={choice}, "
+                    f"achieved on screen (completed={noul:.2f}, "
+                    f"completed_prob={completed_prob:.2f}, status={choice}, "
                     f"confidence={conf if conf is not None else 0:.2f})")
             else:
+                if noul >= self.threshold and completed_prob < self.min_completed_prob:
+                    why = (f"completed-state probability {completed_prob:.2f} "
+                           f"below floor {self.min_completed_prob:.2f}")
+                else:
+                    why = (f"completed probability {noul:.2f} "
+                           f"(threshold {self.threshold:.2f})")
                 reason = (
                     f"Ollaya vision {self.model}: completion not confirmed — "
                     f"status={choice or 'unknown'}"
                     + (f" (confidence {conf:.2f})" if conf is not None else "")
-                    + f", completed probability {noul:.2f} "
-                    f"(threshold {self.threshold:.2f})")
+                    + f", {why}")
                 if probs and isinstance(probs, dict):
                     try:
                         reason += " [" + ", ".join(

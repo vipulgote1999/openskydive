@@ -303,6 +303,38 @@ class TestOllayaVerifier(unittest.TestCase):
                 self.assertFalse(r.verified)
                 self.assertIn("not confirmed", r.reason)
 
+    def test_high_noul_with_low_completed_state_prob_rejected(self):
+        frame = SyntheticFrameSource(640, 400).grab(1)
+        def answers(payload):
+            return {"answers": {
+                "completed": {"type": "noul", "noul": 0.67},
+                "status": {"type": "choice", "choice": "completed",
+                           "confidence": 0.14,
+                           "probabilities": {"completed": 0.354,
+                                             "in_progress": 0.259,
+                                             "paused": 0.298,
+                                             "failed": 0.089}},
+            }}
+        v = OllayaVerifier(transport=answers)
+        r = v.verify("open calculator and compute", frame=frame)
+        self.assertFalse(r.verified)
+        self.assertIn("completed-state probability", r.reason)
+
+    def test_noul_threshold_with_healthy_completed_prob_accepts(self):
+        frame = SyntheticFrameSource(640, 400).grab(1)
+        def answers(payload):
+            return {"answers": {
+                "completed": {"type": "noul", "noul": 0.68},
+                "status": {"type": "choice", "choice": "completed",
+                           "confidence": 0.40,
+                           "probabilities": {"completed": 0.548,
+                                             "in_progress": 0.078,
+                                             "paused": 0.187,
+                                             "failed": 0.187}},
+            }}
+        v = OllayaVerifier(transport=answers)
+        self.assertTrue(v.verify("task", frame=frame).verified)
+
     def test_image_downscaled_to_max_width(self):
         import io
         from PIL import Image
