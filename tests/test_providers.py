@@ -1193,7 +1193,7 @@ class TestPlannedHybridProvider(unittest.TestCase):
         self.assertEqual(acts[0].kind, "open_app")
         self.assertEqual(acts[0].args["app"], "LibreOffice Impress")
         keys = [a.args["keys"] for a in acts if a.kind == "key"]
-        self.assertIn(["Escape"], keys)
+        self.assertNotIn(["Escape"], keys)
         self.assertIn(["ctrl", "shift", "s"], keys)
         self.assertIn(["alt", "n"], keys)
         self.assertIn(["ctrl", "a"], keys)
@@ -1208,6 +1208,8 @@ class TestPlannedHybridProvider(unittest.TestCase):
                          (960, 300))
         self.assertIsNone(_fast_libreoffice_impress_actions(
             "Open LibreOffice Impress and type 'hello'"))
+        self.assertLessEqual(
+            sum(a.args["seconds"] for a in acts if a.kind == "wait"), 7.0)
         self.assertIsNone(_fast_libreoffice_impress_actions(
             "Open LibreOffice Impress, type 'hello', save it as /tmp/x.odt"))
 
@@ -1238,6 +1240,8 @@ class TestPlannedHybridProvider(unittest.TestCase):
                          (960, 540))
         self.assertIsNone(_fast_libreoffice_writer_actions(
             "Open LibreOffice Writer and type 'hello'"))
+        self.assertLessEqual(
+            sum(a.args["seconds"] for a in acts if a.kind == "wait"), 8.0)
         self.assertIsNone(_fast_libreoffice_writer_actions(
             "Open LibreOffice Writer, type 'hello', save it as /tmp/x.txt"))
 
@@ -1267,6 +1271,8 @@ class TestPlannedHybridProvider(unittest.TestCase):
             "real41-rename-source.txt"))
         self.assertIsNone(_fast_nemo_rename_actions(
             "Open Files (Nemo), go to /tmp/opencode/e2e"))
+        self.assertLessEqual(
+            sum(a.args["seconds"] for a in acts if a.kind == "wait"), 6.5)
         self.assertIsNone(_fast_nemo_rename_actions(
             "Open Files (Nemo), rename /a/b to c.txt"))
 
@@ -1287,6 +1293,8 @@ class TestPlannedHybridProvider(unittest.TestCase):
         self.assertIn(["Return"], keys)
         typed = [a.args["text"] for a in acts if a.kind == "type"]
         self.assertEqual(typed, ["/tmp/opencode/e2e/real42.pdf"])
+        self.assertLessEqual(
+            sum(a.args["seconds"] for a in acts if a.kind == "wait"), 4.5)
         self.assertIsNone(_fast_evince_actions(
             "Open Files (Nemo), rename notes.txt to new.txt"))
 
