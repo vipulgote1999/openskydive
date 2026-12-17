@@ -7,6 +7,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 SCRIPT = ROOT / "scripts" / "hex_stt.py"
@@ -378,6 +379,41 @@ print(json.dumps({"version": 6, "status": "transcript", "text": "x"}))
             with patched_env(env2, ("HEX_BIN", "HEX_MODELS_DIR")):
                 os.environ["PATH"] = ""
                 self.assertFalse(hex_stt.is_available())
+
+    def test_repeated_discovery_checks_log_only_on_state_change(self):
+        from openskydive import hex_stt
+        with tempfile.TemporaryDirectory() as d:
+            tmp = Path(d)
+            fake = write_shim(tmp / "bin/hex", "pass\n")
+            models = tmp / "models"
+            models.mkdir()
+            model = models / hex_stt.DEFAULT_MODEL_FILE
+            model.write_bytes(b"gguf")
+            env = {"PATH": str(tmp / "bin"),
+                   "HEX_MODELS_DIR": str(models)}
+            log_state = object()
+            with patched_env(env, ("HEX_BIN", "XDG_DATA_HOME")), \
+                    mock.patch.object(hex_stt, "_logging_active",
+                                      return_value=True), \
+                    mock.patch.object(hex_stt._logging_utils,
+                                      "get_logging_state",
+                                      return_value=log_state), \
+                    mock.patch.object(hex_stt,
+                                      "_log_stt_event") as log:
+                for _ in range(20):
+                    self.assertEqual(hex_stt.find_hex(), str(fake))
+                    self.assertEqual(hex_stt.local_model_file(), model)
+                    self.assertTrue(hex_stt.is_available())
+                names = [call.args[0] for call in log.call_args_list]
+                self.assertEqual(names.count("hex_discovery"), 1)
+                self.assertEqual(names.count("model_discovery"), 1)
+                self.assertEqual(names.count("availability"), 1)
+                # A real state change is still recorded.
+                model.unlink()
+                self.assertFalse(hex_stt.is_available())
+                names = [call.args[0] for call in log.call_args_list]
+                self.assertEqual(names.count("availability"), 2)
+                self.assertEqual(names.count("model_discovery"), 2)
 
     def test_transcribe_pcm_writes_wav_deletes_temp_and_handles_failure(self):
         from openskydive import hex_stt
