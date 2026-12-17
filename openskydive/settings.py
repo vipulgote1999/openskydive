@@ -992,6 +992,23 @@ def resolve_api_key(settings: dict[str, Any], *, prefer_env: bool = False) -> st
     return resolve_api_key_with_source(settings, prefer_env=prefer_env)[0]
 
 
+def _dexter_managed(url: str) -> bool:
+    """True when ``url`` is the locally-managed Dexter server port.
+
+    The managed systemd service may be stopped (idle-unloaded) at provider
+    build time; resolve_provider("planned") starts it on demand. Treating
+    that endpoint as usable lets ``auto`` prefer Dexter grounding instead of
+    falling back to per-step LLM calls.
+    """
+    if not url:
+        return False
+    try:
+        from .providers import _dexter_lifecycle_for
+        return _dexter_lifecycle_for(url) is not None
+    except Exception:
+        return False
+
+
 def _dexter_reachable(url: str, timeout: float = 0.25) -> bool:
     if not url:
         return False
@@ -1204,8 +1221,10 @@ def build_provider(settings: dict[str, Any]):
                 chosen = preset
             elif key:
                 # Match resolve_provider("auto"): prefer planned+Dexter grounding
-                # when a Dexter endpoint is actually usable, else LLM-only.
-                if dexter_url and _dexter_reachable(dexter_url):
+                # when a Dexter endpoint is usable or locally managed (the
+                # managed service can be started on demand), else LLM-only.
+                if dexter_url and (_dexter_reachable(dexter_url)
+                                   or _dexter_managed(dexter_url)):
                     chosen = "planned"
                 else:
                     chosen = "openai-compatible"

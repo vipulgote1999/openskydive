@@ -281,6 +281,31 @@ class TestSettingsStore(unittest.TestCase):
         self.assertEqual(captured["dexter"], "ws://127.0.0.1:8765/ws")
         self.assertNotIn("tok-key", notice)
 
+    def test_build_provider_auto_prefers_planned_for_managed_dexter(self):
+        captured = {}
+
+        class FakeProvider:
+            name = "planned-hybrid"
+
+        def fake_resolve(kind):
+            captured["kind"] = kind
+            return FakeProvider(), "planned-hybrid provider (test)"
+
+        with isolated_env(self.path):
+            with mock.patch.object(settings_store, "resolve_api_key_with_source",
+                                   return_value=("tok-key-123456", "saved")):
+                with mock.patch.object(settings_store, "resolve_provider",
+                                       side_effect=fake_resolve):
+                    with mock.patch.object(settings_store, "_dexter_reachable",
+                                           return_value=False):
+                        with mock.patch.object(settings_store, "_dexter_managed",
+                                               return_value=True):
+                            _provider, notice = build_provider(
+                                dict(DEFAULT_SETTINGS,
+                                     dexter_url="ws://127.0.0.1:18765/ws"))
+        self.assertEqual(captured["kind"], "planned")
+        self.assertNotIn("tok-key", notice)
+
     def test_build_provider_clean_no_key_no_auth_is_mock(self):
         with isolated_env(self.path):
             with mock.patch.object(settings_store, "load_opencode_go_key",
