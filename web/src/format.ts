@@ -205,7 +205,7 @@ export function presentEvent(
       return {
         label: "Verifier error",
         detail: ev.text || "The verifier could not check the result.",
-        tone: "warn",
+        tone: "danger",
         glyph: "alert",
       };
     case "unverified":
@@ -435,7 +435,17 @@ export function cursorPhase(state: SessionState, turns: Turn[]): CursorPhaseInfo
   if (latest?.status === "error" || latest?.status === "blocked") {
     return { phase: "error", label: "Error", detail: "Something needs attention" };
   }
+  if (latest && verificationFailed(latest)) {
+    return {
+      phase: "error",
+      label: latest.verificationError ? "Verification failed" : "Not verified",
+      detail: latest.verificationReason || "Completion was not confirmed",
+    };
+  }
   if (latest?.status === "stopped") {
+    if (latest.stoppedBy === "takeover") {
+      return { phase: "paused", label: "Paused", detail: "Paused by you" };
+    }
     return { phase: "paused", label: "Paused", detail: "Stopped for you" };
   }
   if (latest?.status === "done") {
@@ -535,14 +545,30 @@ export function modelTone(kind: string): Tone | "muted" {
   }
 }
 
+export function verificationFailed(turn: Turn): boolean {
+  if (turn.verificationError) return true;
+  if (turn.stoppedBy === "unverified") return true;
+  if (turn.verified === false) return true;
+  return turn.events.some(
+    (e) => e.kind === "verify-error" || e.kind === "unverified",
+  );
+}
+
 export function turnStatusLabel(turn: Turn): string {
+  if (turn.status === "done" && verificationFailed(turn)) {
+    return turn.verificationError ? "Verification failed" : "Not verified";
+  }
   switch (turn.status) {
     case "running":
       return "Working";
     case "done":
       return "Complete";
     case "stopped":
-      return turn.stoppedBy === "takeover" ? "Paused by you" : "Stopped";
+      if (turn.stoppedBy === "takeover") return "Paused by you";
+      if (verificationFailed(turn)) {
+        return turn.verificationError ? "Verification failed" : "Not verified";
+      }
+      return "Stopped";
     case "error":
       return "Error";
     case "blocked":
