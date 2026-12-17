@@ -765,7 +765,9 @@ def _fast_editor_actions(text: str) -> list[Action] | None:
         Action("type", {"text": path}, "fast-path"),
         Action("wait", {"seconds": 0.4}, "fast-path"),
         Action("key", {"keys": ["Return"]}, "fast-path"),
-        Action("wait", {"seconds": 2.0}, "fast-path"),
+        Action("wait", {"seconds": 2.0,
+                        "until_file_exists": path,
+                        "until_file_min_bytes": 1}, "fast-path"),
     ]
 
 
@@ -845,7 +847,8 @@ def _fast_libreoffice_impress_actions(text: str) -> list[Action] | None:
         Action("type", {"text": content}, "fast-path"),
         Action("wait", {"seconds": 0.4}, "fast-path"),
         Action("key", {"keys": ["ctrl", "shift", "s"]}, "fast-path"),
-        Action("wait", {"seconds": 1.5}, "fast-path"),
+        Action("wait", {"seconds": 1.5,
+                        "until_window_title": "Save"}, "fast-path"),
         Action("key", {"keys": ["alt", "n"]}, "fast-path"),
         Action("wait", {"seconds": 0.4}, "fast-path"),
         Action("key", {"keys": ["ctrl", "a"]}, "fast-path"),
@@ -853,7 +856,9 @@ def _fast_libreoffice_impress_actions(text: str) -> list[Action] | None:
         Action("type", {"text": path}, "fast-path"),
         Action("wait", {"seconds": 0.4}, "fast-path"),
         Action("key", {"keys": ["Return"]}, "fast-path"),
-        Action("wait", {"seconds": 2.0}, "fast-path"),
+        Action("wait", {"seconds": 2.0,
+                        "until_file_exists": path,
+                        "until_file_min_bytes": 1}, "fast-path"),
     ]
 
 
@@ -901,7 +906,8 @@ def _fast_libreoffice_writer_actions(text: str) -> list[Action] | None:
         Action("type", {"text": content}, "fast-path"),
         Action("wait", {"seconds": 0.5}, "fast-path"),
         Action("key", {"keys": ["ctrl", "shift", "s"]}, "fast-path"),
-        Action("wait", {"seconds": 1.5}, "fast-path"),
+        Action("wait", {"seconds": 1.5,
+                        "until_window_title": "Save"}, "fast-path"),
         Action("key", {"keys": ["alt", "n"]}, "fast-path"),
         Action("wait", {"seconds": 0.4}, "fast-path"),
         Action("key", {"keys": ["ctrl", "a"]}, "fast-path"),
@@ -909,7 +915,9 @@ def _fast_libreoffice_writer_actions(text: str) -> list[Action] | None:
         Action("type", {"text": path}, "fast-path"),
         Action("wait", {"seconds": 0.4}, "fast-path"),
         Action("key", {"keys": ["Return"]}, "fast-path"),
-        Action("wait", {"seconds": 2.0}, "fast-path"),
+        Action("wait", {"seconds": 2.0,
+                        "until_file_exists": path,
+                        "until_file_min_bytes": 1}, "fast-path"),
     ]
 
 
@@ -1116,7 +1124,9 @@ def _fast_evince_actions(text: str) -> list[Action] | None:
         Action("type", {"text": path}, "fast-path"),
         Action("wait", {"seconds": 0.3}, "fast-path"),
         Action("key", {"keys": ["Return"]}, "fast-path"),
-        Action("wait", {"seconds": 1.5}, "fast-path"),
+        Action("wait", {"seconds": 1.5,
+                        "until_window_title": os.path.basename(path)},
+               "fast-path"),
     ]
 
 
@@ -1149,6 +1159,11 @@ def _fast_nemo_rename_actions(text: str, *, width: int = 1920,
     if not d:
         return None
     directory = d.group(1).rstrip("/") or "/"
+    target_path = os.path.join(directory, new_name)
+    directory_label = os.path.basename(directory.rstrip("/")) or ""
+    nav_wait = {"seconds": 1.0}
+    if directory_label:
+        nav_wait["until_window_title"] = directory_label
     row_x = max(50, int(width * 0.20))
     row_y = max(80, int(height * 0.222))
     return [
@@ -1159,7 +1174,7 @@ def _fast_nemo_rename_actions(text: str, *, width: int = 1920,
         Action("type", {"text": directory}, "fast-path"),
         Action("wait", {"seconds": 0.2}, "fast-path"),
         Action("key", {"keys": ["Return"]}, "fast-path"),
-        Action("wait", {"seconds": 1.0}, "fast-path"),
+        Action("wait", nav_wait, "fast-path"),
         Action("key", {"keys": ["ctrl", "f"]}, "fast-path"),
         Action("wait", {"seconds": 0.25}, "fast-path"),
         Action("type", {"text": old_name}, "fast-path"),
@@ -1176,7 +1191,8 @@ def _fast_nemo_rename_actions(text: str, *, width: int = 1920,
         Action("type", {"text": new_name}, "fast-path"),
         Action("wait", {"seconds": 0.2}, "fast-path"),
         Action("key", {"keys": ["Return"]}, "fast-path"),
-        Action("wait", {"seconds": 1.2}, "fast-path"),
+        Action("wait", {"seconds": 1.2,
+                        "until_file_exists": target_path}, "fast-path"),
     ]
 
 
@@ -1543,6 +1559,13 @@ _SYSTEM = (
     "open_url {url}; open_app {app}; activate_window {title}; "
     "annotate {x,y,radius,label}; "
     "overlay_text {text, x?, y?, font_size?, timeout?}; speak {text}. "
+    "Use wait sparingly: a short wait (about 0.5-1s) is only for dialogs or "
+    "page loads after an action; skip it when the next frame already shows "
+    "the result, and never use long fixed sleeps (3-5s) instead of inspecting "
+    "the newest frame. When a concrete target is known, wait also accepts "
+    "readiness conditions (seconds is then the max fallback): "
+    "until_window_title, until_window_gone, until_file_exists "
+    "(optional until_file_min_bytes), until_file_gone. "
     "Use overlay_text to write concise step guidance on screen in a floating "
     "white card over any app (e.g. \"1. Click the Quick Selection tool in the "
     "left toolbar.\"); include x,y near the target or omit for top-center, "
@@ -1568,7 +1591,7 @@ _SYSTEM = (
     "inspect the player first: if a pause icon or advancing timestamp/progress "
     "is visible, do not toggle. Only if a large play-button overlay and a "
     "stopped timestamp show it is paused, click that play button once (or "
-    "press k once), wait 2 seconds, and re-check. Prefer opening a specific "
+    "press k once), wait briefly (about 1 second), and re-check. Prefer opening a specific "
     "video with https://www.youtube.com/watch?v=<id>&autoplay=1. Only report "
     "done when the player shows it playing. "
     "When the user message includes prior verifier feedback, trust the "
@@ -1604,13 +1627,14 @@ _SYSTEM = (
     "For Calculator tasks, type the arithmetic expression with the "
     "keyboard and press Return instead of clicking calculator buttons "
     "(button coordinates are error-prone). "
-    "For text-editor file tasks (xed/gedit): open/focus the editor, wait 2, "
+    "For text-editor file tasks (xed/gedit): open/focus the editor, wait "
+    "briefly for its window, "
     "click the empty document area (target empty document body) and type the "
     "content, then press ctrl+shift+s (Save As; live-tested in xed, plain "
-    "ctrl+s is unreliable for unsaved docs), wait 2, click the Name field in the Save As "
+    "ctrl+s is unreliable for unsaved docs), wait briefly for the Save As dialog, click the Name field in the Save As "
     "dialog (press alt+n to focus Name, or click target Name field), press ctrl+a, "
     "type the full absolute path, click the Save button (target Save button) "
-    "or press Return, wait 2. Do "
+    "or press Return, wait briefly for the saved file. Do "
     "not press ctrl+s again while the Save As dialog is open; interact with "
     "the dialog. "
     "For Excalidraw/whiteboard drawing tasks: use tool keyboard shortcuts "
@@ -1658,6 +1682,12 @@ _PLAN_SYSTEM = (
     "wait {seconds}; open_url {url}; open_app {app}; "
     "activate_window {title}; annotate {x,y,radius,label}; "
     "overlay_text {text, x?, y?, font_size?, timeout?}; speak {text}. "
+    "Use wait sparingly: short waits (about 0.5-1s) only for dialogs or "
+    "page loads; skip waits when the next frame/action already suffices and "
+    "avoid long fixed sleeps (3-5s). wait also accepts optional readiness "
+    "conditions where seconds is the max fallback: until_window_title, "
+    "until_window_gone, until_file_exists (optional until_file_min_bytes), "
+    "until_file_gone. "
     "Use overlay_text to write concise step guidance on screen in a floating "
     "white card over any app (include x,y near the target or omit for "
     "top-center; font_size 10-48 to resize text); use annotate to point at a "
@@ -1679,7 +1709,7 @@ _PLAN_SYSTEM = (
     "is specified, enter the corrected recipient in To and confirm it becomes "
     "a recipient chip; if a subject is specified, fill Subject (target Subject "
     "field); click the empty body above any signature (target empty message body "
-    "above signature) and type the requested body; wait 1. Do not invent a "
+    "above signature) and type the requested body; wait briefly. Do not invent a "
     "Subject requirement when the user only asked to draft a recipient and "
     "message. Verify in the next frame that each requested field contains the "
     "intended value; correct empty or misplaced fields instead of stopping. "
@@ -1712,14 +1742,15 @@ _PLAN_SYSTEM = (
     "press Space. On Linux use ctrl+... shortcuts (not cmd); avoid "
     "clicking menu bars when a keyboard accelerator exists, and avoid "
     "system-wide destructive shortcuts. "
-    "For text-editor file tasks (xed/gedit): open/focus the editor, wait 2, "
+    "For text-editor file tasks (xed/gedit): open/focus the editor, wait "
+    "briefly for its window, "
     "click the empty document area (target empty document body) and type the "
     "content, then press ctrl+shift+s (Save As; live-tested in xed, plain "
-    "ctrl+s is unreliable for unsaved docs), wait 2, click the Name field in "
+    "ctrl+s is unreliable for unsaved docs), wait briefly for the Save As dialog, click the Name field in "
     "the Save As dialog (press alt+n to focus Name, or click target Name "
     "field), press ctrl+a, type the full "
     "absolute path, click the Save button (target Save button) or press "
-    "Return, wait 2. Do not press ctrl+s again while the Save As dialog is "
+    "Return, wait briefly for the saved file. Do not press ctrl+s again while the Save As dialog is "
     "open; interact with the dialog. "
     "For Excalidraw/whiteboard drawing tasks: use tool keyboard shortcuts "
     "rather than guessing toolbar icon coordinates (r = rectangle, "
