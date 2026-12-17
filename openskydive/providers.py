@@ -718,17 +718,20 @@ def _fast_editor_actions(text: str) -> list[Action] | None:
     app = "gedit" if re.search(r"\bgedit\b", low) else "xed"
     return [
         Action("open_app", {"app": app}, "fast-path"),
-        Action("wait", {"seconds": 2}, "fast-path"),
+        Action("wait", {"seconds": 4}, "fast-path"),
         Action("key", {"keys": ["ctrl", "n"]}, "fast-path"),
-        Action("wait", {"seconds": 1}, "fast-path"),
-        Action("type", {"text": content}, "fast-path"),
-        Action("key", {"keys": ["ctrl", "shift", "s"]}, "fast-path"),
         Action("wait", {"seconds": 2}, "fast-path"),
+        Action("type", {"text": content}, "fast-path"),
+        Action("wait", {"seconds": 1}, "fast-path"),
+        Action("key", {"keys": ["ctrl", "shift", "s"]}, "fast-path"),
+        Action("wait", {"seconds": 3}, "fast-path"),
         Action("key", {"keys": ["alt", "n"]}, "fast-path"),
+        Action("wait", {"seconds": 1}, "fast-path"),
         Action("key", {"keys": ["ctrl", "a"]}, "fast-path"),
         Action("type", {"text": path}, "fast-path"),
+        Action("wait", {"seconds": 1}, "fast-path"),
         Action("key", {"keys": ["Return"]}, "fast-path"),
-        Action("wait", {"seconds": 2}, "fast-path"),
+        Action("wait", {"seconds": 3}, "fast-path"),
     ]
 
 
