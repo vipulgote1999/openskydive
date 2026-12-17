@@ -3578,7 +3578,7 @@ class TestFastBrowserActions(unittest.TestCase):
     def test_malformed_only_reply_is_retried_once_then_used(self):
         from openskydive.providers import OpenAICompatibleProvider
         replies = [
-            '{"actions":[{"click":{"x":3,"y":4}}]}',
+            '{"actions":[{"bogus":{"x":3}}]}',
             '{"actions":[{"kind":"click","x":10,"y":20}]}',
         ]
 
@@ -3598,7 +3598,7 @@ class TestFastBrowserActions(unittest.TestCase):
         def transport(payload):
             calls.append(payload)
             return {"choices": [{"message": {"content":
-                    '{"actions":[{"click":{"x":3,"y":4}}]}'}}]}
+                    '{"actions":[{"bogus":{"x":3}}]}'}}]}
 
         p = OpenAICompatibleProvider("k", transport=transport)
         with self.assertRaises(ProviderError):
@@ -3610,7 +3610,7 @@ class TestFastBrowserActions(unittest.TestCase):
 
         def transport(payload):
             return {"choices": [{"message": {"content":
-                    '{"actions":[{"click":{"x":3,"y":4}}]}'}}]}
+                    '{"actions":[{"bogus":{"x":3}}]}'}}]}
 
         p = OpenAICompatibleProvider("k", transport=transport)
         with self.assertRaises(ProviderError):

@@ -291,8 +291,32 @@ class Action:
         elif self.kind == "key":
             keys = self.args.get("keys", None)
             key_field = self.args.get("key", None)
+            if "keys" not in self.args and isinstance(key_field, str) \
+                    and "+" in key_field:
+                _parts = [p.strip() for p in key_field.split("+") if p.strip()]
+                if len(_parts) > 1:
+                    self.args["keys"] = _parts
+                    keys = _parts
+                    key_field = None
             if "keys" in self.args:
                 if isinstance(keys, (list, tuple)):
+                    # Models sometimes emit one chord string per item
+                    # (keys=["ctrl+l"]); split it into real key names so
+                    # the action is valid and executed as intended.
+                    _expanded = []
+                    _changed = False
+                    for _item in keys:
+                        if isinstance(_item, str) and "+" in _item:
+                            _parts = [p.strip() for p in _item.split("+")
+                                      if p.strip()]
+                            if len(_parts) > 1:
+                                _expanded.extend(_parts)
+                                _changed = True
+                                continue
+                        _expanded.append(_item)
+                    if _changed:
+                        self.args["keys"] = _expanded
+                        keys = _expanded
                     if len(keys) == 0 and not key_field:
                         raise ValueError("key chord must be non-empty")
                     for item in keys:
@@ -335,6 +359,18 @@ class Action:
 
     @classmethod
     def from_dict(cls, data: dict, source: str = "") -> "Action":
+        if isinstance(data, dict) and "kind" not in data and len(data) == 1:
+            only_kind, only_args = next(iter(data.items()))
+            # Accept the common single-key model variant
+            # {"click": {"x": 1, "y": 2}} / {"key": {"keys": ["ctrl", "l"]}}
+            # as {"kind": "click", ...} when the kind is known and value is
+            # an object. Unknown keys still fail validation below.
+            if (isinstance(only_kind, str) and only_kind in KINDS
+                    and isinstance(only_args, (dict, list, tuple))):
+                merged = (dict(only_args) if isinstance(only_args, dict)
+                          else {"keys": list(only_args)})
+                return cls.from_dict({"kind": only_kind, **merged},
+                                     source=source)
         if not isinstance(data, dict) or "kind" not in data:
             exc = ValueError(
                 f"action must be an object with 'kind', got {data!r}")

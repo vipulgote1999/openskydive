@@ -353,6 +353,20 @@ class TestActionValidation(unittest.TestCase):
         Action("key", {"keys": {"inner": ["alt", "Delete"]}})
         Action("key", {"modifiers": ["alt"], "key": "Delete"})
 
+    def test_key_chord_strings_split_and_single_key_dict_actions(self):
+        a = Action("key", {"keys": ["ctrl+l"]})
+        self.assertEqual(a.args["keys"], ["ctrl", "l"])
+        b = Action("key", {"keys": ["Ctrl + Shift + T"]})
+        self.assertEqual(b.args["keys"], ["Ctrl", "Shift", "T"])
+        c = Action("key", {"key": "ctrl+s"})
+        self.assertEqual(c.args["keys"], ["ctrl", "s"])
+        d = Action.from_dict({"click": {"x": 10, "y": 20}})
+        self.assertEqual((d.kind, d.args["x"], d.args["y"]), ("click", 10, 20))
+        e = Action.from_dict({"wait": {"seconds": 2}})
+        self.assertEqual((e.kind, e.args["seconds"]), ("wait", 2))
+        with self.assertRaises(ValueError):
+            Action.from_dict({"not_a_kind": {"x": 1}})
+
     def test_scroll_amount_clamped_and_validated(self):
         self.assertEqual(Action("scroll", {"direction": "down", "amount": 2}).args["amount"], 2)
         self.assertEqual(Action("scroll", {"direction": "down", "amount": -5}).args["amount"], 0)
