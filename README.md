@@ -70,8 +70,9 @@ HTTP/SSE server in `openskydive/webui.py` on `127.0.0.1` and opened in a
 Chromium/Chrome app window (`--app=`). It shows the live
 conversation/action timeline, a state-reactive Presence Orb, a
 Drive/Dry-run/Guide mode switch, an approval card for risky actions,
-cursor speed control, and a voice/listening strip. `--gui-backend tk`
-keeps the legacy Tk panel. See [`web/README.md`](web/README.md) for
+cursor speed control, and a voice/listening strip. The web Flight Deck is
+the only control UI; the legacy Tk panel and xed side-panel integration
+have been removed. See [`web/README.md`](web/README.md) for
 frontend development and building; no Node or npm is needed at runtime.
 
 ### On-screen annotation overlay
@@ -272,9 +273,6 @@ python3 -m openskydive
 # GUI control window — web Flight Deck by default (served locally, opened
 # in a Chromium/Chrome app window; needs a Chrome/Chromium browser + display):
 python3 -m openskydive --gui
-
-# Legacy Tk control panel (instruction entry, Run/Stop, cursor speed; needs tkinter + DISPLAY):
-python3 -m openskydive --gui --gui-backend tk
 
 # Control modes: drive (default), dry-run (preview only, no desktop input), guide (annotate/speak only)
 python3 -m openskydive --mode dry-run --instruction "scroll down 2"
