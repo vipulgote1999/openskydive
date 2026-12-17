@@ -108,8 +108,19 @@ export function SettingsScreen({ state, onClose, onApplied }: Props) {
     setReasoningEffort(data.reasoning_effort || "none");
     setStream(data.stream !== false);
     setDexterUrl(data.dexter_url || DEFAULT_DEXTER_URL);
-    setVerifier(data.verifier || "off");
-    setVerifierModel(data.verifier_model || "");
+    const rawVerifier = String(data.verifier || "off").trim();
+    const lowerVerifier = rawVerifier.toLowerCase();
+    let baseVerifier = rawVerifier;
+    let modelFromSpec = "";
+    if (lowerVerifier.startsWith("ollaya:")) {
+      baseVerifier = "ollaya";
+      modelFromSpec = rawVerifier.slice("ollaya:".length).trim();
+    } else if (lowerVerifier.startsWith("openai-compatible:")) {
+      baseVerifier = "openai-compatible";
+      modelFromSpec = rawVerifier.slice("openai-compatible:".length).trim();
+    }
+    setVerifier(baseVerifier || "off");
+    setVerifierModel(data.verifier_model || modelFromSpec || "");
     setDecider(data.decider || "off");
     setDeciderModel(data.decider_model || "");
     setStt(data.stt || "auto");
@@ -295,7 +306,9 @@ export function SettingsScreen({ state, onClose, onApplied }: Props) {
         stream,
         dexter_url: dexterUrl.trim(),
         verifier,
-        verifier_model: verifier === "openai-compatible" ? verifierModel.trim() : "",
+        verifier_model: verifier === "openai-compatible" || verifier === "ollaya"
+          ? verifierModel.trim()
+          : "",
         decider,
         decider_model: decider === "openai-compatible" || decider === "ollaya"
           ? deciderModel.trim()
@@ -612,16 +625,25 @@ export function SettingsScreen({ state, onClose, onApplied }: Props) {
                   </select>
                   <small>Current: {state.verifier}</small>
                 </label>
-                {verifier === "openai-compatible" && (
+                {(verifier === "openai-compatible" || verifier === "ollaya") && (
                   <label className="settingsField">
-                    <span>Verifier model (optional)</span>
+                    <span>{verifier === "ollaya" ? "Ollaya model" : "Verifier model (optional)"}</span>
                     <input
                       type="text"
                       value={verifierModel}
                       onChange={(e) => setVerifierModel(e.target.value)}
-                      placeholder={`Default: ${model || DEFAULT_MODEL}`}
+                      list={verifier === "ollaya" ? `${baseId}-ollaya-verifier-models` : undefined}
+                      placeholder={verifier === "ollaya" ? "d1:3b-vision" : `Default: ${model || DEFAULT_MODEL}`}
                       spellCheck={false}
                     />
+                    {verifier === "ollaya" && (
+                      <>
+                        <datalist id={`${baseId}-ollaya-verifier-models`}>
+                          <option value="d1:3b-vision">d1:3b-vision (local, fast)</option>
+                        </datalist>
+                        <small>Local Ollaya vision model; rejected verdicts escalate to the planner model.</small>
+                      </>
+                    )}
                   </label>
                 )}
               </div>
