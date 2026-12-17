@@ -991,6 +991,66 @@ def _fast_evince_actions(text: str) -> list[Action] | None:
     ]
 
 
+def _fast_nemo_rename_actions(text: str, *, width: int = 1920,
+                               height: int = 1080) -> list[Action] | None:
+    """Deterministic Files (Nemo) rename via search results + F2.
+
+    Real45: LLM coordinate clicks missed the file in a full folder grid.
+    Flow: launch Nemo, Ctrl+L directory, Ctrl+F old basename, Return to run
+    search, click the single result row near the top of the search list,
+    F2, replace the name with the new basename (Ctrl+A), Return.
+    """
+    raw = str(text or "")
+    low = raw.lower()
+    if not ("nemo" in low or "files (" in low or "files app" in low):
+        return None
+    if not re.search(r"\brename\b", low):
+        return None
+    m = re.search(
+        r"(?:rename|renaming)\s+[\"'`]?([^\s\"'`,]+?)[\"'`]?\s+"
+        r"(?:to|as|into)\s+[\"'`]?([^\s\"'`,]+?)[\"'`]?"
+        r"(?=\s*(?:,|\band\b|$))", raw, re.I)
+    if not m:
+        return None
+    old_name, new_name = m.group(1), m.group(2)
+    if "/" in old_name or "/" in new_name:
+        return None
+    d = re.search(r"(?<![\w/])(/(?:[\w.\-]+/)*[\w.\-]+)/?(?=\s|,|\.|$)",
+                  raw)
+    if not d:
+        return None
+    directory = d.group(1).rstrip("/") or "/"
+    row_x = max(50, int(width * 0.20))
+    row_y = max(80, int(height * 0.222))
+    return [
+        Action("open_app", {"app": "Files"}, "fast-path"),
+        Action("wait", {"seconds": 1.5}, "fast-path"),
+        Action("key", {"keys": ["ctrl", "l"]}, "fast-path"),
+        Action("wait", {"seconds": 0.5}, "fast-path"),
+        Action("type", {"text": directory}, "fast-path"),
+        Action("wait", {"seconds": 0.3}, "fast-path"),
+        Action("key", {"keys": ["Return"]}, "fast-path"),
+        Action("wait", {"seconds": 1.5}, "fast-path"),
+        Action("key", {"keys": ["ctrl", "f"]}, "fast-path"),
+        Action("wait", {"seconds": 0.4}, "fast-path"),
+        Action("type", {"text": old_name}, "fast-path"),
+        Action("wait", {"seconds": 0.3}, "fast-path"),
+        Action("key", {"keys": ["Return"]}, "fast-path"),
+        Action("wait", {"seconds": 2.0}, "fast-path"),
+        Action("click", {"x": row_x, "y": row_y,
+                         "target": f"{old_name} search result"}, "fast-path"),
+        Action("wait", {"seconds": 0.5}, "fast-path"),
+        Action("key", {"keys": ["F2"]}, "fast-path"),
+        Action("wait", {"seconds": 0.6}, "fast-path"),
+        Action("key", {"keys": ["ctrl", "a"]}, "fast-path"),
+        Action("wait", {"seconds": 0.2}, "fast-path"),
+        Action("type", {"text": new_name}, "fast-path"),
+        Action("wait", {"seconds": 0.3}, "fast-path"),
+        Action("key", {"keys": ["Return"]}, "fast-path"),
+        Action("wait", {"seconds": 1.5}, "fast-path"),
+    ]
+
+
 def _fast_browser_actions(text: str, *, video_lookup=None,
                           width: int = 1920,
                           height: int = 1080) -> list[Action] | None:
@@ -1019,6 +1079,10 @@ def _fast_browser_actions(text: str, *, video_lookup=None,
     evince = _fast_evince_actions(text)
     if evince is not None:
         return evince
+    nemo_rename = _fast_nemo_rename_actions(
+        text, width=width, height=height)
+    if nemo_rename is not None:
+        return nemo_rename
     # A simple "open <url>" can skip the planner, but mixed instructions
     # ("open <url>, click Compose, draft a mail") need the full planner —
     # returning only open_url would discard the remaining steps.
