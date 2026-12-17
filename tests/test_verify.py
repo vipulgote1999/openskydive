@@ -195,6 +195,56 @@ class TestEscalatingVerifier(unittest.TestCase):
         self.assertEqual(calls["fallback"], 0)
         self.assertEqual(r.backend, "ollaya:m")
 
+    def test_explicit_cell_forces_llm_recheck_even_if_primary_approves(self):
+        from openskydive.verify import EscalatingVerifier, VerificationResult
+        calls = {"fallback": 0}
+
+        class Primary:
+            name = "ollaya"
+            backend = "ollaya:m"
+            def verify(self, *a, **k):
+                return VerificationResult(verified=True, reason="looks done",
+                                          confidence=0.94, backend="ollaya:m")
+
+        class Fallback:
+            name = "openai-compatible"
+            backend = "openai-compatible:x"
+            def verify(self, *a, **k):
+                calls["fallback"] += 1
+                return VerificationResult(verified=False,
+                                          reason="579 is in C12, not A1",
+                                          confidence=0.95,
+                                          backend="openai-compatible:x")
+
+        v = EscalatingVerifier(Primary(), Fallback())
+        r = v.verify("Open LibreOffice Calc and compute 123+456 in cell A1")
+        self.assertFalse(r.verified)
+        self.assertEqual(calls["fallback"], 1)
+        self.assertIn("C12", r.reason)
+        r2 = v.verify("Open Calculator and compute 123+456")
+        self.assertTrue(r2.verified)
+        self.assertEqual(calls["fallback"], 1)
+
+    def test_explicit_cell_strict_recheck_error_fails_closed(self):
+        from openskydive.verify import EscalatingVerifier, VerificationResult
+
+        class Primary:
+            name = "ollaya"
+            backend = "ollaya:m"
+            def verify(self, *a, **k):
+                return VerificationResult(verified=True, reason="ok",
+                                          confidence=0.94, backend="ollaya:m")
+
+        class BrokenFallback:
+            name = "openai-compatible"
+            backend = "openai-compatible:x"
+            def verify(self, *a, **k):
+                raise RuntimeError("llm down")
+
+        v = EscalatingVerifier(Primary(), BrokenFallback())
+        with self.assertRaises(RuntimeError):
+            v.verify("compute 123+456 in cell A1")
+
     def test_primary_rejection_escalates_and_accepts_fallback(self):
         from openskydive.verify import EscalatingVerifier, VerificationResult
         class Primary:
