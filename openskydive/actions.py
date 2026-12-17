@@ -62,7 +62,20 @@ MAX_TEXT_CHARS = 2000
 MAX_OPEN_CHARS = 200
 MAX_URL_CHARS = 2000
 MAX_WAIT_SECONDS = 10.0  # Freefall MAX_WAIT_MS = 10_000
+MAX_WAIT_TITLE_CHARS = 512
+MAX_WAIT_PATH_CHARS = 4096
 MAX_SCROLL_AMOUNT = 100
+
+# Optional declarative readiness conditions for a wait action.  They are
+# evaluated by the executor (visible window titles / filesystem paths only);
+# no caller-supplied predicate is ever executed.  ``seconds`` remains the
+# absolute upper bound and exact-sleep duration when no condition is given.
+_WAIT_WINDOW_CONDITION_KEYS = ("until_window_title", "until_window_gone")
+_WAIT_FILE_CONDITION_KEYS = ("until_file_exists", "until_file_gone")
+_WAIT_CONDITION_KEYS = (
+    "until_window_title", "until_window_gone",
+    "until_file_exists", "until_file_gone", "until_file_min_bytes",
+)
 
 # Supported key names (case-insensitive).  Kept broad enough for existing
 # aliases plus X11 keysym modifier spellings used by safety tests.
@@ -220,6 +233,12 @@ class Action:
     # move/click/...: x,y ints | type: text | key: keys | scroll: direction,amount
     # annotate: x,y,radius,label | open_app: app | delete_file/send_message: target/text
     # activate_window: title (substring matched case-insensitively by backends)
+    # wait: seconds (cap/exact sleep) plus optional readiness conditions:
+    #   until_window_title / until_window_gone: case-insensitive substring
+    #       present/absent among visible window titles
+    #   until_file_exists / until_file_gone: filesystem path exists/absent;
+    #       until_file_min_bytes (requires until_file_exists) additionally
+    #       requires size >= that many bytes
     args: dict = field(default_factory=dict)
     source: str = ""  # provider that produced it (provenance for logs)
 
@@ -329,6 +348,56 @@ class Action:
                     raise ValueError(
                         f"action seconds must be <= {MAX_WAIT_SECONDS:g}, "
                         f"got {secs!r}")
+            for key in _WAIT_WINDOW_CONDITION_KEYS:
+                if key in self.args:
+                    title = self.args.get(key)
+                    if not isinstance(title, str):
+                        raise TypeError(
+                            f"action {key} must be a str, got {title!r}")
+                    if not title.strip():
+                        raise ValueError(f"action {key} must be non-empty")
+                    if len(title) > MAX_WAIT_TITLE_CHARS:
+                        raise ValueError(
+                            f"action {key} too long "
+                            f"(max {MAX_WAIT_TITLE_CHARS} chars)")
+                    if _has_control_char(title):
+                        raise ValueError(
+                            f"action {key} contains control characters")
+            for key in _WAIT_FILE_CONDITION_KEYS:
+                if key in self.args:
+                    path = self.args.get(key)
+                    if not isinstance(path, str):
+                        raise TypeError(
+                            f"action {key} must be a str, got {path!r}")
+                    if not path.strip():
+                        raise ValueError(f"action {key} must be non-empty")
+                    if len(path) > MAX_WAIT_PATH_CHARS:
+                        raise ValueError(
+                            f"action {key} too long "
+                            f"(max {MAX_WAIT_PATH_CHARS} chars)")
+                    if "\x00" in path or _has_control_char(path):
+                        raise ValueError(
+                            f"action {key} contains control characters")
+            if "until_file_min_bytes" in self.args:
+                if "until_file_exists" not in self.args:
+                    raise ValueError(
+                        "action until_file_min_bytes requires "
+                        "until_file_exists")
+                min_bytes = self.args.get("until_file_min_bytes")
+                if isinstance(min_bytes, bool) or not isinstance(
+                        min_bytes, int):
+                    raise TypeError(
+                        "action until_file_min_bytes must be an int, "
+                        f"got {min_bytes!r}")
+                if min_bytes < 0:
+                    raise ValueError(
+                        "action until_file_min_bytes must be >= 0, "
+                        f"got {min_bytes!r}")
+            for key in self.args:
+                if (isinstance(key, str) and key.startswith("until_")
+                        and key not in _WAIT_CONDITION_KEYS):
+                    raise ValueError(
+                        f"unsupported wait condition: {key!r}")
         elif self.kind == "key":
             keys = self.args.get("keys", None)
             key_field = self.args.get("key", None)
