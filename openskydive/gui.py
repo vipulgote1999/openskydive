@@ -385,6 +385,22 @@ def _result_summary(result, *, demo_mock: bool = False) -> str:
             return (f"Demo/mock planner — not verified · "
                     f"{prefix} ({' · '.join(parts)})")
         return f"{prefix} ({' · '.join(parts)})"
+    events = getattr(result, "events", None) or []
+    has_verify_error = any(
+        (ev.get("kind") if isinstance(ev, dict) else getattr(ev, "kind", ""))
+        == "verify-error"
+        for ev in events
+    )
+    if stopped == "unverified" or verified is False or has_verify_error:
+        if not executed and not denied and not blocked:
+            err = _error_detail(result)
+            if err and err not in parts:
+                parts.append(err)
+        prefix = "Verification failed" if has_verify_error else "Not verified"
+        if demo_mock:
+            return (f"Demo/mock planner — not verified · "
+                    f"{prefix} ({' · '.join(parts)})")
+        return f"{prefix} ({' · '.join(parts)})"
     if demo_mock:
         return (f"Demo/mock planner — not verified · "
                 f"Simulated ({' · '.join(parts)})")
