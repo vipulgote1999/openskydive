@@ -74,7 +74,9 @@ class TestGlobalGrabDegradation(unittest.TestCase):
         masks = _grab_masks_for(_ANY_MODIFIER)
         self.assertEqual(masks, (0, 2, 16, 18))
         self.assertNotIn(_ANY_MODIFIER, masks)
-        self.assertEqual(_grab_masks_for(1 << 2), (1 << 2,))
+        # Explicit shortcuts also include CapsLock/NumLock lock-state
+        # variants so Ctrl+Space matches while NumLock or CapsLock is on.
+        self.assertEqual(_grab_masks_for(1 << 2), (4, 6, 20, 22))
         self.assertEqual(GlobalGrabWatcher(StubSession())._grab_masks,
                          (0, 2, 16, 18))
 
@@ -271,6 +273,7 @@ class TestListenWatcher(unittest.TestCase):
             on_press=m.on_press, on_release=m.on_release,
             grab_mode=GRAB_MODE_ASYNC, state_machine=m)
         self.assertEqual(w.grab_mode, GRAB_MODE_ASYNC)
+        self.assertEqual(w._grab_masks, (4, 6, 20, 22))
         w._on_press()
         self.assertTrue(s.listening_active)
         w._on_release()
@@ -384,6 +387,28 @@ class TestGlobalGrabStatusAndTags(unittest.TestCase):
         fake.grabs = state.grabs
         fake.closed = state.closed
         return fake
+
+    def test_listen_grab_covers_capslock_and_numlock_variants(self):
+        from unittest.mock import patch
+        import openskydive.globalkey as gk
+        fake = self._fake_x11()
+        saved = os.environ.get("DISPLAY")
+        os.environ["DISPLAY"] = ":99"
+        try:
+            with patch.object(gk.ctypes, "CDLL", return_value=fake), \
+                 patch.object(gk.GlobalGrabWatcher, "start", lambda self: None):
+                w = gk.GlobalGrabWatcher(
+                    ListenStubSession(), keysym=gk.LISTEN_KEYSYM,
+                    modifiers=gk.LISTEN_MODIFIERS)
+                self.assertEqual(w._grab_masks, (4, 6, 20, 22))
+                self.assertTrue(w.start_watching())
+                self.assertEqual(fake.grabs, [4, 6, 20, 22])
+                self.assertEqual(w._grabbed_masks, (4, 6, 20, 22))
+        finally:
+            if saved is None:
+                os.environ.pop("DISPLAY", None)
+            else:
+                os.environ["DISPLAY"] = saved
 
     def test_grab_failure_reported_when_all_masks_fail(self):
         from unittest.mock import patch
