@@ -696,6 +696,7 @@ def build_session(args):
         retain_frames=args.retain_frames,
         output_dir=Path(args.output_dir),
         takeover_pause_timeout=args.takeover_timeout,
+        takeover_auto_resume_s=getattr(args, "takeover_auto_resume", 10.0),
         max_seconds=args.max_seconds,
         provider_timeout_s=provider_timeout_s,
         usage_limit_s=getattr(args, "usage_limit_s", None),
@@ -1486,6 +1487,10 @@ def main(argv=None) -> int:
     p.add_argument("--output-dir", default="frames")
     p.add_argument("--takeover-timeout", type=float, default=None,
                    help="seconds to wait after user takeover before aborting (default: wait for resume)")
+    p.add_argument("--takeover-auto-resume", type=float, default=10.0,
+                   metavar="SECONDS",
+                   help="after user takeover, auto-resume once the pointer is "
+                        "idle for SECONDS (default 10; 0 disables)")
     p.add_argument("--max-seconds", type=float, default=None,
                    help="per-instruction wall-clock budget; stops with reason 'deadline'")
     p.add_argument("--idle-unload-s", type=float, default=None,
