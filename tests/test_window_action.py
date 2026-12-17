@@ -364,6 +364,12 @@ class TestActionValidation(unittest.TestCase):
         self.assertEqual((d.kind, d.args["x"], d.args["y"]), ("click", 10, 20))
         e = Action.from_dict({"wait": {"seconds": 2}})
         self.assertEqual((e.kind, e.args["seconds"]), ("wait", 2))
+        w = Action.from_dict({"wait": 3})
+        self.assertEqual((w.kind, w.args["seconds"]), ("wait", 3))
+        t = Action.from_dict({"type": "hello"})
+        self.assertEqual((t.kind, t.args["text"]), ("type", "hello"))
+        u = Action.from_dict({"open_url": "https://example.com"})
+        self.assertEqual(u.args["url"], "https://example.com")
         with self.assertRaises(ValueError):
             Action.from_dict({"not_a_kind": {"x": 1}})
 

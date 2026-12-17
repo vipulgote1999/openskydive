@@ -365,12 +365,44 @@ class Action:
             # {"click": {"x": 1, "y": 2}} / {"key": {"keys": ["ctrl", "l"]}}
             # as {"kind": "click", ...} when the kind is known and value is
             # an object. Unknown keys still fail validation below.
-            if (isinstance(only_kind, str) and only_kind in KINDS
-                    and isinstance(only_args, (dict, list, tuple))):
-                merged = (dict(only_args) if isinstance(only_args, dict)
-                          else {"keys": list(only_args)})
-                return cls.from_dict({"kind": only_kind, **merged},
-                                     source=source)
+            if isinstance(only_kind, str) and only_kind in KINDS:
+                if isinstance(only_args, dict):
+                    merged = dict(only_args)
+                elif isinstance(only_args, (list, tuple)):
+                    if (only_kind in ("move", "click", "double_click",
+                                      "right_click")
+                            and len(only_args) == 2
+                            and all(isinstance(v, (int, float))
+                                    and not isinstance(v, bool)
+                                    for v in only_args)):
+                        merged = {"x": only_args[0], "y": only_args[1]}
+                    else:
+                        merged = {"keys": list(only_args)}
+                elif isinstance(only_args, (str, int, float)) \
+                        and not isinstance(only_args, bool):
+                    if only_kind == "wait" and isinstance(only_args, (int, float)):
+                        merged = {"seconds": only_args}
+                    elif only_kind in ("type", "speak", "overlay_text"):
+                        merged = {"text": str(only_args)}
+                    elif only_kind == "open_url":
+                        merged = {"url": str(only_args)}
+                    elif only_kind == "open_app":
+                        merged = {"app": str(only_args)}
+                    elif only_kind == "activate_window":
+                        merged = {"title": str(only_args)}
+                    elif only_kind == "key":
+                        merged = {"keys": str(only_args).split("+")}
+                    elif only_kind == "scroll":
+                        merged = {"direction": str(only_args)}
+                    elif only_kind == "annotate":
+                        merged = {"label": str(only_args)}
+                    else:
+                        merged = None
+                else:
+                    merged = None
+                if merged is not None:
+                    return cls.from_dict({"kind": only_kind, **merged},
+                                         source=source)
         if not isinstance(data, dict) or "kind" not in data:
             exc = ValueError(
                 f"action must be an object with 'kind', got {data!r}")
