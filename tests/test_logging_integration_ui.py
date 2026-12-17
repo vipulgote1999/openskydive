@@ -739,7 +739,10 @@ class TestVoiceLogging(_UiLogCase):
                 transcribe=lambda seg: "open the editor",
                 backend_label=lambda: "fake-whisper",
                 model_name="fake-model"),
-            segment_s=0.01, source_factory=lambda: _FakeSource(),
+            segment_s=0.01,
+            source_factory=lambda: _FakeSource(
+                [_pcm_samples(400, 900)] * 4
+                + [_pcm_samples(400, 0)] * 22),
             busy=lambda: False, poll_s=0.01, log=logs.append)
         seg_bytes = max(2, int(gui_voice._RECORD_RATE
                                * gui_voice._BYTES_PER_SAMPLE * 0.01))
