@@ -28,7 +28,8 @@ from . import logging_utils as _logging_utils
 from .frames import BackendUnavailable
 from .stop import (
     ESC_WINDOW_S, EVENT_TAG, REASON, EscEscDetector, call_session_stop,
-    deliver_handle_key, is_agent_tagged, is_escape_key, record_stop,
+    consume_agent_escape_echo, deliver_handle_key, is_agent_tagged,
+    is_escape_key, record_stop,
 )
 
 _LOG_TEXT_LIMIT = 300
@@ -368,6 +369,14 @@ class GlobalGrabWatcher(threading.Thread):
                    tag=0) -> bool:
         """Feed one Escape to the session; agent-tagged events are ignored."""
         src = self.source if source is None else str(source)
+        if is_escape_key(key) and consume_agent_escape_echo():
+            _log_monitor(
+                "agent_escape_echo_ignored",
+                {"handler": "globalkey", "source": src,
+                 "key": str(key)[:80]},
+                level=logging.DEBUG,
+            )
+            return False
         if is_agent_tagged(tag):
             _log_monitor(
                 "agent_tag_ignored",

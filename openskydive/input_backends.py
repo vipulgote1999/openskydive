@@ -987,6 +987,13 @@ class X11InputBackend:
     def press_key(self, keys):
         self._ensure_focus()
         normalized = [_normalize_key(k) for k in keys]
+        n_escape = sum(1 for k in normalized if k == "Escape")
+        if n_escape:
+            try:
+                from .stop import note_agent_escape_presses
+                note_agent_escape_presses(n_escape)
+            except Exception:
+                pass
         try:
             _run(["xdotool", "key", "+".join(normalized)])
         except BaseException:

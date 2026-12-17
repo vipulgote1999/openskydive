@@ -496,5 +496,42 @@ class TestSessionKeyDelivery(unittest.TestCase):
         self.assertFalse(call_session_stop(object()))
 
 
+class TestAgentEscapeEchoSuppression(unittest.TestCase):
+    def setUp(self):
+        from openskydive import stop as _stop
+        self.stop = _stop
+        _stop.reset_agent_escape_echoes()
+
+    def tearDown(self):
+        self.stop.reset_agent_escape_echoes()
+
+    def test_agent_escape_presses_are_consumed_within_grace(self):
+        self.stop.note_agent_escape_presses(2, now=100.0, grace_s=0.5)
+        self.assertTrue(self.stop.consume_agent_escape_echo(now=100.1))
+        self.assertTrue(self.stop.consume_agent_escape_echo(now=100.2))
+        self.assertFalse(self.stop.consume_agent_escape_echo(now=100.3))
+        # A later user Escape is not swallowed.
+        self.stop.note_agent_escape_presses(1, now=100.0, grace_s=0.2)
+        self.assertFalse(self.stop.consume_agent_escape_echo(now=101.0))
+
+    def test_globalkey_ignores_agent_escape_echo_but_handles_user_escape(self):
+        from openskydive import globalkey as _gk
+        seen = []
+        class Session:
+            def handle_key(self, key):
+                seen.append(key)
+                return False
+        w = object.__new__(_gk.GlobalGrabWatcher)
+        w.source = "x11"
+        w.session = Session()
+        w._esc = EscEscDetector()
+        self.stop.note_agent_escape_presses(2, now=self.stop.time.monotonic())
+        self.assertFalse(w.handle_key("Escape"))
+        self.assertFalse(w.handle_key("Escape"))
+        self.assertEqual(seen, [])
+        self.assertFalse(w.handle_key("Escape"))
+        self.assertEqual(seen, ["Escape"])
+
+
 if __name__ == "__main__":
     unittest.main()

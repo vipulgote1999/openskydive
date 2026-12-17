@@ -27,6 +27,7 @@ import inspect
 import logging
 import math
 import queue
+import threading
 import time
 from dataclasses import dataclass, field
 from typing import Any, Callable, Iterable
@@ -93,6 +94,55 @@ def _warn(message: str) -> None:
 
 # Tag put on every input event the agent synthesises so monitors can tell
 # agent input from the human's (same value as Freefall's safety.rs).
+
+_AGENT_ESCAPE_LOCK = threading.Lock()
+_agent_escape_count = 0
+_agent_escape_until = 0.0
+AGENT_ESCAPE_ECHO_GRACE_S = 0.65
+
+
+def note_agent_escape_presses(count: int = 1, *, grace_s: float | None = None,
+                              now: float | None = None) -> None:
+    """Record Escape presses the agent is injecting via xdotool/XTEST.
+
+    XGrabKey on the root window sees XTEST-injected Escape as an ordinary
+    key press (there is no XSendEvent flag), so an agent pressing Escape
+    would trip the user's double-Escape kill switch or stop.  The input
+    backend notes its own presses just before injecting; the global
+    watcher consumes that many matching echoes within a short grace.
+    """
+    global _agent_escape_count, _agent_escape_until
+    n = max(0, int(count))
+    if n <= 0:
+        return
+    t = time.monotonic() if now is None else float(now)
+    grace = (AGENT_ESCAPE_ECHO_GRACE_S if grace_s is None
+             else max(0.0, float(grace_s)))
+    with _AGENT_ESCAPE_LOCK:
+        if t > _agent_escape_until:
+            _agent_escape_count = 0
+        _agent_escape_count += n
+        _agent_escape_until = max(_agent_escape_until, t + grace)
+
+
+def consume_agent_escape_echo(*, now: float | None = None) -> bool:
+    """True when an incoming Escape matches a pending agent-injected one."""
+    global _agent_escape_count
+    t = time.monotonic() if now is None else float(now)
+    with _AGENT_ESCAPE_LOCK:
+        if _agent_escape_count <= 0 or t > _agent_escape_until:
+            _agent_escape_count = 0
+            return False
+        _agent_escape_count -= 1
+        return True
+
+
+def reset_agent_escape_echoes() -> None:
+    global _agent_escape_count, _agent_escape_until
+    with _AGENT_ESCAPE_LOCK:
+        _agent_escape_count = 0
+        _agent_escape_until = 0.0
+
 EVENT_TAG = 0x05C7D1FE
 
 # Reason recorded when the double-Escape kill switch trips.
