@@ -475,6 +475,8 @@ class TestVerifierPromptCreationGuard(unittest.TestCase):
         from openskydive import verify
         self.assertIn("already exists on screen", verify._SYSTEM_PROMPT)
         self.assertIn("action history shows the agent created", verify._SYSTEM_PROMPT)
+        self.assertIn("saved filename/path", verify._SYSTEM_PROMPT)
+        self.assertIn("file-manager window", verify._SYSTEM_PROMPT)
 
 
 class TestCreationProvenanceGuard(unittest.TestCase):
