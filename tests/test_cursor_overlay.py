@@ -118,8 +118,8 @@ class TestFlightMath(unittest.TestCase):
         self.assertAlmostEqual(ease_in_out_cubic(1.0), 1.0)
 
     def test_duration_clamped(self):
-        self.assertEqual(flight_duration(0), 0.22)
-        self.assertEqual(flight_duration(1e9), 0.85)
+        self.assertEqual(flight_duration(0), 0.55)
+        self.assertEqual(flight_duration(1e9), 1.20)
 
 
 class TestStateMachine(unittest.TestCase):

@@ -130,7 +130,7 @@ ERROR_SHAKE_S = 0.6
 DONE_TIMEOUT_S = 1.8
 ERROR_TIMEOUT_S = 2.0
 WORKING_TIMEOUT_S = 4.0
-DEFAULT_FPS = 30
+DEFAULT_FPS = 60
 
 # Layout: a 96x96 base window holds the drop + listening/burst rings;
 # a message capsule expands the window to the right/bottom while the drop
@@ -284,8 +284,10 @@ def ease_in_out_cubic(u: float) -> float:
 
 def flight_duration(distance: float) -> float:
     d = max(0.0, float(distance))
-    # Freefall uses d/900 clamped [0.55, 1.2]; slightly snappier for X11.
-    return min(max(d / 1200.0, 0.22), 0.85)
+    # Freefall's calm, eye-trackable glide: d/900 clamped [0.55, 1.2]
+    # seconds.  Actions wait for this flight before firing the click so the
+    # OpenSkydive cursor visibly lands on target first.
+    return min(max(d / 900.0, 0.55), 1.20)
 
 
 def flight_plan(start: tuple[float, float], target: tuple[float, float],
@@ -1079,6 +1081,7 @@ class CursorStateMachine:
         self._working = False
         self._working_kind = ""
         self._working_label = ""
+        self._working_target: tuple[float, float] | None = None
         self._working_until = 0.0
         self._working_fallback = CursorState.IDLE
         self._click_time: float | None = None
@@ -1372,6 +1375,7 @@ class CursorStateMachine:
             if self._session_state in ("running", "thinking", "active")
             else CursorState.IDLE
         )
+        self._working_target = target
         if target is not None:
             tx, ty = float(target[0]), float(target[1])
             if not self._pointer_known:
@@ -1380,8 +1384,15 @@ class CursorStateMachine:
                 self._pointer = (tx, ty)
                 self._pointer_known = True
             start = self._pointer
-            self._flight = flight_plan(start, (tx, ty), now)
-            self._flight_started = now
+            if math.hypot(tx - start[0], ty - start[1]) <= 0.5:
+                # Already at the target (e.g. post-click executed event after
+                # the pre-action flight landed): keep position, no fake arc.
+                self._pointer = (tx, ty)
+                self._pointer_known = True
+                self._flight = None
+            else:
+                self._flight = flight_plan(start, (tx, ty), now)
+                self._flight_started = now
         else:
             self._flight = None
 
@@ -1541,6 +1552,8 @@ class CursorStateMachine:
                     self._pointer = (float(x), float(y))
                     self._pointer_known = True
             else:
+                if self._working_target is not None:
+                    target = self._working_target
                 progress = min(1.0, age / max(0.05, self.working_timeout))
             pulse = 0.0
             if self._click_time is not None:
@@ -1583,7 +1596,8 @@ class CursorStateMachine:
             msg = self._done_message
             duration = self.done_timeout
 
-        if state == CursorState.WORKING and self._flight is None:
+        if (state == CursorState.WORKING and self._flight is None
+                and self._working_target is None):
             target = None
         color = style["color"]
         return CursorFrame(
@@ -2425,6 +2439,36 @@ class TkCursorOverlay(CursorOverlay):
                     self._last_frame = frame
                     self._latest_frame = frame
                     hidden = self._hidden
+                # While OpenSkydive is driving (thinking/working) hide the
+                # OS pointer so the visible moving cursor is the OpenSkydive
+                # overlay cursor; restore the user's pointer position and
+                # visibility again when idle/done/paused.
+                want_hide = frame.state in (
+                    CursorState.THINKING, CursorState.WORKING)
+                if xfixes is not None and want_hide != cursor_hidden:
+                    try:
+                        if want_hide:
+                            saved_pointer = _real_pointer_xy()
+                            xfixes.XFixesHideCursor(dpy, root)
+                            cursor_hidden = True
+                        else:
+                            if saved_pointer is not None:
+                                cur = _real_pointer_xy()
+                                own = self.machine.pointer
+                                if (cur is not None and own is not None
+                                        and math.hypot(
+                                            cur[0] - float(own[0]),
+                                            cur[1] - float(own[1])) <= 4.0):
+                                    x11.XWarpPointer(
+                                        dpy, 0, root, 0, 0, 0, 0,
+                                        int(round(float(saved_pointer[0]))),
+                                        int(round(float(saved_pointer[1]))))
+                            xfixes.XFixesShowCursor(dpy, root)
+                            cursor_hidden = False
+                            saved_pointer = None
+                        x11.XFlush(dpy)
+                    except Exception:
+                        pass
                 try:
                     if hidden and shown:
                         root.withdraw()
@@ -2504,6 +2548,30 @@ class TkCursorOverlay(CursorOverlay):
 # ---------------------------------------------------------------------------
 # Pure-ctypes X11 renderer pushing Pillow RGBA bitmaps to X11
 # ---------------------------------------------------------------------------
+
+def _wait_for_machine_flight(machine: CursorStateMachine, *,
+                             stop_event=None, timeout: float = 2.5) -> float:
+    """Sleep until the state machine's current flight lands (bounded)."""
+    deadline = time.monotonic() + max(0.0, float(timeout))
+    t_start = time.monotonic()
+    while time.monotonic() < deadline:
+        if stop_event is not None:
+            try:
+                if stop_event.is_set():
+                    return time.monotonic() - t_start
+            except Exception:
+                pass
+        with machine._lock:
+            plan = machine._flight
+            if plan is None:
+                return time.monotonic() - t_start
+            end = machine._flight_started + float(plan.get("duration", 0.0))
+        rem = end - time.monotonic()
+        if rem <= 0.0:
+            return time.monotonic() - t_start
+        time.sleep(min(0.02, rem))
+    return time.monotonic() - t_start
+
 
 class SystemCursorOverlay(CursorOverlay):
     """System-wide X11 cursor overlay (Pillow RGBA -> X11 bitmap).
@@ -2644,11 +2712,19 @@ class SystemCursorOverlay(CursorOverlay):
         d["track_pointer"] = self.track_pointer
         return d
 
+    def wait_for_flight(self, *, stop_event=None, timeout: float = 2.5) -> float:
+        """Block until the own cursor's flight reaches its target."""
+        return _wait_for_machine_flight(
+            self.machine, stop_event=stop_event, timeout=timeout)
+
     # -- worker thread ------------------------------------------------
     def _run(self):
         import ctypes
         ct = ctypes
         x11 = xext = dpy = win = gc = None
+        xfixes = None
+        cursor_hidden = False
+        saved_pointer = None
         root = 0
         cmap = 0
         image_cache: dict[tuple, list] = {}
@@ -2666,6 +2742,15 @@ class SystemCursorOverlay(CursorOverlay):
                 raise RuntimeError("Pillow (PIL) required for cursor renderer")
             x11 = _load(("libX11.so.6", "libX11.so"))
             xext = _load(("libXext.so.6", "libXext.so"))
+            xfixes = None
+            try:
+                xfixes = _load(("libXfixes.so.3", "libXfixes.so", "libXfixes.so.4"))
+                xfixes.XFixesHideCursor.argtypes = [ct.c_void_p, ct.c_ulong]
+                xfixes.XFixesHideCursor.restype = None
+                xfixes.XFixesShowCursor.argtypes = [ct.c_void_p, ct.c_ulong]
+                xfixes.XFixesShowCursor.restype = None
+            except Exception:
+                xfixes = None
             vp, ul, ci = ct.c_void_p, ct.c_ulong, ct.c_int
 
             class XSetWindowAttributes(ct.Structure):
@@ -2756,6 +2841,9 @@ class SystemCursorOverlay(CursorOverlay):
                 vp, ul, ct.POINTER(ul), ct.POINTER(ul),
                 ct.POINTER(ci), ct.POINTER(ci),
                 ct.POINTER(ci), ct.POINTER(ci), ct.POINTER(ct.c_uint)]
+            x11.XWarpPointer.restype = ci
+            x11.XWarpPointer.argtypes = [
+                vp, ul, ul, ci, ci, ct.c_uint, ct.c_uint, ci, ci]
             x11.XInternAtom.restype = ul
             x11.XInternAtom.argtypes = [vp, ct.c_char_p, ci]
             x11.XGetSelectionOwner.restype = ul
@@ -2969,6 +3057,21 @@ class SystemCursorOverlay(CursorOverlay):
                     pass
                 pointer_queried = True
 
+            def _real_pointer_xy():
+                """Current root-window pointer coords (screen pixels)."""
+                try:
+                    rr, rc, rx, ry, wx, wy = (
+                        ul(), ul(), ci(), ci(), ci(), ci())
+                    maskq = ct.c_uint()
+                    if x11.XQueryPointer(
+                            dpy, root, ct.byref(rr), ct.byref(rc),
+                            ct.byref(rx), ct.byref(ry), ct.byref(wx),
+                            ct.byref(wy), ct.byref(maskq)):
+                        return (int(rx.value), int(ry.value))
+                except Exception:
+                    pass
+                return None
+
             def _geometry(frame: CursorFrame, layout: dict):
                 width, height = int(layout["width"]), int(layout["height"])
                 fx = max(0.0, min(float(sw - 1), float(frame.x)))
@@ -3107,6 +3210,12 @@ class SystemCursorOverlay(CursorOverlay):
                     except Exception:
                         pass
                 image_cache.clear()
+            except Exception:
+                pass
+            try:
+                if cursor_hidden and xfixes is not None and dpy and root:
+                    xfixes.XFixesShowCursor(dpy, root)
+                    x11.XFlush(dpy)
             except Exception:
                 pass
             try:

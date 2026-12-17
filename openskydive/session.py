@@ -470,6 +470,21 @@ class AgentSession:
                     return None
         return None
 
+    def _await_cursor_flight(self):
+        """Let the own cursor visibly land before executing a pointer action.
+
+        Real X11 overlays implement wait_for_flight; headless/test overlays
+        do not, so tests stay fast.  Bounded and interruptible by stop.
+        """
+        overlay = getattr(self, "cursor_overlay", None)
+        fn = getattr(overlay, "wait_for_flight", None) if overlay is not None else None
+        if not callable(fn):
+            return
+        try:
+            fn(stop_event=self._stop)
+        except Exception:
+            pass
+
     _CURSOR_TERMINAL_EVENTS = frozenset({
         "planner-done", "verify-error", "unverified", "action-failed",
         "blocked", "denied-risky", "guide-refused", "provider-error",
@@ -1740,6 +1755,7 @@ class AgentSession:
             self._event(result, "overlay", action.describe(), action)
         else:
             self._cursor_call_any(("on_action",), action)
+            self._await_cursor_flight()
             try:
                 self.executor.execute(action)
             except ActionPreempted:
@@ -2188,6 +2204,7 @@ class AgentSession:
                             self._event(result, "overlay", action.describe(), action)
                         else:
                             self._cursor_call_any(("on_action",), action)
+                            self._await_cursor_flight()
                             try:
                                 self.executor.execute(action)
                             except ActionPreempted:
