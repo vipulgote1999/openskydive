@@ -97,7 +97,12 @@ def _frame_content_digest(frame: Frame, *extra) -> bytes:
     frames that reuse seq/timestamp/dimensions but differ in content never
     collide.  Never retains a reference to the Frame object."""
     h = hashlib.blake2b(digest_size=16)
-    for tag, blob in ((b"pixels", frame.pixels), (b"encoded", frame.encoded)):
+    encoded = frame.encoded
+    # When a frame carries its encoded image, hash those bytes instead of
+    # re-hashing the multi-megabyte raw RGB buffer (same captured content).
+    blobs = ((b"encoded", encoded),) if encoded is not None else (
+        (b"pixels", frame.pixels),)
+    for tag, blob in blobs:
         if blob is None:
             h.update(b"-")
         else:
