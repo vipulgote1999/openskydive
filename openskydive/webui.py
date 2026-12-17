@@ -1099,6 +1099,15 @@ class WebUiController:
                                 turn["status"] = "done"
                             turn["stoppedBy"] = stopped
                             turn["demo"] = bool(is_mock)
+                            result_events = getattr(result, "events", None) or []
+                            turn["verified"] = getattr(result, "verified", None)
+                            reason = getattr(result, "verification_reason", None)
+                            turn["verificationReason"] = (
+                                str(reason) if reason else None)
+                            turn["verificationError"] = any(
+                                (ev.get("kind") if isinstance(ev, dict)
+                                 else getattr(ev, "kind", "")) == "verify-error"
+                                for ev in result_events)
                             turn["summary"] = _result_summary(
                                 result, demo_mock=bool(is_mock))
                             turn["executed"] = list(
