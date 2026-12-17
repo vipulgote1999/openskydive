@@ -1514,6 +1514,39 @@ def _emit_api_record(
         pass
 
 
+def _json_chars_estimate(value: Any, depth: int = 0) -> int:
+    """Cheap JSON-length estimate without serializing large string bodies."""
+    if depth > 12:
+        return 0
+    if value is None:
+        return 4
+    if isinstance(value, bool):
+        return 5 if value else 4
+    if isinstance(value, (int, float)):
+        return len(str(value))
+    if isinstance(value, str):
+        # Quotes plus escaped control/quote chars; base64/image URLs are
+        # effectively unescaped and dominate the payload size.
+        return len(value) + 2
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        return len(value) + 2
+    if isinstance(value, Mapping):
+        total = 2
+        for k, v in value.items():
+            total += _json_chars_estimate(str(k), depth + 1) + 1
+            total += _json_chars_estimate(v, depth + 1) + 1
+        return total
+    if isinstance(value, (list, tuple)):
+        total = 2
+        for item in value:
+            total += _json_chars_estimate(item, depth + 1) + 1
+        return total
+    try:
+        return len(json.dumps(value, ensure_ascii=False, default=str))
+    except Exception:
+        return len(_safe_repr(value))
+
+
 def _summarize_body(body: Any) -> dict[str, Any]:
     """Return content-free structural metadata for a request/response body."""
 
@@ -1550,18 +1583,7 @@ def _summarize_body(body: Any) -> dict[str, Any]:
                         elif content is None:
                             lengths.append(0)
                         else:
-                            try:
-                                lengths.append(
-                                    len(
-                                        json.dumps(
-                                            content,
-                                            ensure_ascii=False,
-                                            default=str,
-                                        )
-                                    )
-                                )
-                            except Exception:
-                                lengths.append(0)
+                            lengths.append(_json_chars_estimate(content))
                     elif isinstance(message, str):
                         roles.append("?")
                         lengths.append(len(message))
@@ -1576,12 +1598,7 @@ def _summarize_body(body: Any) -> dict[str, Any]:
             system_prompt = body.get("system")
             if isinstance(system_prompt, str):
                 meta["system_chars"] = len(system_prompt)
-            try:
-                meta["serialized_chars"] = len(
-                    json.dumps(body, ensure_ascii=False, default=str)
-                )
-            except Exception:
-                pass
+            meta["serialized_chars"] = _json_chars_estimate(body)
             return meta
         if isinstance(body, (list, tuple)):
             meta["count"] = len(body)
