@@ -584,6 +584,97 @@ def _wants_play(lower: str, kind: str) -> bool:
     return bool(re.search(r"\b(play|watch)\b", lower or ""))
 
 
+def _fast_mail_actions(text: str) -> list[Action] | None:
+    """Deterministic Gmail compose plan for clear draft instructions.
+
+    Gmail compose focuses the To field when opened; Tab moves to Subject and
+    Tab again to the message body (live-tested).  This avoids imprecise
+    vision coordinate clicks for dialog fields; PlannedHybrid still grounds
+    the Compose click with Dexter when available.
+    """
+    raw = str(text or "")
+    low = raw.lower()
+    if not re.search(r"\b(gmail|email|e-mail|mail)\b", low):
+        return None
+    if not re.search(r"\b(draft|compose|write)\b", low):
+        return None
+    if re.search(r"\bdo\s+not\s+send\b|\bdon't\s+send\b", low) is None \
+            and re.search(r"\bsend\b", low):
+        # Sending is not implemented by this safe compose-only fast path.
+        if re.search(r"\bsend\s+(it|the\s+(mail|email|message))\b", low):
+            return None
+    subject = None
+    body = None
+    for m in re.finditer(
+            r"\btype\s+([\"']?)(?P<val>.+?)\1\s+into\s+the\s+"
+            r"(?P<what>subject|(?:empty\s+)?(?:message\s+)?body)\b",
+            raw, re.I):
+        val = m.group("val").strip()
+        what = m.group("what").lower()
+        if what == "subject" and subject is None:
+            subject = val
+        elif "body" in what and body is None:
+            body = val
+    if subject is None:
+        m = re.search(
+            r"\bsubject\s*(?:is|:|of)?\s*[\"']([^\"']{1,120})[\"']",
+            raw, re.I)
+        if m:
+            subject = m.group(1).strip()
+    if body is None:
+        m = re.search(
+            r"\bbody\s*(?:is|:|of)?\s*[\"']([^\"']{1,1000})[\"']",
+            raw, re.I)
+        if m:
+            body = m.group(1).strip()
+    if subject is None and body is None:
+        m = re.search(
+            r"\bsubject\s+(?:is\s+)?(?P<subj>.+?)\s+(?:and|with)\s+"
+            r"body\s+(?:is\s+)?(?P<body>.+?)(?=\.\s+(?:Do not|Don't|"
+            r"Confirm|Send)\b|[.!?]?\s*$)", raw, re.I | re.S)
+        if m:
+            subject = m.group("subj").strip().strip('"\'')
+            body = m.group("body").strip().strip('"\'')
+    if not subject and not body:
+        return None
+    # Open Gmail with the compose dialog directly (no fragile Compose click);
+    # Gmail focuses the To field when compose=new opens.
+    acts: list[Action] = [
+        Action("open_url",
+               {"url": "https://mail.google.com/mail/u/0/#inbox?compose=new"},
+               "fast-path"),
+        Action("wait", {"seconds": 4}, "fast-path"),
+    ]
+    recipient = None
+    m = re.search(r"\b[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}\b", raw)
+    if m:
+        recipient = m.group(0).rstrip(".,;:")
+    else:
+        m = re.search(
+            r"\b(?:mail|email|message)\s+to\s+"
+            r"([A-Z][\w.'-]*(?:\s+[A-Z][\w.'-]*){0,3})",
+            raw, re.I)
+        if m:
+            rec = m.group(1).strip().rstrip(".,;:")
+            rec = re.split(r"\s+(?:with|and|about|subject|body)\b", rec,
+                           maxsplit=1, flags=re.I)[0].strip()
+            recipient = rec or None
+    if recipient:
+        acts.extend([
+            Action("type", {"text": recipient}, "fast-path"),
+            Action("key", {"keys": ["Return"]}, "fast-path"),
+            Action("wait", {"seconds": 1}, "fast-path"),
+        ])
+    if subject is not None:
+        acts.append(Action("key", {"keys": ["Tab"]}, "fast-path"))
+        acts.append(Action("type", {"text": subject}, "fast-path"))
+    if body is not None:
+        acts.append(Action("key", {"keys": ["Tab"]}, "fast-path"))
+        acts.append(Action("type", {"text": body}, "fast-path"))
+    acts.append(Action("wait", {"seconds": 1}, "fast-path"))
+    return acts
+
+
 def _fast_browser_actions(text: str, *,
                           video_lookup=None) -> list[Action] | None:
     """Deterministic direct-URL fast path for obvious web search/play tasks.
@@ -593,6 +684,9 @@ def _fast_browser_actions(text: str, *,
     falls back to the direct search-results URL on lookup failure.
     """
     lower = (text or "").lower()
+    mail = _fast_mail_actions(text)
+    if mail is not None:
+        return mail
     # A simple "open <url>" can skip the planner, but mixed instructions
     # ("open <url>, click Compose, draft a mail") need the full planner —
     # returning only open_url would discard the remaining steps.

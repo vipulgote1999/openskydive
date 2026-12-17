@@ -1201,6 +1201,50 @@ class TestPlannedHybridProvider(unittest.TestCase):
         self.assertEqual((acts[0].kind, acts[0].args["x"], acts[0].args["y"]),
                          ("click", 96, 252))
 
+    def test_gmail_compose_fast_path_uses_keyboard_tab_flow(self):
+        from openskydive.providers import _fast_browser_actions
+        acts = _fast_browser_actions(
+            "Open Gmail in Chrome, click Compose, type OpenSkydive Test Draft "
+            "into the Subject field, and type Hello from OpenSkydive into the "
+            "empty message body above the signature. Do not send.")
+        self.assertIsNotNone(acts)
+        kinds = [a.kind for a in acts]
+        self.assertEqual(kinds[0], "open_url")
+        self.assertEqual(acts[0].args["url"],
+                         "https://mail.google.com/mail/u/0/#inbox?compose=new")
+        self.assertNotIn("click", kinds)
+        typed = [a.args["text"] for a in acts if a.kind == "type"]
+        self.assertEqual(typed, ["OpenSkydive Test Draft", "Hello from OpenSkydive"])
+        # Keyboard flow: compose=new focuses To -> Tab(Subject) -> type ->
+        # Tab(body) -> type.
+        self.assertEqual(kinds[1:], ["wait", "key", "type", "key", "type", "wait"])
+        self.assertEqual(acts[2].args["keys"], ["Tab"])
+        self.assertEqual(acts[4].args["keys"], ["Tab"])
+
+    def test_gmail_compose_fast_path_parses_recipient_email(self):
+        from openskydive.providers import _fast_browser_actions
+        acts = _fast_browser_actions(
+            "Draft an email in Gmail to vipulgote5@gmail.com with subject "
+            "Quick Follow-Up and body Hello from OpenSkydive. Do not send.")
+        typed = [a.args["text"] for a in acts if a.kind == "type"]
+        self.assertEqual(typed, ["vipulgote5@gmail.com", "Quick Follow-Up",
+                                 "Hello from OpenSkydive"])
+        self.assertTrue(any(a.kind == "key" and a.args["keys"] == ["Return"]
+                            for a in acts))
+
+    def test_gmail_compose_fast_path_parses_recipient_name(self):
+        from openskydive.providers import _fast_browser_actions
+        acts = _fast_browser_actions(
+            "Draft an email to Vipul Gote with subject 'Quick Follow-Up' "
+            "and body 'Hello from OpenSkydive'. Do not send.")
+        typed = [a.args["text"] for a in acts if a.kind == "type"]
+        self.assertEqual(typed, ["Vipul Gote", "Quick Follow-Up",
+                                 "Hello from OpenSkydive"])
+
+    def test_plain_open_gmail_does_not_use_compose_fast_path(self):
+        from openskydive.providers import _fast_browser_actions
+        self.assertIsNone(_fast_browser_actions("Open Gmail in Chrome"))
+
     def test_far_dexter_grounding_falls_back_to_planned_coords(self):
         from openskydive.providers import PlannedHybridProvider
 
