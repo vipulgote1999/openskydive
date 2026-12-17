@@ -53,6 +53,7 @@ __all__ = [
     "needs_replan",
     "resolve_decider",
     "risk",
+    "safety_risk",
     "step_done",
     "target",
     "voice_gate",
@@ -1004,6 +1005,101 @@ class OpenAICompatibleDecider:
                     )
                 except Exception:
                     pass
+
+
+# ---------------------------------------------------------------------------
+# Fail-closed safety risk helper
+
+
+_RISK_ASK_FRACTION = 0.75
+
+
+def _risk_answer_score(answers: Any, levels: int) -> tuple[float | None, str | None]:
+    """Extract a valid 0..levels-1 risk score from decider answers.
+
+    Returns ``(score, None)`` when valid, else ``(None, problem)``.  Never
+    clamps or guesses: duplicate, missing, wrong-type, non-finite or
+    out-of-range answers are unusable (fail closed).
+    """
+    if isinstance(answers, (str, bytes, bytearray)) or answers is None:
+        return None, "malformed answers"
+    if isinstance(answers, dict):
+        if "risk" not in answers:
+            return None, "missing risk answer"
+        raw = answers["risk"]
+        if isinstance(raw, dict):
+            raw = raw.get("score")
+        score = raw
+    else:
+        try:
+            items = list(answers)
+        except TypeError:
+            return None, "malformed answers"
+        found = 0
+        score = None
+        for item in items:
+            if isinstance(item, dict):
+                name = item.get("name")
+                kind = item.get("kind")
+                value = item.get("score")
+            else:
+                name = getattr(item, "name", None)
+                kind = getattr(item, "kind", None)
+                value = getattr(item, "score", None)
+            if name != "risk":
+                continue
+            if kind not in (None, "score"):
+                return None, "invalid risk answer kind"
+            found += 1
+            if found > 1:
+                return None, "duplicate risk answer"
+            score = value
+        if found == 0:
+            return None, "missing risk answer"
+    if isinstance(score, bool) or not isinstance(score, (int, float)):
+        return None, "invalid risk score"
+    try:
+        number = float(score)
+    except (OverflowError, TypeError, ValueError):
+        return None, "invalid risk score"
+    if not math.isfinite(number):
+        return None, "non-finite risk score"
+    if number < 0.0 or number > float(levels - 1):
+        return None, "risk score out of range"
+    return number, None
+
+
+async def safety_risk(
+    decider: Any,
+    text: str,
+    *,
+    levels: int = 5,
+) -> tuple[bool, str]:
+    """Ask a decider for the ``risk`` score and fail closed.
+
+    Returns ``(needs_confirmation, reason)``.  A valid high score asks
+    (``True``), a valid low score allows without a safety prompt
+    (``False``).  Any malformed reply, missing/duplicate/out-of-range
+    answer, or decider failure returns ``(True, reason)`` so the caller
+    asks for confirmation instead of treating the action as safe.
+    """
+    if isinstance(levels, bool) or not isinstance(levels, int) \
+            or not 2 <= levels <= 10:
+        raise ValueError("risk levels must be an integer between 2 and 10")
+    if decider is None:
+        return False, ""
+    try:
+        raw = decider.decide([risk(levels)], text=text)
+        answers = await raw if inspect.isawaitable(raw) else raw
+    except Exception as exc:
+        return True, f"decider risk failed ({type(exc).__name__}); needs review"
+    score, problem = _risk_answer_score(answers, levels)
+    if problem is not None or score is None:
+        return True, f"decider risk unusable ({problem}); needs review"
+    threshold = max(1.0, (levels - 1) * _RISK_ASK_FRACTION)
+    if score >= threshold:
+        return True, f"decider risk score {score:g}; needs review"
+    return False, ""
 
 
 # ---------------------------------------------------------------------------
