@@ -1625,10 +1625,15 @@ class TkCursorOverlay(CursorOverlay):
     @staticmethod
     def _bounding_shape_rects(width: int, height: int,
                               has_message: bool = False) -> list[tuple]:
-        """Row-scan rounded blob around the drop + optional message pill."""
+        """Row-scan rounded blob around the drop + optional message pill.
+
+        The radius is kept tight so the shaped window doesn't show as a big
+        opaque black disc behind the drop (only drawn pixels inside shape are
+        visible on screen).
+        """
         rects: list[tuple[int, int, int, int]] = []
-        cx, cy, r = 30.0, 34.0, 30.0
-        for yy in range(4, min(height, 68), 2):
+        cx, cy, r = 30.0, 36.0, 24.0
+        for yy in range(8, min(height, 66), 2):
             dy = yy + 1 - cy
             if abs(dy) <= r:
                 dx = math.sqrt(max(0.0, r * r - dy * dy))
@@ -1637,7 +1642,8 @@ class TkCursorOverlay(CursorOverlay):
                 if x1 > x0:
                     rects.append((x0, yy, x1 - x0, 2))
         if has_message and width > 74:
-            rects.append((52, 14, max(1, width - 58), 44))
+            # cover full pill border (drawn at x=50..width-4, y=14..58)
+            rects.append((48, 12, max(1, width - 52), 50))
         return rects
 
     def _shape_for_width(self, root, width: int, has_message: bool):
@@ -1656,10 +1662,18 @@ class TkCursorOverlay(CursorOverlay):
         state = frame.state
         style = STATE_STYLES[state]
         color, hi, deep = style["color"], style["hi"], style["deep"]
-        msg = frame.message[:32] if frame.message else ""
+        raw_msg = frame.message or ""
+        if raw_msg:
+            # X core fonts are not UTF-8 safe; keep display text ASCII-safe.
+            raw_msg = raw_msg.encode("latin-1", "replace").decode("latin-1")
+        if len(raw_msg) > 30:
+            msg = raw_msg[:29] + "…".encode("latin-1","replace").decode("latin-1")
+        else:
+            msg = raw_msg
+        msg = msg[:31]
         width = 72
         if msg:
-            width = max(120, min(250, 70 + len(msg) * 7))
+            width = max(120, min(260, 76 + len(msg) * 7))
         height = 72
         if getattr(self, "_canvas_w", None) != width:
             canvas.configure(width=width, height=height)
@@ -2174,10 +2188,18 @@ class SystemCursorOverlay(CursorOverlay):
         state = frame.state
         style = STATE_STYLES[state]
         color, hi, deep = style["color"], style["hi"], style["deep"]
-        msg = frame.message[:32] if frame.message else ""
+        raw_msg = frame.message or ""
+        if raw_msg:
+            # X core fonts are not UTF-8 safe; keep display text ASCII-safe.
+            raw_msg = raw_msg.encode("latin-1", "replace").decode("latin-1")
+        if len(raw_msg) > 30:
+            msg = raw_msg[:29] + "…".encode("latin-1","replace").decode("latin-1")
+        else:
+            msg = raw_msg
+        msg = msg[:31]
         width = 72
         if msg:
-            width = max(120, min(250, 70 + len(msg) * 7))
+            width = max(120, min(260, 76 + len(msg) * 7))
         height = 72
         hx, hy = self.hotspot
         shake_x, shake_y = frame.shake
