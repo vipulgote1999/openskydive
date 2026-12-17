@@ -1,0 +1,59 @@
+# Real-world desktop tests — 2026-12-17
+
+All runs used the real `:0` X11 desktop, live Chrome/Gmail/Google/Maps, real
+xed/Nemo/Calculator apps, and independent checks (window title via xdotool,
+delayed gnome-screenshot reviewed visually, filesystem content). No simulated
+websites or mock apps. Verifiers: Ollaya `d1:3b-vision` (fast local) with
+escalation to the configured OpenAI-compatible vision verifier on rejection;
+pointer-heavy tasks on the 6 GB GPU host used Dexter grounding + LLM verifier.
+
+| # | Task | OpenSkydive verdict | Independent check | Result |
+|---|------|---------------------|-------------------|--------|
+| 1 | Wikipedia Alan Turing | verified (D1 0.82) | title `Alan Turing - Wikipedia`, screenshot article | MATCH |
+| 2 | YouTube lofi hip hop first video play | verified (D1 0.61) | title + frames 2 s apart advance | MATCH |
+| 3 | Files/Nemo open Documents | verified (D1 0.64) | title `Documents`, screenshot Documents | MATCH |
+| 4 | Gmail compose to vipulgote5@gmail.com, subject `OpenSkydive Test Draft`, body `Hello from OpenSkydive`, do not send | verified (D1 0.71) | screenshot: To chip vipulgote5@gmail.com, subject, body above signature, still draft | MATCH |
+| 5 | Google search `OpenSkydive` | verified (D1 0.81) | title `OpenSkydive - Google Search`, results + AI overview | MATCH |
+| 6 | xed type `OpenSkydive real file test`, save `/home/vipul/Documents/openskydive-real-test.txt` | D1 false-negative 0.34 → escalated LLM verified 0.95 | file exists (27 B), content matches, title/tab show file | MATCH after escalation |
+| 7 | Gmail search `Proton Verification Code`, open matching email (read-only) | LLM attempt 3 verified 0.95 (caught wrong email first) | screenshot: Proton email reading pane, code 152836, no send/delete | MATCH |
+| 8 | Nemo go to Documents, create `OpenSkydive Test Folder` | LLM verified 0.95 | `ls -ld` folder exists + screenshot visible selected | MATCH |
+| 9 | Nemo already open on Documents with `OpenSkydive Test Folder` visible | D1 verified 0.71, 0 actions, 7 s | title `Documents`, screenshot folder visible | MATCH |
+| 10 | Calculator `123 * 45` → `5535` | D1 verified 0.74, 6 s | screenshot displays `123×45 = 5535` | MATCH |
+| 11 | Google Maps search `Pune` | D1 verified 0.94, 10 s | title `Pune - Google Maps`, map + place card | MATCH |
+
+## Defects found and fixed
+
+- Gmail compose: planner/Dexter coordinate clicks hit wrong fields; added
+  deterministic compose URL + keyboard flow (To → Return → Tab Subject → Tab Body)
+  and required `args.target` on plan pointer steps.
+- xed Save As: plain Ctrl+S was a no-op for unsaved xed docs; live-tested
+  Ctrl+Shift+S → Alt+N Name → Ctrl+A path → Return saves. Side panel held focus
+  on launch, so click document body before typing. xed panel plugin fell back to
+  a Python without tkinter; prefer the OpenSkydive venv interpreter.
+- Ollaya d1 false-negatives on dark text-editor screens: added EscalatingVerifier
+  (D1 primary; configured LLM vision verifier only on D1 rejection/error, both
+  must approve failure).
+- LLM verifier downscaled 1920 screenshots to 960 px: Nemo folder label became
+  unreadable and was rejected 3/3 at 960/1440 but accepted 3/3 at 1920 (same
+  ~3 s latency with JPEG budget); default verifier image width now 1920.
+- Planner added unnecessary clicks when target state was already visible and
+  coordinates missed the Nemo sidebar; prompts + empty-plan retry now allow
+  immediate `[]` when the current screenshot already shows the requested result.
+- `open_app` stalled exactly 30 s per xed/Nemo launch waiting on gtk-launch;
+  now waits 2 s for fast invalid-id errors then detaches and polls for the window.
+- Calculator button-click planning produced `456` instead of `5535`; added
+  deterministic keyboard fast path (Escape ×2, type expression, Return).
+- Sending Escape ×2 via xdotool tripped the user's double-Escape global kill
+  switch (`stopped_by=stop`); X11 input now notes agent-injected Escape presses
+  and GlobalGrabWatcher ignores those matching echoes within 0.65 s while real
+  user Escape still stops.
+
+## Remaining gaps
+
+- xed embedded Tk side panel still shows a demo mock ("mock offline demo"); it
+  works but is not wired to the live session.
+- `open_app` for an already-running app may not re-focus its existing window if
+  no new window appears (focus poll only checks newly-created window IDs).
+- Freefall parity Wave 2 backlog remains (`docs/FREEFALL-PARITY-PLAN-2026-12-17.md`).
+- Self-improving learned-recipe/reuse loop: design discussion pending user
+  scoping answer (identical tasks vs parameterized workflow reuse).
