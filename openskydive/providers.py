@@ -2824,6 +2824,13 @@ def _provider_failure_is_retryable(exc: BaseException) -> bool:
     unclassified legacy failures keep the historical fallback behavior.
     """
     if isinstance(exc, ProviderError):
+        # Plain legacy ProviderError("fixture down") carries no provider/status
+        # classification; keep historical fallback behavior for it.  Classified
+        # errors from this module always set provider/status and opt in via
+        # retryable=True.
+        if getattr(exc, "provider", None) is None and getattr(
+                exc, "status", None) is None:
+            return True
         return bool(getattr(exc, "retryable", False))
     if isinstance(exc, (TimeoutError, ConnectionError,
                         urllib.error.URLError)):
