@@ -1200,6 +1200,17 @@ class TestPlannedHybridProvider(unittest.TestCase):
         self.assertIsNone(_fast_evince_actions(
             "Open Files (Nemo), rename notes.txt to new.txt"))
 
+    def test_filename_in_native_file_task_is_not_http_url(self):
+        from openskydive.providers import _fast_browser_actions
+        self.assertIsNone(_fast_browser_actions(
+            "Open Files (Nemo), go to /tmp/opencode/e2e, rename "
+            "real41-rename-source.txt to real41-renamed.txt, and confirm "
+            "the renamed file is visible."))
+        # Explicit web/browser paths still fast-open their URL.
+        self.assertEqual(
+            _fast_browser_actions("Open Chrome and go to example.com")[0]
+            .args["url"], "https://example.com")
+
     def test_explicit_site_search_builds_results_url_not_homepage(self):
         from openskydive.providers import _fast_browser_actions
         acts = _fast_browser_actions(
