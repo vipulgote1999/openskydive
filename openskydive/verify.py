@@ -357,6 +357,11 @@ _SYSTEM_PROMPT = (
     "explicit positional requirements: if the task names a specific cell, "
     "field, or location (for example cell A1), the requested result must "
     "appear in that location; a matching value elsewhere is not completion. "
+    "If the task quotes specific text or names a placeholder/label, that "
+    "exact literal text must be visible in the named target; blank or "
+    "generic placeholders (for example 'Click to add Title' or 'Click to "
+    "add Text') are not completion, and text in another box is not "
+    "completion when a specific placeholder was requested. "
     "If the target or expected result is not visible, answer verified false. "
     "Reply "
     "with ONLY a JSON object of the form "
@@ -1176,18 +1181,25 @@ class OllayaVerifier:
 
 _STRICT_POSITION_RE = re.compile(
     r"\b(?:cell|row|column|sheet|field)\s+[A-Z]{1,3}\d{1,4}\b"
-    r"|\bin\s+[A-Z]{1,3}\d{1,4}\b", re.I)
+    r"|\bin\s+[A-Z]{1,3}\d{1,4}\b"
+    r"|\b(?:placeholder|title\s+(?:box|placeholder)|text\s+box)\b", re.I)
+_QUOTED_LITERAL_RE = re.compile(
+    r"""(?:^|[\s(,:;])["'`][^"'`]{2,}["'`](?=$|[\s).,;:!?])""")
 
 
 def requires_strict_position_verification(instruction: str) -> bool:
-    """Explicit cell/field positions need a vision check, not D1's fast path.
+    """Explicit positions/literals need a vision check, not D1's fast path.
 
-    Real mismatch: Calc formula showed 579 in C12 while A1 was requested;
-    Ollaya d1 completed=0.58 accepted the wrong cell.  For instructions with
-    an explicit grid/field coordinate, escalate to the LLM verifier even when
-    the fast local verifier approves and honor the fallback verdict.
+    Real mismatches: Calc formula showed 579 in C12 while A1 was requested
+    (D1 completed=0.58 accepted wrong cell); Impress slide stayed blank with
+    quoted title text absent while D1 accepted after only closing the
+    template dialog.  For explicit grid/field coordinates, named
+    placeholders, or quoted literal text, escalate to the LLM verifier even
+    when the fast local verifier approves and honor the fallback verdict.
     """
-    return bool(_STRICT_POSITION_RE.search(str(instruction or "")))
+    text = str(instruction or "")
+    return bool(_STRICT_POSITION_RE.search(text)
+                or _QUOTED_LITERAL_RE.search(text))
 
 
 class EscalatingVerifier:
@@ -1247,7 +1259,7 @@ class EscalatingVerifier:
                 if strict and primary_verified:
                     fallback_verdict.reason = (
                         f"{fallback_verdict.reason} "
-                        f"[rechecked for explicit position after "
+                        f"[rechecked for explicit target/literal after "
                         f"{getattr(self.primary, 'name', 'primary')}: {prior}]")
                 else:
                     fallback_verdict.reason = (
