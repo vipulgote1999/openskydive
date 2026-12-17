@@ -353,8 +353,12 @@ _SYSTEM_PROMPT = (
     "exists on screen unless the action history shows the agent created or "
     "changed it (or the task only asked to open/view existing content). "
     "failed actions, blocked/preview events "
-    "and dry-run previews are not evidence that the task completed. If the "
-    "target or expected result is not visible, answer verified false. Reply "
+    "and dry-run previews are not evidence that the task completed. Honor "
+    "explicit positional requirements: if the task names a specific cell, "
+    "field, or location (for example cell A1), the requested result must "
+    "appear in that location; a matching value elsewhere is not completion. "
+    "If the target or expected result is not visible, answer verified false. "
+    "Reply "
     "with ONLY a JSON object of the form "
     '{"verified": true or false, "reason": "<one short sentence>", '
     '"confidence": <number from 0.0 to 1.0>}.'
@@ -1170,6 +1174,22 @@ class OllayaVerifier:
 # Configuration helper
 
 
+_STRICT_POSITION_RE = re.compile(
+    r"\b(?:cell|row|column|sheet|field)\s+[A-Z]{1,3}\d{1,4}\b"
+    r"|\bin\s+[A-Z]{1,3}\d{1,4}\b", re.I)
+
+
+def requires_strict_position_verification(instruction: str) -> bool:
+    """Explicit cell/field positions need a vision check, not D1's fast path.
+
+    Real mismatch: Calc formula showed 579 in C12 while A1 was requested;
+    Ollaya d1 completed=0.58 accepted the wrong cell.  For instructions with
+    an explicit grid/field coordinate, escalate to the LLM verifier even when
+    the fast local verifier approves and honor the fallback verdict.
+    """
+    return bool(_STRICT_POSITION_RE.search(str(instruction or "")))
+
+
 class EscalatingVerifier:
     """Fast local primary verifier with stronger fallback on rejection.
 
@@ -1203,14 +1223,18 @@ class EscalatingVerifier:
                 result_events=result_events, attempts=attempts)
         except Exception as exc:
             primary_exc = exc
-        if verdict is not None and getattr(verdict, "verified", False) is True:
+        primary_verified = (
+            verdict is not None
+            and getattr(verdict, "verified", False) is True)
+        strict = requires_strict_position_verification(instruction)
+        if primary_verified and not strict:
             return verdict
         try:
             fallback_verdict = self.fallback.verify(
                 instruction, frame=frame, history=history,
                 result_events=result_events, attempts=attempts)
         except Exception:
-            if verdict is not None:
+            if verdict is not None and not (strict and primary_verified):
                 return verdict
             if primary_exc is not None:
                 raise primary_exc
@@ -1220,10 +1244,16 @@ class EscalatingVerifier:
         try:
             prior = getattr(verdict, "reason", "") if verdict is not None else ""
             if prior and getattr(fallback_verdict, "verified", False):
-                fallback_verdict.reason = (
-                    f"{fallback_verdict.reason} "
-                    f"[escalated after {getattr(self.primary, 'name', 'primary')} "
-                    f"unverified: {prior}]")
+                if strict and primary_verified:
+                    fallback_verdict.reason = (
+                        f"{fallback_verdict.reason} "
+                        f"[rechecked for explicit position after "
+                        f"{getattr(self.primary, 'name', 'primary')}: {prior}]")
+                else:
+                    fallback_verdict.reason = (
+                        f"{fallback_verdict.reason} "
+                        f"[escalated after {getattr(self.primary, 'name', 'primary')} "
+                        f"unverified: {prior}]")
         except Exception:
             pass
         return fallback_verdict
