@@ -320,10 +320,118 @@ class TestInputBackends(unittest.TestCase):
         b._search_class_windows = lambda tok: ["10", "20", "30"] if tok == "nemo" else []
         titles = {"10": "Desktop", "20": "Documents", "30": "Music"}
         b._window_title = lambda wid: titles.get(str(wid), "")
+        b._xprop_window = lambda wid, prop: (
+            '"nemo", "Nemo"' if prop == "WM_CLASS" else "")
         b._active_window_id = lambda: "30"
         self.assertEqual(b._find_app_window("Files"), "30")
         b._active_window_id = lambda: "999"
         self.assertEqual(b._find_app_window("Files"), "20")
+
+    def test_find_app_window_rejects_calc_substring_collision(self):
+        # xdotool --class calc matches gnome-calculator by substring;
+        # LibreOffice Calc must not focus GNOME Calculator instead of
+        # launching its own window.
+        import openskydive.input_backends as ib
+        b = object.__new__(ib.X11InputBackend)
+        classes = {
+            "calcwin": '"gnome-calculator", "Gnome-calculator"',
+            "lowin": '"libreoffice", "libreoffice-calc"',
+        }
+        titles = {
+            "calcwin": "Calculator",
+            "lowin": "Untitled 1 \u2014 LibreOffice Calc",
+        }
+        b._search_class_windows = lambda tok: list(classes)
+        b._window_title = lambda wid: titles.get(str(wid), "")
+        b._xprop_window = lambda wid, prop: (
+            classes.get(str(wid), "") if prop == "WM_CLASS" else "")
+        b.list_windows = lambda: [
+            {"id": k, "title": v} for k, v in titles.items()]
+        b._active_window_id = lambda: "calcwin"
+        self.assertEqual(b._find_app_window("LibreOffice Calc"), "lowin")
+        # Fallback title matching also must not use raw substring "calc".
+        b._search_class_windows = lambda tok: []
+        b.list_windows = lambda: [{"id": "calcwin", "title": "Calculator"}]
+        self.assertIsNone(b._find_app_window("LibreOffice Calc"))
+
+    def test_class_matches_token_requires_whole_component(self):
+        from openskydive.input_backends import _class_matches_token
+        prop = '"gnome-calculator", "Gnome-calculator"'
+        self.assertTrue(_class_matches_token(prop, "gnome-calculator"))
+        self.assertFalse(_class_matches_token(prop, "calc"))
+        self.assertFalse(_class_matches_token(prop, "calculator"))
+        self.assertTrue(_class_matches_token(
+            '"org.gnome.Calculator", "org.gnome.Calculator"', "calculator"))
+
+    def test_x11_list_windows_uses_wmctrl_fast_path(self):
+        import types
+        from unittest.mock import patch
+        import openskydive.input_backends as ib
+        b = object.__new__(ib.X11InputBackend)
+        calls = []
+
+        def fake_run(argv, **kw):
+            calls.append(list(argv))
+            self.assertEqual(argv[:2], ["wmctrl", "-l"])
+            return types.SimpleNamespace(
+                returncode=0,
+                stdout=("0x064000e4  0 host Editor \u2014 notes.txt\n"
+                        "0x0a000325  0 host Untitled \u2014 LibreOffice Writer\n"
+                        "malformed line\n"))
+        with patch.object(ib.subprocess, "run", side_effect=fake_run):
+            wins = b.list_windows()
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(wins, [
+            {"id": str(0x064000e4), "title": "Editor \u2014 notes.txt"},
+            {"id": str(0x0a000325),
+             "title": "Untitled \u2014 LibreOffice Writer"},
+        ])
+
+    def test_x11_list_windows_falls_back_to_xdotool(self):
+        import types
+        from unittest.mock import patch
+        import openskydive.input_backends as ib
+        b = object.__new__(ib.X11InputBackend)
+        calls = []
+
+        def fake_run(argv, **kw):
+            calls.append(list(argv))
+            if argv[0] == "wmctrl":
+                raise FileNotFoundError("wmctrl")
+            if argv[:3] == ["xdotool", "search", "--onlyvisible"]:
+                return types.SimpleNamespace(returncode=0, stdout="111\n222\n")
+            if argv[:2] == ["xdotool", "getwindowname"]:
+                return types.SimpleNamespace(
+                    returncode=0, stdout="App " + argv[2] + "\n")
+            raise AssertionError(argv)
+        with patch.object(ib.subprocess, "run", side_effect=fake_run):
+            wins = b.list_windows()
+        self.assertEqual(wins, [{"id": "111", "title": "App 111"},
+                                {"id": "222", "title": "App 222"}])
+        self.assertEqual(calls[0], ["wmctrl", "-l"])
+
+    def test_open_app_polls_new_window_at_short_interval(self):
+        from unittest.mock import patch
+        import openskydive.input_backends as ib
+        b = object.__new__(ib.X11InputBackend)
+        seqs = [["1"], ["1"], ["1", "2"]]
+        b._visible_window_ids = lambda: seqs.pop(0) if seqs else ["1", "2"]
+        b._find_app_window = lambda app: None
+        b._activate_window = lambda wid: True
+        b._track_focus = lambda: None
+        b._expected_window = None
+        sleeps = []
+
+        def fake_launch(app, on_phase):
+            on_phase("before")
+            on_phase("after")
+
+        with patch.object(ib, "_launch_app", side_effect=fake_launch), \
+             patch.object(ib.time, "sleep", sleeps.append):
+            b.open_app("Calculator")
+        self.assertEqual(b._expected_window, "2")
+        self.assertTrue(sleeps)
+        self.assertTrue(all(0 < s <= 0.1 for s in sleeps))
 
     def test_evince_document_viewer_launches_binary_directly(self):
         from unittest.mock import patch
