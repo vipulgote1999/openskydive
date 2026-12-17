@@ -1058,5 +1058,14 @@ class TestVoiceGate(unittest.TestCase):
         self.assertTrue(run(voice_gate(DictDecider(), "open editor")).verdict)
 
 
+    def test_decider_prompt_handles_noisy_transcripts(self):
+        from openskydive.decide import _SYSTEM_PROMPT
+        low = _SYSTEM_PROMPT.lower()
+        self.assertIn("speech-to-text", low)
+        self.assertIn("typos", low)
+        self.assertIn("intends by meaning", low)
+        self.assertIn("do not reject a clear actionable request", low)
+
+
 if __name__ == "__main__":
     unittest.main()
