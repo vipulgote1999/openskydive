@@ -14,10 +14,16 @@ export function StatusDock({ state, turns, onStop }: Props) {
     <div className="statusDockWrap">
       <div className={`statusDock statusDock--${phase.phase}`}>
         <span className="statusDock__dot" aria-hidden="true" />
-        <span className="statusDock__label" role="status" aria-live="polite">
+        <span
+          className="statusDock__label"
+          role={phase.phase === "error" ? "alert" : "status"}
+          aria-live={phase.phase === "error" ? "assertive" : "polite"}
+        >
           {phase.label}
         </span>
-        <span className="statusDock__detail">{phase.detail}</span>
+        <span className="statusDock__detail" title={phase.detail}>
+          {phase.detail}
+        </span>
         {state.running && (
           <button
             type="button"
