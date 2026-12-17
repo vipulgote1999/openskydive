@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import ipaddress
 import socket
+import threading
 from urllib.parse import SplitResult, urlsplit
 
 from . import logging_utils as _logging
@@ -36,6 +37,37 @@ class URLPolicyError(ValueError):
     The message is always a fixed, generic reason: raw URL text (and thus
     any credentials/query tokens) is intentionally never included.
     """
+
+
+_VALIDATION_LOG_LOCK = threading.Lock()
+_VALIDATION_LOG_STATE = None
+_VALIDATION_LOG_SEEN: set[tuple] = set()
+
+
+def _should_log_validation(key: tuple) -> bool:
+    """Suppress repeated identical success probes in the same logging state.
+
+    Lifecycle/poller probes can validate the same local URL several times a
+    second; logging every identical result flooded DEBUG events without
+    adding information. Rejected URLs remain always logged.
+    """
+    global _VALIDATION_LOG_STATE
+    try:
+        state = _logging.get_logging_state()
+    except Exception:
+        state = None
+    if state is None:
+        return True
+    with _VALIDATION_LOG_LOCK:
+        if state is not _VALIDATION_LOG_STATE:
+            _VALIDATION_LOG_STATE = state
+            _VALIDATION_LOG_SEEN.clear()
+        if key in _VALIDATION_LOG_SEEN:
+            return False
+        if len(_VALIDATION_LOG_SEEN) >= 256:
+            _VALIDATION_LOG_SEEN.clear()
+        _VALIDATION_LOG_SEEN.add(key)
+        return True
 
 
 def _log(event: str, data: dict | None = None, *, level: str = "DEBUG") -> None:
@@ -192,7 +224,13 @@ def _log_validation_success(
                     data["allowed_schemes"] = list(allowed_schemes)
             except Exception:
                 pass
-        _log("url_validated", data, level="DEBUG")
+        key = (
+            data.get("operation"), data.get("scheme"), data.get("host"),
+            data.get("port"), data.get("resolved_loopback"),
+            tuple(data.get("allowed_schemes") or ()),
+        )
+        if _should_log_validation(key):
+            _log("url_validated", data, level="DEBUG")
     except Exception:
         pass
 
