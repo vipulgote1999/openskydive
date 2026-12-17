@@ -2,6 +2,8 @@ import base64
 import io
 import json
 import os
+import threading
+import time
 import unittest
 import urllib.error
 from types import SimpleNamespace
@@ -356,8 +358,376 @@ class TestEscalatingVerifier(unittest.TestCase):
         r = EscalatingVerifier(Primary(), Fallback()).verify("task")
         self.assertTrue(r.verified)
 
+    def test_fast_primary_accept_skips_fallback(self):
+        from openskydive.verify import EscalatingVerifier, VerificationResult
+        calls = {"fallback": 0}
+
+        class Primary:
+            name = "ollaya"
+            backend = "ollaya:m"
+
+            def verify(self, *a, **k):
+                return VerificationResult(
+                    verified=True, reason="fast ok", confidence=0.9,
+                    backend="ollaya:m")
+
+        class Fallback:
+            name = "openai-compatible"
+            backend = "openai-compatible:x"
+
+            def verify(self, *a, **k):
+                calls["fallback"] += 1
+                return VerificationResult(
+                    verified=True, reason="fb", confidence=0.9,
+                    backend="openai-compatible:x")
+
+        v = EscalatingVerifier(Primary(), Fallback(), hedge_s=0.5)
+        r = v.verify("task")
+        self.assertTrue(r.verified)
+        self.assertEqual(r.backend, "ollaya:m")
+        self.assertEqual(r.reason, "fast ok")
+        self.assertEqual(calls["fallback"], 0)
+
+    def test_hedged_fallback_runs_concurrently_with_slow_primary(self):
+        from openskydive.verify import EscalatingVerifier, VerificationResult
+        primary_started = threading.Event()
+        primary_release = threading.Event()
+        primary_finished = threading.Event()
+        worker = {}
+        calls = {"fallback": 0}
+
+        class Primary:
+            name = "ollaya"
+            backend = "ollaya:m"
+
+            def verify(self, *a, **k):
+                worker["thread"] = threading.current_thread()
+                primary_started.set()
+                try:
+                    primary_release.wait(2.0)
+                    return VerificationResult(
+                        verified=True, reason="slow primary ok",
+                        confidence=0.9, backend="ollaya:m")
+                finally:
+                    primary_finished.set()
+
+        class Fallback:
+            name = "openai-compatible"
+            backend = "openai-compatible:x"
+
+            def verify(self, *a, **k):
+                calls["fallback"] += 1
+                return VerificationResult(
+                    verified=True, reason="fallback ok",
+                    confidence=0.88, backend="openai-compatible:x")
+
+        v = EscalatingVerifier(Primary(), Fallback(), hedge_s=0.02)
+        start = time.monotonic()
+        r = v.verify("task")
+        elapsed = time.monotonic() - start
+        self.assertTrue(primary_started.is_set())
+        self.assertTrue(r.verified)
+        self.assertEqual(r.backend, "openai-compatible:x")
+        self.assertEqual(r.reason, "fallback ok "
+                         "[hedged: escalated after ollaya still pending]")
+        self.assertEqual(calls["fallback"], 1)
+        # Overlapped: returned well before the blocked primary finished.
+        self.assertLess(elapsed, 0.5)
+        self.assertFalse(primary_finished.is_set())
+        self.assertTrue(worker["thread"].daemon)
+
+        primary_release.set()
+        self.assertTrue(primary_finished.wait(2.0))
+        deadline = time.monotonic() + 1.0
+        while (time.monotonic() < deadline
+               and any(t.name.startswith("verify-") and t.is_alive()
+                       for t in threading.enumerate())):
+            time.sleep(0.005)
+        self.assertFalse(any(t.name.startswith("verify-") and t.is_alive()
+                             for t in threading.enumerate()))
+
+    def test_hedged_slow_primary_approval_beats_fallback_rejection(self):
+        from openskydive.verify import EscalatingVerifier, VerificationResult
+        calls = {"fallback": 0}
+
+        class Primary:
+            name = "ollaya"
+            backend = "ollaya:m"
+
+            def verify(self, *a, **k):
+                time.sleep(0.12)
+                return VerificationResult(
+                    verified=True, reason="slow primary ok",
+                    confidence=0.9, backend="ollaya:m")
+
+        class Fallback:
+            name = "openai-compatible"
+            backend = "openai-compatible:x"
+
+            def verify(self, *a, **k):
+                calls["fallback"] += 1
+                return VerificationResult(
+                    verified=False, reason="fallback says no",
+                    confidence=0.9, backend="openai-compatible:x")
+
+        v = EscalatingVerifier(Primary(), Fallback(), hedge_s=0.02)
+        r = v.verify("task")
+        self.assertTrue(r.verified)
+        self.assertEqual(r.backend, "ollaya:m")
+        self.assertEqual(r.reason, "slow primary ok")
+        self.assertEqual(calls["fallback"], 1)
+
+    def test_strict_recheck_skips_primary_and_uses_fallback(self):
+        from openskydive.verify import EscalatingVerifier, VerificationResult
+        calls = {"primary": 0, "fallback": 0}
+
+        class Primary:
+            name = "ollaya"
+            backend = "ollaya:m"
+
+            def verify(self, *a, **k):
+                calls["primary"] += 1
+                return VerificationResult(
+                    verified=True, reason="looks done",
+                    confidence=0.9, backend="ollaya:m")
+
+        class Fallback:
+            name = "openai-compatible"
+            backend = "openai-compatible:x"
+
+            def verify(self, *a, **k):
+                calls["fallback"] += 1
+                return VerificationResult(
+                    verified=False, reason="579 is in C12, not A1",
+                    confidence=0.95, backend="openai-compatible:x")
+
+        v = EscalatingVerifier(Primary(), Fallback(), hedge_s=0.02)
+        r = v.verify("compute 123+456 in cell A1")
+        self.assertFalse(r.verified)
+        self.assertEqual(calls, {"primary": 0, "fallback": 1})
+        self.assertEqual(r.backend, "openai-compatible:x")
+        self.assertEqual(r.reason, "579 is in C12, not A1")
+
+    def test_strict_recheck_fallback_approval_annotated_without_primary(self):
+        from openskydive.verify import EscalatingVerifier, VerificationResult
+        calls = {"primary": 0}
+
+        class Primary:
+            name = "ollaya"
+            backend = "ollaya:m"
+
+            def verify(self, *a, **k):
+                calls["primary"] += 1
+                return VerificationResult(
+                    verified=True, reason="looks done",
+                    confidence=0.9, backend="ollaya:m")
+
+        class Fallback:
+            name = "openai-compatible"
+            backend = "openai-compatible:x"
+
+            def verify(self, *a, **k):
+                return VerificationResult(
+                    verified=True, reason="literal visible",
+                    confidence=0.9, backend="openai-compatible:x")
+
+        v = EscalatingVerifier(Primary(), Fallback(), hedge_s=0.02)
+        r = v.verify("type 'Hello' into the title placeholder")
+        self.assertTrue(r.verified)
+        self.assertEqual(calls["primary"], 0)
+        self.assertEqual(r.backend, "openai-compatible:x")
+        self.assertIn("rechecked for explicit target/literal", r.reason)
+        self.assertIn("local primary skipped", r.reason)
+
+    def test_strict_fallback_error_still_fails_closed_without_primary(self):
+        from openskydive.verify import EscalatingVerifier
+        calls = {"primary": 0}
+
+        class Primary:
+            name = "ollaya"
+            backend = "ollaya:m"
+
+            def verify(self, *a, **k):
+                calls["primary"] += 1
+                raise AssertionError("primary must be skipped for strict")
+
+        class BrokenFallback:
+            name = "openai-compatible"
+            backend = "openai-compatible:x"
+
+            def verify(self, *a, **k):
+                raise RuntimeError("llm down")
+
+        v = EscalatingVerifier(Primary(), BrokenFallback(), hedge_s=0.01)
+        with self.assertRaises(RuntimeError):
+            v.verify("compute 123+456 in cell A1")
+        self.assertEqual(calls["primary"], 0)
+
+    def test_primary_timeout_error_with_fallback_true_accepts(self):
+        from openskydive.verify import EscalatingVerifier, VerificationResult
+
+        class Primary:
+            name = "ollaya"
+            backend = "ollaya:m"
+
+            def verify(self, *a, **k):
+                raise VerificationError("ollaya verifier timed out")
+
+        class Fallback:
+            name = "openai-compatible"
+            backend = "openai-compatible:x"
+
+            def verify(self, *a, **k):
+                return VerificationResult(
+                    verified=True, reason="fallback confirms",
+                    confidence=0.9, backend="openai-compatible:x")
+
+        r = EscalatingVerifier(Primary(), Fallback()).verify("task")
+        self.assertTrue(r.verified)
+        self.assertEqual(r.backend, "openai-compatible:x")
+        self.assertEqual(r.reason, "fallback confirms")
+
+    def test_primary_error_with_fallback_false_fails_closed(self):
+        from openskydive.verify import EscalatingVerifier, VerificationResult
+
+        class Primary:
+            name = "ollaya"
+            backend = "ollaya:m"
+
+            def verify(self, *a, **k):
+                raise VerificationError("ollaya verifier timed out")
+
+        class Fallback:
+            name = "openai-compatible"
+            backend = "openai-compatible:x"
+
+            def verify(self, *a, **k):
+                return VerificationResult(
+                    verified=False, reason="target not visible",
+                    confidence=0.9, backend="openai-compatible:x")
+
+        r = EscalatingVerifier(Primary(), Fallback()).verify("task")
+        self.assertFalse(r.verified)
+        self.assertEqual(r.reason, "target not visible")
+
+    def test_hedged_primary_timeout_with_fallback_false_fails_closed(self):
+        from openskydive.verify import EscalatingVerifier, VerificationResult
+
+        class Primary:
+            name = "ollaya"
+            backend = "ollaya:m"
+
+            def verify(self, *a, **k):
+                time.sleep(0.08)
+                raise VerificationError("ollaya verifier timed out")
+
+        class Fallback:
+            name = "openai-compatible"
+            backend = "openai-compatible:x"
+
+            def verify(self, *a, **k):
+                return VerificationResult(
+                    verified=False, reason="target not visible",
+                    confidence=0.9, backend="openai-compatible:x")
+
+        v = EscalatingVerifier(Primary(), Fallback(), hedge_s=0.01)
+        r = v.verify("task")
+        self.assertFalse(r.verified)
+        self.assertEqual(r.reason, "target not visible")
+        self.assertTrue(v.primary_unhealthy)
+
+    def test_hedged_strict_fallback_error_with_approved_primary_raises(self):
+        from openskydive.verify import EscalatingVerifier, VerificationResult
+
+        class Primary:
+            name = "ollaya"
+            backend = "ollaya:m"
+
+            def verify(self, *a, **k):
+                time.sleep(0.06)
+                return VerificationResult(
+                    verified=True, reason="looks done",
+                    confidence=0.9, backend="ollaya:m")
+
+        class BrokenFallback:
+            name = "openai-compatible"
+            backend = "openai-compatible:x"
+
+            def verify(self, *a, **k):
+                raise RuntimeError("llm down")
+
+        v = EscalatingVerifier(Primary(), BrokenFallback(), hedge_s=0.01)
+        with self.assertRaises(RuntimeError):
+            v.verify("compute 123+456 in cell A1")
+
+    def test_primary_error_circuit_breaker_skips_primary_on_next_call(self):
+        from openskydive.verify import EscalatingVerifier, VerificationResult
+        calls = {"primary": 0, "fallback": 0}
+
+        class Primary:
+            name = "ollaya"
+            backend = "ollaya:m"
+
+            def verify(self, *a, **k):
+                calls["primary"] += 1
+                raise RuntimeError("primary down")
+
+        class Fallback:
+            name = "openai-compatible"
+            backend = "openai-compatible:x"
+
+            def verify(self, *a, **k):
+                calls["fallback"] += 1
+                if calls["fallback"] == 1:
+                    return VerificationResult(
+                        verified=True, reason="ok", confidence=0.9,
+                        backend="openai-compatible:x")
+                raise RuntimeError("fallback failed too")
+
+        v = EscalatingVerifier(Primary(), Fallback())
+        self.assertFalse(v.primary_unhealthy)
+        r1 = v.verify("task")
+        self.assertTrue(r1.verified)
+        self.assertEqual(calls, {"primary": 1, "fallback": 1})
+        self.assertTrue(v.primary_unhealthy)
+
+        # Subsequent calls bypass the unhealthy primary entirely and remain
+        # fail-closed if the fallback itself fails.
+        with self.assertRaises(RuntimeError):
+            v.verify("task")
+        self.assertEqual(calls, {"primary": 1, "fallback": 2})
+
 
 class TestOllayaVerifier(unittest.TestCase):
+    def test_timeout_default_and_env_override(self):
+        with mock.patch.dict(os.environ, {}, clear=True):
+            v = OllayaVerifier(transport=lambda p: self._answers(0.8))
+            self.assertEqual(v.timeout, 8.0)
+
+        with mock.patch.dict(
+            os.environ, {"OPENSKYDIVE_OLLAYA_TIMEOUT": "3.5"}, clear=True
+        ):
+            v = OllayaVerifier(transport=lambda p: self._answers(0.8))
+            self.assertEqual(v.timeout, 3.5)
+
+        with mock.patch.dict(
+            os.environ,
+            {
+                "OPENSKYDIVE_OLLAYA_VERIFIER_TIMEOUT": "2.25",
+                "OPENSKYDIVE_OLLAYA_TIMEOUT": "3.5",
+            },
+            clear=True,
+        ):
+            v = OllayaVerifier(transport=lambda p: self._answers(0.8))
+            self.assertEqual(v.timeout, 2.25)
+
+        with mock.patch.dict(
+            os.environ, {"OPENSKYDIVE_OLLAYA_TIMEOUT": "3.5"}, clear=True
+        ):
+            v = OllayaVerifier(
+                timeout=1.5, transport=lambda p: self._answers(0.8))
+            self.assertEqual(v.timeout, 1.5)
+
     def _answers(self, noul, choice="completed", conf=0.6):
         return {"answers": {
             "completed": {"type": "noul", "noul": noul},
