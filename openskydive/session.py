@@ -335,6 +335,11 @@ class AgentSession:
         # (live web UI / status consumers). Exceptions never disturb
         # the agent loop.
         self.event_listener = None
+        # Optional UI hook invoked with (active, level) whenever the
+        # listening active flag changes (including global Ctrl+Space
+        # toggles that bypass UI controllers). Exceptions are ignored.
+        self.listening_listener = None
+        self._listening_notified_active = False
         self._stop = threading.Event()
         self._resume = threading.Event()
         self._resume.set()
@@ -1394,6 +1399,23 @@ class AgentSession:
                       or level is not None)
         self._cursor_call_any(("on_listening", "set_listening"),
                               active, level)
+        self._notify_listening_changed(active, level)
+
+    def _notify_listening_changed(self, active: bool, level) -> None:
+        """Notify an installed UI listener when listening starts/stops.
+
+        Level-only updates while already listening are ignored so a
+        high-rate voice-level stream doesn't spam state broadcasts."""
+        active = bool(active)
+        if getattr(self, "_listening_notified_active", None) == active:
+            return
+        self._listening_notified_active = active
+        listener = getattr(self, "listening_listener", None)
+        if callable(listener):
+            try:
+                listener(active, level)
+            except Exception:
+                pass
 
     def run_audio_instruction(self, chunks, input_mode: str = "voice-audio") -> SessionResult:
         """One audio-driven step: plan from audio chunks against the
