@@ -3430,3 +3430,89 @@ class TestLocalProviderEndpointPolicy(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestFastBrowserActions(unittest.TestCase):
+    def test_youtube_play_uses_watch_url_with_autoplay(self):
+        from openskydive.providers import _fast_browser_actions
+        calls = []
+
+        def lookup(q):
+            calls.append(q)
+            return "n61ULEU7CO0"
+
+        acts = _fast_browser_actions(
+            "Open YouTube in a browser, search for lofi hip hop, and play the first video.",
+            video_lookup=lookup)
+        self.assertEqual(calls, ["lofi hip hop"])
+        self.assertEqual(len(acts), 1)
+        self.assertEqual(acts[0].kind, "open_url")
+        self.assertEqual(acts[0].args["url"],
+                         "https://www.youtube.com/watch?v=n61ULEU7CO0&autoplay=1")
+
+    def test_youtube_play_lookup_failure_falls_back_to_results(self):
+        from openskydive.providers import _fast_browser_actions
+        acts = _fast_browser_actions(
+            "Open YouTube, search for lofi hip hop, and play the first video",
+            video_lookup=lambda q: None)
+        self.assertEqual(acts[0].kind, "open_url")
+        self.assertEqual(
+            acts[0].args["url"],
+            "https://www.youtube.com/results?search_query=lofi+hip+hop")
+
+    def test_non_youtube_search_is_not_sent_to_youtube(self):
+        from openskydive.providers import _fast_browser_actions
+        self.assertIsNone(_fast_browser_actions("search for weather in tokyo"))
+        self.assertIsNone(_fast_browser_actions("play first video"))
+
+    def test_plan_fast_path_runs_with_user_history(self):
+        from openskydive.providers import OpenAICompatibleProvider
+
+        def boom(payload):
+            raise AssertionError("fast path must not call the LLM")
+
+        p = OpenAICompatibleProvider("k", transport=boom)
+        import openskydive.providers as prov
+        orig = prov._fetch_youtube_first_video_id
+        prov._fetch_youtube_first_video_id = lambda q, timeout=2.5: "n61ULEU7CO0"
+        try:
+            acts = p.plan(
+                "Open YouTube, search for lofi hip hop, and play the first video",
+                FRAME, ["user: Open YouTube, search for lofi hip hop, and play the first video"])
+        finally:
+            prov._fetch_youtube_first_video_id = orig
+        self.assertEqual(acts[0].args["url"],
+                         "https://www.youtube.com/watch?v=n61ULEU7CO0&autoplay=1")
+
+    def test_plan_fast_path_skipped_after_actions_or_rejection(self):
+        from openskydive.providers import OpenAICompatibleProvider
+        seen = []
+
+        def transport(payload):
+            seen.append(payload)
+            return {"choices": [{"message": {"content": '{"actions": []}'}}]}
+
+        p = OpenAICompatibleProvider("k", transport=transport)
+        p.plan("Open YouTube, search for lofi hip hop, and play the first video",
+               FRAME, ["user: Open YouTube, search for lofi hip hop, and play the first video",
+                       "open_url url='https://example.com' [ok]"])
+        p.plan("Open YouTube, search for lofi hip hop, and play the first video",
+               FRAME, ["user: Verifier rejected: not playing yet"])
+        self.assertEqual(len(seen), 2)
+
+    def test_malformed_actions_do_not_become_planner_done(self):
+        from openskydive.providers import OpenAICompatibleProvider, ProviderError
+
+        def transport(payload):
+            return {"choices": [{"message": {"content":
+                    '{"actions":[{"click":{"x":3,"y":4}}]}'}}]}
+
+        p = OpenAICompatibleProvider("k", transport=transport)
+        with self.assertRaises(ProviderError):
+            p.plan("click it", FRAME, [])
+
+    def test_prompts_warn_against_toggling_youtube_playback(self):
+        from openskydive.providers import _SYSTEM, _PLAN_SYSTEM
+        self.assertIn("toggle play/pause", _SYSTEM)
+        self.assertIn("never click the center", _SYSTEM)
+        self.assertIn("never center-click or press k/Space", _PLAN_SYSTEM)

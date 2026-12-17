@@ -450,28 +450,98 @@ def _mock_search_url(query: str, youtube: bool) -> str:
         return ("https://www.youtube.com/results?search_query=" + encoded)
     return "https://www.google.com/search?q=" + encoded
 
-def _fast_browser_actions(text: str) -> list[Action] | None:
+_YT_VIDEO_ID_RE = re.compile(r'"videoId":"([A-Za-z0-9_-]{11})"')
+_YT_FETCH_CACHE: "OrderedDict[str, str | None]" = OrderedDict()
+
+
+def _fetch_youtube_first_video_id(query: str, timeout: float = 2.5) -> str | None:
+    """Best-effort lookup of the first YouTube result's videoId for a query.
+
+    Returns None on any network/HTTP/parse failure so callers fall back to the
+    search-results URL. Bounded read, injectable for tests (no network in CI).
+    """
+    key = (query or "").strip().lower()
+    if not key:
+        return None
+    if key in _YT_FETCH_CACHE:
+        _YT_FETCH_CACHE.move_to_end(key)
+        return _YT_FETCH_CACHE[key]
+    vid = None
+    try:
+        url = ("https://www.youtube.com/results?search_query="
+               + quote_plus(query))
+        req = urllib.request.Request(url, headers={
+            "User-Agent": ("Mozilla/5.0 (X11; Linux x86_64) "
+                           "AppleWebKit/537.36 (KHTML, like Gecko) "
+                           "Chrome/126.0 Safari/537.36"),
+            "Accept-Language": "en-US,en;q=0.9",
+            "Cookie": "CONSENT=YES+",
+        })
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read(2_097_152)
+        if isinstance(raw, (bytes, bytearray)):
+            raw = bytes(raw).decode("utf-8", "ignore")
+        m = _YT_VIDEO_ID_RE.search(str(raw))
+        if m:
+            vid = m.group(1)
+    except Exception:
+        vid = None
+    _YT_FETCH_CACHE[key] = vid
+    while len(_YT_FETCH_CACHE) > 32:
+        _YT_FETCH_CACHE.popitem(last=False)
+    return vid
+
+
+def _is_youtube_instruction(lower: str) -> bool:
+    return bool(re.search(r"\byoutube\b|\byoutu\.be\b", lower or ""))
+
+
+def _wants_play(lower: str, kind: str) -> bool:
+    if kind == "play":
+        return True
+    return bool(re.search(r"\b(play|watch)\b", lower or ""))
+
+
+def _fast_browser_actions(text: str, *,
+                          video_lookup=None) -> list[Action] | None:
     """Deterministic direct-URL fast path for obvious web search/play tasks.
 
-    Avoids slow brittle homepage navigation for common YouTube/search intents.
-    Returns a single open_url action, or None when no safe URL is obvious.
+    For YouTube play requests, looks up the first videoId (bounded network
+    lookup, injectable for tests) and opens the watch URL with autoplay;
+    falls back to the direct search-results URL on lookup failure.
     """
     direct = _extract_mock_browser_url(text)
     if direct:
         return [Action("open_url", {"url": direct}, "fast-path")]
     lower = (text or "").lower()
-    query, is_youtube = _extract_mock_browser_query(text)
-    if query and (is_youtube or "youtube" in lower):
-        return [Action("open_url", {"url": _mock_search_url(query, True)}, "fast-path")]
-    # common "search X on youtube" / "play X on youtube" without explicit site
-    if "youtube" in lower:
-        m = re.search(r"\b(?:search|find|look\s+up|play|watch)\b(?:\s+for)?\s+(.+?)(?:\s+on\s+youtube\b|$)", lower, re.I)
-        if m:
-            q = _clean_mock_query(m.group(1), "play" if "play" in lower or "watch" in lower else "search")
-            if q:
-                return [Action("open_url", {"url": _mock_search_url(q, True)}, "fast-path")]
+    query, kind = _extract_mock_browser_query(text)
+    if query and _is_youtube_instruction(lower):
+        if _wants_play(lower, kind):
+            lookup = video_lookup or _fetch_youtube_first_video_id
+            try:
+                vid = lookup(query)
+            except Exception:
+                vid = None
+            if isinstance(vid, str) and re.match(r"^[A-Za-z0-9_-]{11}$", vid):
+                return [Action(
+                    "open_url",
+                    {"url": f"https://www.youtube.com/watch?v={vid}&autoplay=1"},
+                    "fast-path")]
+        return [Action("open_url", {"url": _mock_search_url(query, True)},
+                       "fast-path")]
     return None
 
+
+def _history_has_actions(history) -> bool:
+    for entry in history or []:
+        text = str(entry or "")
+        low = text.lower()
+        if "verifier rejected" in low or "not verified" in low:
+            return True
+        if text.startswith("user:"):
+            continue
+        return True
+    return False
 
 
 def _detect_mock_site(low: str) -> str | None:
@@ -699,6 +769,15 @@ _SYSTEM = (
     "multi-step: open/focus Chrome, press ctrl+L to focus the address "
     "bar, type the URL, press Return, wait briefly and re-read the next "
     "frame, then click the target or search box and verify the result. "
+    "YouTube playback: never click the center of the video or press k/Space "
+    "to check whether it is playing — clicking the video and k/Space toggle "
+    "play/pause and will pause an already-playing video. On a watch page, "
+    "inspect the player first: if a pause icon or advancing timestamp/progress "
+    "is visible, do not toggle. Only if a large play-button overlay and a "
+    "stopped timestamp show it is paused, click that play button once (or "
+    "press k once), wait 2 seconds, and re-check. Prefer opening a specific "
+    "video with https://www.youtube.com/watch?v=<id>&autoplay=1. Only report "
+    "done when the player shows it playing. "
     "If an action fails or has no effect, do not repeat it blindly: "
     "inspect the next frame and try an alternative route, app, "
     "website, or tool. "
@@ -745,9 +824,12 @@ _PLAN_SYSTEM = (
     "is absent or unavailable, open or focus a browser (e.g. Google "
     "Chrome), navigate to the website, then include the search/click/"
     "play steps there; use open_url {url} when appropriate. For YouTube "
-    "search/play, prefer open_url to a direct results/watch URL "
-    "(e.g. https://www.youtube.com/results?search_query=<query>) instead of "
-    "opening the homepage and navigating manually. Browser "
+    "search, open a direct results URL "
+    "(https://www.youtube.com/results?search_query=<query>); when asked to "
+    "play the first result/video, open its watch URL directly with "
+    "&autoplay=1 instead of the homepage. After opening a watch URL, wait "
+    "briefly and inspect the player; never center-click or press k/Space to "
+    "test playback because they toggle play/pause. Browser "
     "navigation is multi-step: open/focus Chrome, press ctrl+L to "
     "focus the address bar, type the URL, press Return, wait briefly "
     "and re-read the frame, then click the target or search box and "
@@ -1273,11 +1355,21 @@ class OpenAICompatibleProvider:
             # Tolerant parse (live models occasionally emit malformed
             # entries like {"wait": 2} or junk): skip bad entries, keep
             # valid ones — one bad action must not kill the whole plan.
-            for entry in parsed.get("actions", []) or []:
+            raw_actions = (parsed.get("actions", [])
+                           if isinstance(parsed, dict) else []) or []
+            if not isinstance(raw_actions, list):
+                raw_actions = [raw_actions]
+            for entry in raw_actions:
                 try:
                     actions.append(Action.from_dict(entry, self.name))
                 except Exception:
                     continue
+            if raw_actions and not actions:
+                # All entries were syntactically malformed: do not let the
+                # session mistake an empty list for a genuine planner-done.
+                raise ProviderError(
+                    "provider returned only malformed actions "
+                    f"({len(raw_actions)} entries) — refusing to treat as done")
             return actions
         except BaseException as exc:
             error_for_log = _redact_error(exc, extra=(self.api_key,))
@@ -1337,7 +1429,7 @@ class OpenAICompatibleProvider:
     def plan(self, instruction: str, frame: Frame, history: list[str]) -> list[Action]:
         # Fast path for obvious web search/play intents: open the target URL
         # directly instead of brittle homepage/manual-navigation plans.
-        if not history:
+        if not _history_has_actions(history):
             fast = _fast_browser_actions(instruction)
             if fast:
                 return _scale_actions(fast, 1.0)
@@ -1367,6 +1459,10 @@ class OpenAICompatibleProvider:
         """Plan the COMPLETE task in one call (ordered step list).
         Used by PlannedHybridProvider so the expensive chat model is
         called once per task instead of once per step."""
+        if not _history_has_actions(history):
+            fast = _fast_browser_actions(instruction)
+            if fast:
+                return _scale_actions(fast, 1.0)
         image, factor = self._image_b64(frame)
         content: list[dict] = [{"type": "text", "text": instruction}]
         mode_part = self._mode_part()
@@ -1421,6 +1517,10 @@ class OpenAICompatibleProvider:
         """
         if not frames:
             raise ProviderError("plan_stream needs at least one frame")
+        if not _history_has_actions(history):
+            fast = _fast_browser_actions(instruction)
+            if fast:
+                return _scale_actions(fast, 1.0)
         t0 = frames[0].timestamp
         timing = "\n".join(
             f"frame seq={f.seq} timestamp={f.timestamp:.3f} "
