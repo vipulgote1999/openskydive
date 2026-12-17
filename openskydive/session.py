@@ -1070,19 +1070,90 @@ class AgentSession:
         Click handlers/paint can land just after the frame that triggered the
         action; verifying that stale frame produced false negatives (e.g.
         Compose modal opened but verifier still saw the pre-click page).
+
+        Adaptive settle: poll the live feed instead of blindly sleeping the
+        whole settle window.  Once a significantly changed frame arrives,
+        wait a short quiescence for continued paint to stop and return the
+        newest frame (saves most of the 3.5s navigation settle).  Small
+        settles keep a brief post-change quiescence so completion
+        verification never races a partial paint.  If the screen never
+        changes, retain the original timeout + newer/latest fallback.
         """
         try:
-            deadline = time.monotonic() + max(0.0, settle_s)
-            while time.monotonic() < deadline:
+            settle = max(0.0, float(settle_s))
+            start = time.monotonic()
+            settle_deadline = start + settle
+            navigation = settle >= 1.0
+            poll_s = 0.04
+            quiescence_s = 0.25 if navigation else 0.10
+            current_seq = getattr(current, "seq", None)
+            observed = current
+            observed_seq = current_seq
+            changed = False
+            quiesce_deadline = None
+            stopped = False
+
+            while True:
+                now = time.monotonic()
                 if self._stop.is_set() or self._steer_pending():
+                    stopped = True
                     break
-                time.sleep(min(0.05, max(0.0, deadline - time.monotonic())))
-            newer = buffer.get_newer_than(current.seq, timeout=0.35)
+                deadline = (settle_deadline if quiesce_deadline is None
+                            else quiesce_deadline)
+                remaining = deadline - now
+                if remaining <= 0:
+                    break
+                wait = min(poll_s, remaining)
+                poll_start = time.monotonic()
+                newer = None
+                try:
+                    newer = buffer.get_newer_than(
+                        observed_seq, timeout=wait)
+                except Exception:
+                    newer = None
+                poll_done = time.monotonic()
+                advanced = False
+                if (newer is not None
+                        and getattr(newer, "seq", None) != observed_seq):
+                    prev = observed
+                    observed = newer
+                    observed_seq = getattr(newer, "seq", None)
+                    advanced = True
+                    if not changed:
+                        if _frame_changed_significantly(current, newer):
+                            changed = True
+                            quiesce_deadline = min(
+                                poll_done + quiescence_s,
+                                settle_deadline + quiescence_s)
+                    elif _frame_changed_significantly(prev, newer):
+                        # Still painting: extend quiescence briefly, capped
+                        # so the overall wait stays bounded.
+                        quiesce_deadline = min(
+                            poll_done + quiescence_s,
+                            settle_deadline + quiescence_s)
+                if not advanced:
+                    elapsed_poll = poll_done - poll_start
+                    if elapsed_poll < wait:
+                        rem = wait - elapsed_poll
+                        while rem > 0:
+                            if self._stop.is_set() or self._steer_pending():
+                                stopped = True
+                                break
+                            chunk = min(poll_s, rem)
+                            time.sleep(chunk)
+                            rem -= chunk
+                        if stopped:
+                            break
+
+            if stopped:
+                return observed
+            if observed is not current or observed_seq != current_seq:
+                return observed
+            newer = buffer.get_newer_than(current_seq, timeout=0.35)
             if newer is not None:
                 return newer
             latest = buffer.get_latest(timeout=0.05)
-            if latest is not None and getattr(latest, "seq", None) != getattr(
-                    current, "seq", None):
+            if latest is not None and getattr(latest, "seq", None) != current_seq:
                 return latest
         except Exception:
             pass
