@@ -849,6 +849,39 @@ class TestVerifierPromptCreationGuard(unittest.TestCase):
         self.assertIn("file-manager window", verify._SYSTEM_PROMPT)
 
 
+class TestVerifierNoisyInstructionGuidance(unittest.TestCase):
+    def test_prompt_interprets_noisy_typos_and_ignores_unrequested_fields(self):
+        from openskydive import verify
+        low = verify._SYSTEM_PROMPT.lower()
+        self.assertIn("speech-to-text", low)
+        self.assertIn("gmail dot com", low)
+        self.assertIn("rategmail.com", low)
+        self.assertIn("only requirements actually stated", low)
+        self.assertIn("email subject", low)
+        self.assertIn("do not require optional fields", low)
+        self.assertIn("missing or wrong requested", low)
+
+    def test_ollaya_question_interprets_noisy_instruction(self):
+        from openskydive.verify import OllayaVerifier, VerificationResult
+        frame = SyntheticFrameSource(320, 200).grab(1)
+        captured = {}
+
+        def transport(payload):
+            captured["q"] = payload["questions"]["completed"]["instructions"]
+            return {"answers": {
+                "completed": {"noul": 0.8},
+                "status": {"choice": "completed", "confidence": 0.8,
+                           "probabilities": {"completed": 0.8}},
+            }}
+
+        r = OllayaVerifier(transport=transport).verify("task with typo", frame=frame)
+        self.assertTrue(r.verified)
+        q = captured["q"].lower()
+        self.assertIn("intended requested result", q)
+        self.assertIn("speech-to-text", q)
+        self.assertIn("unrequested optional fields", q)
+
+
 class TestCreationProvenanceGuard(unittest.TestCase):
     def test_draw_task_with_only_navigation_is_rejected(self):
         from openskydive.verify import creation_provenance_error
