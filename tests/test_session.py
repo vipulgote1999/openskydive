@@ -1052,6 +1052,19 @@ class TestSession(unittest.TestCase):
         self.assertEqual(r.stopped_by, "takeover")
         self.assertNotIn("takeover-resumed", [e.kind for e in r.events])
 
+    def test_drag_x2_y2_plan_executes_without_crashing(self):
+        s, backend = make_session(provider=StubProvider([
+            Action("drag", {"x1": 10, "y1": 20, "x2": 30, "y2": 40},
+                   "stub")
+        ]))
+        r = s.run_instruction("drag from 10,20 to 30,40")
+        self.assertIsNone(r.stopped_by)
+        self.assertEqual(r.executed, ["drag x=30 x1=10 y=40 y1=20"])
+        drags = [a for a in backend.executed if a.kind == "drag"]
+        self.assertEqual(len(drags), 1)
+        self.assertEqual(drags[0].args.get("x"), 30)
+        self.assertEqual(drags[0].args.get("y"), 40)
+
     def test_no_frames_retained_by_default(self):
         with TemporaryDirectory() as d:
             s, _ = make_session(output_dir=Path(d) / "frames")
