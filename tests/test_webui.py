@@ -1458,6 +1458,68 @@ class TestWebUiListenAndStatus(unittest.TestCase):
             ctl.set_listening(False)
             ctl.close()
 
+    def test_repeated_state_polls_do_not_emit_discovery_logs_repeatedly(self):
+        import logging
+        from openskydive import logging_utils as lu
+
+        with tempfile.TemporaryDirectory() as d, _clean_config_env(d):
+            log_state = lu.configure_logging(
+                log_dir=Path(d) / "logs",
+                console_level=logging.CRITICAL,
+                argv=[])
+            ctl = WebUiController(FakeSession())
+            try:
+                env = {
+                    "PATH": "",
+                    "OPENSKYDIVE_RECORD_STREAM_CMD": "",
+                    "OPENSKYDIVE_GUI_STT": "auto",
+                    "HEX_BIN": "",
+                    "HEX_MODELS_DIR": str(Path(d) / "missing"),
+                }
+                with mock.patch.dict(os.environ, env, clear=False):
+                    ctl.state()
+                    for _ in range(25):
+                        # Expire controller caches so discovery helpers run
+                        # again, as they would on slow TTL boundaries.
+                        ctl._invalidate_status_caches(settings=True)
+                        ctl.state()
+                path = Path(log_state.jsonl_path)
+                events = []
+                if path.exists():
+                    events = [
+                        json.loads(line) for line in
+                        path.read_text(encoding="utf-8").splitlines()
+                        if line.strip()
+                    ]
+                names = [event.get("event") for event in events]
+                for name in ("hex_discovery", "model_discovery",
+                             "availability", "speech_output_resolution",
+                             "voice_status"):
+                    self.assertLessEqual(names.count(name), 1, name)
+            finally:
+                ctl.close()
+                lu.shutdown_logging()
+
+    def test_state_reflects_settings_changes_with_cached_load(self):
+        from openskydive import settings as settings_store
+
+        with tempfile.TemporaryDirectory() as d, _clean_config_env(d):
+            ctl = WebUiController(FakeSession())
+            try:
+                state = ctl.state()
+                self.assertTrue(state["stream"])
+                self.assertEqual(state["reasoningEffort"], "none")
+                settings_store.save_settings({
+                    **settings_store.DEFAULT_SETTINGS,
+                    "stream": False,
+                    "reasoning_effort": "high",
+                })
+                state = ctl.state()
+                self.assertFalse(state["stream"])
+                self.assertEqual(state["reasoningEffort"], "high")
+            finally:
+                ctl.close()
+
     def test_snapshot_planner_model_verifier_decider_fields(self):
         s = FakeSession()
         s.provider = SimpleNamespace(
