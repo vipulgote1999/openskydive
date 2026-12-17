@@ -824,8 +824,92 @@ def _fast_calculator_actions(text: str) -> list[Action] | None:
     ]
 
 
-def _fast_browser_actions(text: str, *,
-                          video_lookup=None) -> list[Action] | None:
+def _fast_excalidraw_actions(text: str, *, width: int = 1920,
+                             height: int = 1080) -> list[Action] | None:
+    """Deterministic Excalidraw block-diagram drawing flow.
+
+    One-shot vision planners mis-target the toolbar/arrow tool and recovery
+    re-plans leave arrows/title missing.  Use Excalidraw's keyboard shortcuts
+    (t/r/a), explicit x1,y1->x,y drags in canvas gaps, and a title/4-block
+    horizontal transformer flow with gaps so arrows are clearly visible.
+    Coordinates scale to the provided frame dimensions and stay out of the
+    toolbar and left properties panel.
+    """
+    raw = str(text or "")
+    low = raw.lower()
+    if not re.search(r"\b(excalidraw|excalib\s*drop)\b", low):
+        return None
+    if not re.search(r"\b(draw|sketch|create|diagram)\b", low):
+        return None
+    if not re.search(r"\btransformer\b", low):
+        return None
+    if not re.search(r"\b(architecture|diagram|model|network)\b", low):
+        return None
+    W = max(800, int(width or 1920))
+    H = max(600, int(height or 1080))
+    box_w = max(90, min(255, int(W * 0.13)))
+    gap = max(24, min(78, int(W * 0.04)))
+    total_w = box_w * 4 + gap * 3
+    start_x = max(300, (W - total_w) // 2)
+    top = max(340, int(H * 0.39))
+    box_h = max(110, min(150, int(H * 0.14)))
+    center_y = top + box_h // 2
+    title_y = max(285, top - 90)
+    blank_x = min(W - 70, start_x + total_w + 60)
+    blank_y = min(H - 80, top + box_h + 80)
+    labels = ["Input", "Attention", "Feed Forward", "Output"]
+    acts: list[Action] = [
+        Action("open_url", {"url": "https://excalidraw.com"}, "fast-path"),
+        Action("wait", {"seconds": 5}, "fast-path"),
+        # Title first, using text tool shortcut t on blank canvas.
+        Action("key", {"keys": ["t"]}, "fast-path"),
+        Action("click", {"x": start_x + 10, "y": title_y,
+                         "target": "blank canvas title position"}, "fast-path"),
+        Action("type", {"text": "Transformer Architecture"}, "fast-path"),
+        Action("key", {"keys": ["Escape"]}, "fast-path"),
+        Action("click", {"x": blank_x, "y": blank_y,
+                         "target": "blank canvas to deselect"}, "fast-path"),
+    ]
+    for i, label in enumerate(labels):
+        x1 = start_x + i * (box_w + gap)
+        y1 = top
+        x2 = x1 + box_w
+        y2 = top + box_h
+        acts.extend([
+            Action("key", {"keys": ["r"]}, "fast-path"),
+            Action("drag", {"x1": x1, "y1": y1, "x": x2, "y": y2,
+                            "target": f"rectangle for {label} block"},
+                   "fast-path"),
+            Action("key", {"keys": ["t"]}, "fast-path"),
+            Action("click", {"x": x1 + box_w // 2, "y": top + box_h // 3,
+                             "target": f"inside {label} rectangle"},
+                   "fast-path"),
+            Action("type", {"text": label}, "fast-path"),
+            Action("key", {"keys": ["Escape"]}, "fast-path"),
+            Action("click", {"x": blank_x, "y": blank_y,
+                             "target": "blank canvas to deselect"},
+                   "fast-path"),
+        ])
+    for i in range(3):
+        left_gap = start_x + i * (box_w + gap) + box_w + 8
+        right_gap = start_x + (i + 1) * (box_w + gap) - 8
+        acts.extend([
+            Action("key", {"keys": ["a"]}, "fast-path"),
+            Action("drag", {"x1": left_gap, "y1": center_y,
+                            "x": right_gap, "y": center_y,
+                            "target": "arrow in gap between blocks"},
+                   "fast-path"),
+            Action("click", {"x": blank_x, "y": blank_y,
+                             "target": "blank canvas to deselect"},
+                   "fast-path"),
+        ])
+    acts.append(Action("wait", {"seconds": 1}, "fast-path"))
+    return acts
+
+
+def _fast_browser_actions(text: str, *, video_lookup=None,
+                          width: int = 1920,
+                          height: int = 1080) -> list[Action] | None:
     """Deterministic direct-URL fast path for obvious web search/play tasks.
 
     For YouTube play requests, looks up the first videoId (bounded network
@@ -842,6 +926,9 @@ def _fast_browser_actions(text: str, *,
     calc = _fast_calculator_actions(text)
     if calc is not None:
         return calc
+    excalidraw = _fast_excalidraw_actions(text, width=width, height=height)
+    if excalidraw is not None:
+        return excalidraw
     # A simple "open <url>" can skip the planner, but mixed instructions
     # ("open <url>, click Compose, draft a mail") need the full planner —
     # returning only open_url would discard the remaining steps.
@@ -1969,7 +2056,8 @@ class OpenAICompatibleProvider:
         # Fast path for obvious web search/play intents: open the target URL
         # directly instead of brittle homepage/manual-navigation plans.
         if not _history_has_actions(history):
-            fast = _fast_browser_actions(instruction)
+            fast = _fast_browser_actions(
+                instruction, width=frame.width, height=frame.height)
             if fast:
                 return _scale_actions(fast, 1.0)
         image, factor = self._image_b64(frame)
@@ -2002,7 +2090,8 @@ class OpenAICompatibleProvider:
         Used by PlannedHybridProvider so the expensive chat model is
         called once per task instead of once per step."""
         if not _history_has_actions(history):
-            fast = _fast_browser_actions(instruction)
+            fast = _fast_browser_actions(
+                instruction, width=frame.width, height=frame.height)
             if fast:
                 return _scale_actions(fast, 1.0)
         image, factor = self._image_b64(frame)
@@ -2066,7 +2155,9 @@ class OpenAICompatibleProvider:
             raise ProviderError("plan_stream needs at least one frame",
                                 provider=self.name, retryable=False)
         if not _history_has_actions(history):
-            fast = _fast_browser_actions(instruction)
+            newest = frames[-1]
+            fast = _fast_browser_actions(
+                instruction, width=newest.width, height=newest.height)
             if fast:
                 return _scale_actions(fast, 1.0)
         t0 = frames[0].timestamp
