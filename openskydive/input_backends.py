@@ -109,6 +109,8 @@ _APP_ID_MAP = {
     "xed": "org.x.editor", "text editor": "org.x.editor",
     "calculator": "org.gnome.Calculator",
     "gnome calculator": "org.gnome.Calculator",
+    "files": "nemo", "file manager": "nemo", "nemo": "nemo",
+    "nautilus": "nemo", "thunar": "nemo",
 }
 
 # Preferred browser binaries for URL opening / browser app fallback.
