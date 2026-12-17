@@ -1602,6 +1602,79 @@ class TestPlannedHybridProvider(unittest.TestCase):
                     self.assertGreaterEqual(a.args[k], 0)
                     self.assertLess(a.args[k], 1280 if k in ("x", "x1") else 720)
 
+    def test_fast_path_waits_use_short_settles_and_readiness_conditions(self):
+        from openskydive.providers import (
+            _fast_libreoffice_writer_actions,
+            _fast_libreoffice_impress_actions,
+            _fast_libreoffice_calc_actions,
+            _fast_editor_actions,
+            _fast_nemo_rename_actions,
+            _fast_evince_actions,
+            _fast_calculator_actions,
+            _fast_excalidraw_actions,
+        )
+        def fixed_sum(acts):
+            return sum(float(a.args.get("seconds", 0)) for a in acts
+                       if a.kind == "wait" and not any(
+                           k.startswith("until_") for k in a.args))
+
+        writer = _fast_libreoffice_writer_actions(
+            "Open LibreOffice Writer, type 'Hello' into the new document, "
+            "save it as /tmp/x.odt, and confirm the saved file is visible.")
+        self.assertLessEqual(fixed_sum(writer), 1.4)
+        self.assertTrue(any(
+            a.args.get("until_window_title") == "Save" for a in writer))
+        self.assertEqual(writer[-1].args.get("until_file_exists"),
+                         "/tmp/x.odt")
+
+        impress = _fast_libreoffice_impress_actions(
+            "Open LibreOffice Impress, type 'Hi' into the slide title "
+            "placeholder, save it as /tmp/x.odp, and confirm it is visible.")
+        self.assertLessEqual(fixed_sum(impress), 1.4)
+        self.assertEqual(impress[-1].args.get("until_file_exists"),
+                         "/tmp/x.odp")
+
+        calc = _fast_libreoffice_calc_actions(
+            "Open LibreOffice Calc, compute 123+456 in cell A1, and "
+            "confirm 579 is visible.")
+        self.assertLessEqual(fixed_sum(calc), 1.2)
+
+        editor = _fast_editor_actions(
+            "Open the Text Editor (xed), type 'Hi' into the document, "
+            "save it as /tmp/x.txt")
+        self.assertLessEqual(fixed_sum(editor), 1.5)
+        self.assertTrue(any(
+            a.args.get("until_window_title") == "Save" for a in editor))
+        self.assertEqual(editor[-1].args.get("until_file_exists"),
+                         "/tmp/x.txt")
+
+        nemo = _fast_nemo_rename_actions(
+            "Open Files (Nemo), go to /tmp, rename a.txt to b.txt, "
+            "and confirm the renamed file is visible.")
+        self.assertLessEqual(fixed_sum(nemo), 2.0)
+        self.assertEqual(nemo[-1].args.get("until_file_exists"),
+                         "/tmp/b.txt")
+
+        evince = _fast_evince_actions(
+            "Open Document Viewer (Evince), open the PDF /tmp/a.pdf")
+        self.assertLessEqual(fixed_sum(evince), 1.0)
+        self.assertTrue(any(
+            a.args.get("until_window_title") == "Open Document"
+            for a in evince))
+        self.assertEqual(evince[-1].args.get("until_window_title"), "a.pdf")
+
+        calc_app = _fast_calculator_actions(
+            "Open the Calculator app, compute 21 * 2, and confirm 42 is visible.")
+        self.assertLessEqual(fixed_sum(calc_app), 1.0)
+
+        excalidraw = _fast_excalidraw_actions(
+            "Open Google Chrome and go to Excalib Drop and draw a "
+            "transformer architecture there.")
+        self.assertLessEqual(fixed_sum(excalidraw), 1.1)
+        self.assertTrue(any(
+            a.args.get("until_window_title") == "Excalidraw"
+            for a in excalidraw))
+
     def test_plain_open_gmail_does_not_use_compose_fast_path(self):
         from openskydive.providers import _fast_browser_actions
         self.assertIsNone(_fast_browser_actions("Open Gmail in Chrome"))
