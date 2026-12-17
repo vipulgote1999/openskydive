@@ -1169,6 +1169,49 @@ class TestPlannedHybridProvider(unittest.TestCase):
         self.assertEqual([(a.kind, a.args["x"]) for a in acts],
                          [("click", 42)])
 
+    def test_far_dexter_grounding_falls_back_to_planned_coords(self):
+        from openskydive.providers import PlannedHybridProvider
+
+        class LLM:
+            name = "llm"
+
+            def plan_task(self, instruction, frame, history):
+                return [Action("click", {"x": 78, "y": 131,
+                                         "target": "Compose button"})]
+
+        class WildDexter:
+            name = "dexter"
+
+            def plan(self, instruction, frame, history):
+                return [Action("move", {"x": 1178, "y": 198})]
+
+        h = PlannedHybridProvider(WildDexter(), LLM())
+        acts = h.plan("draft a mail", FRAME, [])
+        self.assertEqual(len(acts), 1)
+        self.assertEqual(acts[0].kind, "click")
+        self.assertEqual((acts[0].args["x"], acts[0].args["y"]), (78, 131))
+
+    def test_near_dexter_grounding_still_converts_move_to_click(self):
+        from openskydive.providers import PlannedHybridProvider
+
+        class LLM:
+            name = "llm"
+
+            def plan_task(self, instruction, frame, history):
+                return [Action("click", {"x": 100, "y": 100,
+                                         "target": "Save button"})]
+
+        class NearDexter:
+            name = "dexter"
+
+            def plan(self, instruction, frame, history):
+                return [Action("move", {"x": 112, "y": 106})]
+
+        h = PlannedHybridProvider(NearDexter(), LLM())
+        acts = h.plan("click save", FRAME, [])
+        self.assertEqual(acts[0].kind, "click")
+        self.assertEqual((acts[0].args["x"], acts[0].args["y"]), (112, 106))
+
     def test_explicit_coordinate_instruction_skips_dexter_grounding(self):
         # Literal coords "click at 100,100": planned coords (after the
         # sent-image rescale) are authoritative; Dexter ignores

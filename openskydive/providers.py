@@ -3143,6 +3143,46 @@ class PlannedHybridProvider:
                         component="provider.planned-hybrid")
                 return [step]  # planned coordinates as fallback
             if grounded:
+                # Guard against wild Dexter groundings: when the planned
+                # step already carries coordinates and Dexter lands far
+                # away from them, trust the planner's scaled coordinates
+                # instead (live Gmail bug: planned Compose at 78,131 was
+                # grounded onto the search-options icon at 1178,198).
+                try:
+                    gx = gy = None
+                    for ga in grounded:
+                        if "x" in ga.args and "y" in ga.args:
+                            gx, gy = float(ga.args["x"]), float(ga.args["y"])
+                    if (gx is not None and "x" in step.args
+                            and "y" in step.args):
+                        px, py = float(step.args["x"]), float(step.args["y"])
+                        fw = float(getattr(frame, "width", 0) or 0)
+                        fh = float(getattr(frame, "height", 0) or 0)
+                        threshold = max(180.0, 0.25 * max(fw, fh)) \
+                            if (fw or fh) else 300.0
+                        dist = ((gx - px) ** 2 + (gy - py) ** 2) ** 0.5
+                        if dist > threshold:
+                            if active:
+                                _log_provider_event(
+                                    "planned_grounding_fallback",
+                                    {"wrapper": "planned-hybrid",
+                                     "provider": dex_name,
+                                     "fallback": "planned_coordinates",
+                                     "chosen": "planned",
+                                     "reason": "dexter_disagrees_with_plan",
+                                     "action_kind": step.kind,
+                                     "planned": [px, py],
+                                     "grounded": [gx, gy],
+                                     "distance_px": round(dist, 1),
+                                     "threshold_px": round(threshold, 1),
+                                     "duration_ms": (
+                                         time.perf_counter() - ground_start)
+                                     * 1000.0},
+                                    level=logging.WARNING,
+                                    component="provider.planned-hybrid")
+                            return [step]
+                except Exception:
+                    pass
                 # Dexter often grounds a planned click to a motion-only
                 # chunk (move, no press). Without a click the session
                 # just moves and stops. Keep the grounded position and
