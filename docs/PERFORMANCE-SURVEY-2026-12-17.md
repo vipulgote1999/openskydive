@@ -269,3 +269,37 @@ Survey scope: re-derived 65 recent runs (2202.6 s wall) and inspected
 - Condition waits: requested/elapsed/early-exit reason and condition timeout rate.
 - Read-only replay analyzer over event JSONL plus synthetic-clock unit tests and
   live X11/Xvfb e2e success-rate checks before/after each atomic change.
+
+## Implemented optimizations and measured results (turn progress)
+
+- **Verifier (`verify.py`, commits `478d09f`, `093e1eb`)**
+  - Strict positional/literal/placeholder instructions skip the redundant local
+    Ollaya call entirely and go straight to the required LLM verifier.
+  - Non-strict primary runs in a daemon worker with hedged fallback after
+    configurable `hedge_s` (default 1.0s; env `OPENSKYDIVE_VERIFY_HEDGE_S`).
+  - Per-instance circuit breaker routes subsequent calls straight to fallback
+    after a primary error/timeout (fail-closed preserved).
+  - Ollaya default timeout reduced 20s → 8s with env overrides.
+- **Session (`session.py`, commits `caa5578`, `b073633`, `016fb41`, `2ad1c4d`)**
+  - One feedback retry is still allowed after a rejected verification.
+  - If the retry again returns no actions, no action executed and the screen is
+    unchanged (sampled pixel digest threshold), stop `unverified` before paying
+    for another verifier call; no false completion path added.
+- **Fast-path waits (`providers.py`, commits `d49af8e`, `593d790`)**
+  - Impress 23.5s→6.75s, Writer 16.5s→7.85s, Calc 10s→4.1s, Nemo 9.6s→6.5s,
+    Evince 8s→4.2s, Calculator 4s→2.1s, xed 16s→8.2s.
+- **Real desktop validation**
+  - Impress ODP saved exact title (`perf1-impress.odp`, 14,053 B) in **24s** vs
+    earlier 31s real69 (action phase 9.5s; verifier LLM 14.0s).
+  - Writer ODT saved exact text (`perf2-writer.odt`, 10,142 B) in **14s** vs
+    earlier 25s real58 (**-44%**).
+  - DuckDuckGo quoted search verified in **7s** vs earlier 10s (**-30%**).
+  - Calculator non-strict D1 accepted `17.5×4=70` in **5s**.
+  - No-progress `"I want you to"` stopped fail-closed in **18s** vs earlier
+    114.8s (**-84%**) with clear no-progress unverified reason.
+  - Direct fast-path action validation: Impress 9.17s, Writer 9.38s, Calc 5.0s,
+    Calculator 3.0s, Evince 5.2s, Nemo 8.0s, xed 9.8s.
+- **Regression verification**
+  - Full headless suite: `Ran 1486 tests in 91.331s — OK (skipped=43)`.
+  - `scripts/benchmark.py` ALL PASS: open-and-type 67ms, click-coords 42ms,
+    circle-and-type 41ms, risky-denied 21ms; scored **6/6** PASS.
