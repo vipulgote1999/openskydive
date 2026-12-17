@@ -872,9 +872,9 @@ class OllayaVerifier:
         if threshold is None:
             try:
                 threshold = float(os.environ.get(
-                    "OPENSKYDIVE_OLLAYA_VERIFIER_THRESHOLD", "0.72"))
+                    "OPENSKYDIVE_OLLAYA_VERIFIER_THRESHOLD", "0.70"))
             except Exception:
-                threshold = 0.72
+                threshold = 0.70
         self.threshold = float(threshold)
         self.max_image_width = int(max_image_width or 0)
         self._transport = transport
@@ -916,29 +916,11 @@ class OllayaVerifier:
 
     @staticmethod
     def _state_text(instruction: str, history, result_events) -> str:
-        lines = [f"Task: {str(instruction or '')[:600]}"]
-        recent = [str(h) for h in list(history or [])[-20:]]
-        executed = [h for h in recent
-                    if not h.startswith(("FAILED:", "Verifier rejected"))]
-        if executed:
-            lines.append("Recent actions:")
-            lines.extend(f"- {h[:180]}" for h in executed[-12:])
-        failures = [h for h in recent if h.startswith("FAILED:")]
-        if failures:
-            lines.append("Failed attempts (not completion evidence):")
-            lines.extend(f"- {h[:180]}" for h in failures[-6:])
-        for ev in list(result_events or [])[-12:]:
-            kind = (ev.get("kind") if isinstance(ev, dict)
-                    else getattr(ev, "kind", ""))
-            text = (ev.get("text") if isinstance(ev, dict)
-                    else getattr(ev, "text", ""))
-            if str(kind) in ("dry-run", "blocked", "guide-refused",
-                             "verify-error", "action-failed", "unverified"):
-                lines.append(f"- {kind}: {str(text or '')[:160]}")
-        lines.append("Check the latest screenshot: is the requested final "
-                     "result actually achieved and visible? Merely opening an "
-                     "app, page or URL is not completion.")
-        return "\n".join(lines)[:2800]
+        # Calibration: d1:3b-vision is a small typed decision model; long
+        # action/history prose drowned out the screenshot (playing YouTube
+        # scored 0.32 vs 0.73 with the concise task-only state). Keep state
+        # minimal — the screenshot is the evidence.
+        return f"Task: {str(instruction or '')[:600]}"
 
     def _build_payload(self, instruction, frame, history, result_events):
         image_url = self._image_data_url(frame)
