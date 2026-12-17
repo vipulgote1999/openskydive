@@ -741,6 +741,79 @@ def _fast_editor_actions(text: str) -> list[Action] | None:
     ]
 
 
+def _safe_calc_value(expr: str) -> float | None:
+    """Evaluate a simple arithmetic expression safely (no eval)."""
+    import ast as _ast
+    import operator as _op
+    ops = {_ast.Add: _op.add, _ast.Sub: _op.sub,
+           _ast.Mult: _op.mul, _ast.Div: _op.truediv,
+           _ast.Pow: _op.pow, _ast.Mod: _op.mod,
+           _ast.USub: _op.neg, _ast.UAdd: _op.pos}
+    try:
+        node = _ast.parse(expr, mode="eval")
+    except SyntaxError:
+        return None
+
+    def ev(n):
+        if isinstance(n, _ast.Expression):
+            return ev(n.body)
+        if isinstance(n, _ast.Constant) and isinstance(n.value, (int, float)):
+            return float(n.value)
+        if isinstance(n, _ast.BinOp) and type(n.op) in ops:
+            return ops[type(n.op)](ev(n.left), ev(n.right))
+        if isinstance(n, _ast.UnaryOp) and type(n.op) in ops:
+            return ops[type(n.op)](ev(n.operand))
+        raise ValueError("unsupported expression")
+
+    try:
+        out = ev(node)
+        if out != out or abs(out) > 1e15:
+            return None
+        return out
+    except Exception:
+        return None
+
+
+def _fast_calculator_actions(text: str) -> list[Action] | None:
+    """Deterministic GNOME Calculator entry: keyboard expression + Return.
+
+    Vision planners otherwise click calculator buttons with guessed
+    coordinates and mis-enter digits (live failure: 123*45 became 456).
+    GNOME Calculator accepts keyboard input natively; Escape clears.
+    """
+    raw = str(text or "")
+    low = raw.lower()
+    if not re.search(r"\b(calculator|calc)\b", low):
+        return None
+    m = re.search(
+        r"\b(?:compute|calculate|evaluate|work\s+out)\s+"
+        r"(?P<expr>[0-9\s+\-*/().×÷xX^]+?)\s*"
+        r"(?=,|\.\s|\band\b|\bconfirm\b|\bshow\b|\bresult\b|$)",
+        raw, re.I)
+    if not m:
+        return None
+    expr = m.group("expr").strip()
+    expr = (expr.replace("×", "*").replace("÷", "/")
+                .replace("^", "**"))
+    # Treat 'x' between digits as multiplication.
+    expr = re.sub(r"(?<=\d)\s*[xX]\s*(?=\d)", "*", expr)
+    expr = re.sub(r"\s+", "", expr)
+    if not expr or not re.search(r"\d", expr):
+        return None
+    if _safe_calc_value(expr) is None:
+        return None
+    return [
+        Action("open_app", {"app": "Calculator"}, "fast-path"),
+        Action("wait", {"seconds": 2}, "fast-path"),
+        Action("key", {"keys": ["Escape"]}, "fast-path"),
+        Action("key", {"keys": ["Escape"]}, "fast-path"),
+        Action("type", {"text": expr}, "fast-path"),
+        Action("wait", {"seconds": 1}, "fast-path"),
+        Action("key", {"keys": ["Return"]}, "fast-path"),
+        Action("wait", {"seconds": 1}, "fast-path"),
+    ]
+
+
 def _fast_browser_actions(text: str, *,
                           video_lookup=None) -> list[Action] | None:
     """Deterministic direct-URL fast path for obvious web search/play tasks.
@@ -756,6 +829,9 @@ def _fast_browser_actions(text: str, *,
     editor = _fast_editor_actions(text)
     if editor is not None:
         return editor
+    calc = _fast_calculator_actions(text)
+    if calc is not None:
+        return calc
     # A simple "open <url>" can skip the planner, but mixed instructions
     # ("open <url>, click Compose, draft a mail") need the full planner —
     # returning only open_url would discard the remaining steps.
@@ -1066,6 +1142,9 @@ _SYSTEM = (
     "never click menu-bar menus when an accelerator works, and avoid "
     "system-wide destructive shortcuts. After a click or Enter, re-read "
     "the next frame before typing if focus may have changed. "
+    "For Calculator tasks, type the arithmetic expression with the "
+    "keyboard and press Return instead of clicking calculator buttons "
+    "(button coordinates are error-prone). "
     "For text-editor file tasks (xed/gedit): open/focus the editor, wait 2, "
     "click the empty document area (target empty document body) and type the "
     "content, then press ctrl+shift+s (Save As; live-tested in xed, plain "

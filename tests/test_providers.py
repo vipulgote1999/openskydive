@@ -1272,6 +1272,28 @@ class TestPlannedHybridProvider(unittest.TestCase):
             "Open the Text Editor (xed), type hello into the document, "
             "save it as notes.txt"))
 
+    def test_calculator_fast_path_types_expression_and_returns(self):
+        from openskydive.providers import _fast_browser_actions
+        acts = _fast_browser_actions(
+            "Open the Calculator app, compute 123 * 45, and confirm the "
+            "result 5535 is displayed.")
+        self.assertIsNotNone(acts)
+        self.assertEqual(acts[0].kind, "open_app")
+        self.assertEqual(acts[0].args["app"], "Calculator")
+        typed = [a.args["text"] for a in acts if a.kind == "type"]
+        self.assertEqual(typed, ["123*45"])
+        keys = [a.args["keys"] for a in acts if a.kind == "key"]
+        self.assertEqual(keys[-1], ["Return"])
+        self.assertIn(["Escape"], keys)
+
+    def test_calculator_fast_path_rejects_unsafe_or_missing_expression(self):
+        from openskydive.providers import _fast_browser_actions
+        self.assertIsNone(_fast_browser_actions("Open the Calculator app"))
+        self.assertIsNone(_fast_browser_actions(
+            "Open Calculator and compute __import__('os').system('id')"))
+        self.assertIsNone(_fast_browser_actions(
+            "Open Calculator and compute (12+3"))
+
     def test_plain_open_gmail_does_not_use_compose_fast_path(self):
         from openskydive.providers import _fast_browser_actions
         self.assertIsNone(_fast_browser_actions("Open Gmail in Chrome"))
