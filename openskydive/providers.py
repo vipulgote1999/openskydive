@@ -1027,6 +1027,21 @@ def _fast_browser_actions(text: str, *, video_lookup=None,
         r"compose|reply|send|delete|paste|select|choose|comment|like|"
         r"scroll|drag|upload|download)\b", lower)
     direct = _extract_mock_browser_url(text)
+    if direct and not _MOCK_EXPLICIT_URL_RE.search(text):
+        # Bare-domain regex also matches filenames like notes.txt /
+        # real41-rename-source.txt. Require explicit web/browser context
+        # for schemeless matches and do not treat file-manager/file
+        # operations as web URLs.
+        web_ctx = bool(re.search(
+            r"\b(chrome|chromium|browser|website|webpage|web\s+site|url|"
+            r"navigate|online|internet)\b", lower))
+        native_ctx = bool(re.search(
+            r"\b(files?|nemo|xed|gedit|calculator|calc|writer|libreoffice|"
+            r"spreadsheet|rename|move|copy|delete|save|folder|directory)\b",
+            lower))
+        if (not direct.startswith("www.") and not web_ctx) or (
+                native_ctx and not web_ctx):
+            direct = None
     query, kind = _extract_mock_browser_query(text)
     if direct and not extra_ui_verbs:
         if query:
