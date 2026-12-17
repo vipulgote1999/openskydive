@@ -1343,7 +1343,8 @@ class OpenAICompatibleProvider:
             raise ValueError("provider response is not a JSON object")
         raise ValueError("unexpected provider response type")
 
-    def _call_messages(self, messages: list[dict]) -> list[Action]:
+    def _call_messages(self, messages: list[dict],
+                       retry_malformed: bool = True) -> list[Action]:
         payload = {
             "model": self.model,
             "messages": messages,
@@ -1397,8 +1398,23 @@ class OpenAICompatibleProvider:
                 except Exception:
                     continue
             if raw_actions and not actions:
-                # All entries were syntactically malformed: do not let the
-                # session mistake an empty list for a genuine planner-done.
+                # All entries were syntactically malformed: retry once with a
+                # corrective nudge, then refuse to treat as done so a model
+                # format slip neither aborts nor fakes completion.
+                if retry_malformed:
+                    nudge = [{
+                        "role": "assistant",
+                        "content": str(raw_content or '{"actions": []}'),
+                    }, {
+                        "role": "user",
+                        "content": (
+                            "Your previous reply had malformed action entries. "
+                            "Reply with ONLY valid JSON {\"actions\":[{\"kind\":..., ...}]} "
+                            "using the documented schemas, or {\"actions\":[]} if "
+                            "the task is already visibly achieved."),
+                    }]
+                    return self._call_messages(messages + nudge,
+                                               retry_malformed=False)
                 raise ProviderError(
                     "provider returned only malformed actions "
                     f"({len(raw_actions)} entries) — refusing to treat as done")

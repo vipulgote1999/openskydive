@@ -3575,6 +3575,36 @@ class TestFastBrowserActions(unittest.TestCase):
                FRAME, ["user: Verifier rejected: not playing yet"])
         self.assertEqual(len(seen), 2)
 
+    def test_malformed_only_reply_is_retried_once_then_used(self):
+        from openskydive.providers import OpenAICompatibleProvider
+        replies = [
+            '{"actions":[{"click":{"x":3,"y":4}}]}',
+            '{"actions":[{"kind":"click","x":10,"y":20}]}',
+        ]
+
+        def transport(payload):
+            return {"choices": [{"message": {"content": replies.pop(0)}}]}
+
+        p = OpenAICompatibleProvider("k", transport=transport)
+        acts = p.plan("click it", FRAME, [])
+        self.assertEqual([(a.kind, a.args["x"], a.args["y"]) for a in acts],
+                         [("click", 10, 20)])
+        self.assertEqual(replies, [])
+
+    def test_persistent_malformed_reply_raises_after_one_retry(self):
+        from openskydive.providers import OpenAICompatibleProvider, ProviderError
+        calls = []
+
+        def transport(payload):
+            calls.append(payload)
+            return {"choices": [{"message": {"content":
+                    '{"actions":[{"click":{"x":3,"y":4}}]}'}}]}
+
+        p = OpenAICompatibleProvider("k", transport=transport)
+        with self.assertRaises(ProviderError):
+            p.plan("click it", FRAME, [])
+        self.assertEqual(len(calls), 2)
+
     def test_malformed_actions_do_not_become_planner_done(self):
         from openskydive.providers import OpenAICompatibleProvider, ProviderError
 
