@@ -89,22 +89,40 @@ def _warn_logger(message: str) -> None:
 
 _ESCAPE_KEYSYM = 0xFF1B
 _ANY_MODIFIER = 1 << 15
+# Lock-state modifier bits: CapsLock is LockMask (bit 1), NumLock is
+# normally Mod2Mask (bit 4).
+_LOCK_MASK = 1 << 1
+_MOD2_MASK = 1 << 4
+_LOCK_STATE_MASKS = (0, _LOCK_MASK, _MOD2_MASK, _LOCK_MASK | _MOD2_MASK)
 # Concrete modifier masks for the global Escape grab: plain Escape plus
-# CapsLock / NumLock variants (LockMask=2, Mod2Mask=16). We must NOT
-# use XGrabKey AnyModifier: it is a single request for every modifier
-# combination and fails atomically with BadAccess if the window manager
-# owns ANY Esc combo (metacity/Cinnamon bind Alt+Escape). Live :99 bug:
-# watcher reported "started" but captured zero keys. Grabbing each mask
-# separately lets a conflicting combo fail alone while plain Esc works.
-_ESCAPE_GRAB_MASKS = (0, 1 << 1, 1 << 4, (1 << 1) | (1 << 4))
+# CapsLock / NumLock variants. We must NOT use XGrabKey AnyModifier: it is
+# a single request for every modifier combination and fails atomically with
+# BadAccess if the window manager owns ANY Esc combo (metacity/Cinnamon
+# bind Alt+Escape). Live :99 bug: watcher reported "started" but captured
+# zero keys. Grabbing each mask separately lets a conflicting combo fail
+# alone while plain Esc still works.
+_ESCAPE_GRAB_MASKS = _LOCK_STATE_MASKS
 
 
 def _grab_masks_for(modifiers: int) -> tuple[int, ...]:
-    """Modifier masks to XGrabKey. AnyModifier is expanded to concrete
-    Esc lock-state variants; explicit shortcut modifiers pass through."""
+    """Modifier masks to XGrabKey for a shortcut.
+
+    AnyModifier expands to concrete Esc lock-state variants; explicit
+    shortcut modifiers also expand with the CapsLock (LockMask) and
+    NumLock (Mod2Mask) lock-state combinations, so Ctrl+Space still
+    matches when NumLock/CapsLock is active. Duplicate combinations are
+    omitted, and each mask is grabbed separately so one conflicting combo
+    can fail alone instead of losing the whole shortcut.
+    """
     if modifiers == _ANY_MODIFIER:
         return _ESCAPE_GRAB_MASKS
-    return (int(modifiers),)
+    base = int(modifiers)
+    masks: list[int] = []
+    for extra in _LOCK_STATE_MASKS:
+        mask = base | extra
+        if mask not in masks:
+            masks.append(mask)
+    return tuple(masks)
 # Toggle shortcut (F7 third leg: same shortcut starts/stops): Ctrl+Shift+O.
 TOGGLE_KEYSYM = 0x6F  # 'o'
 TOGGLE_MODIFIERS = (1 << 0) | (1 << 2)  # ShiftMask | ControlMask
@@ -520,7 +538,7 @@ class GlobalGrabWatcher(threading.Thread):
         self.grab_failed_masks = tuple(failed)
         self._grabbed_masks = tuple(grabbed)
         if not grabbed:
-            self.error = ("XGrabKey failed for all Escape modifier masks "
+            self.error = ("XGrabKey failed for all modifier masks "
                           f"{self._grab_masks!r}: another client owns the key")
             _log_monitor(
                 "grab_failed",
@@ -821,7 +839,9 @@ def start_listen_watcher(session, mode: str = "toggle") -> GlobalGrabWatcher | N
 
     Both modes use the proven Sync grab + replay pattern of the
     Escape/toggle watchers: press -> session.start_listening(),
-    press again (toggle) / release (ptt) -> stop_listening().
+    press again (toggle) / release (ptt) -> stop_listening(). The grab
+    includes CapsLock/NumLock lock-state variants so the shortcut works
+    while lock keys are active too.
 
     Push-to-talk release delivery was prototyped with
     GrabModeAsync first (passive and active grabs, both
