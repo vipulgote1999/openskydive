@@ -29,7 +29,7 @@ const DEFAULT_DEXTER_URL = "ws://127.0.0.1:8765/ws";
 const BACKENDS = ["auto", "planned", "hybrid", "openai-compatible", "dexter", "mock"];
 const REASONING_EFFORTS = ["none", "minimal", "low", "medium", "high", "max"];
 const STT_BACKENDS = ["auto", "hex", "whisper"];
-const VERIFIERS = ["off", "heuristic", "openai-compatible"];
+const VERIFIERS = ["off", "heuristic", "openai-compatible", "ollaya"];
 const DECIDERS = ["off", "local", "openai-compatible", "ollaya"];
 
 const BACKEND_LABELS: Record<string, string> = {
@@ -45,6 +45,7 @@ const VERIFIER_LABELS: Record<string, string> = {
   off: "Off",
   heuristic: "Heuristic (offline)",
   "openai-compatible": "OpenAI-compatible (screenshots)",
+  ollaya: "Ollaya vision d1:3b-vision (local, fast)",
 };
 
 const DECIDER_LABELS: Record<string, string> = {
