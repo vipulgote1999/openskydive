@@ -456,6 +456,40 @@ def _browser_binary_for_app(app: str) -> str | None:
     return None
 
 
+_LIBREOFFICE_MODES = {
+    "libreoffice": (),
+    "libreoffice writer": ("--writer",),
+    "libreoffice calc": ("--calc",),
+    "libreoffice impress": ("--impress",),
+}
+
+
+def _launch_libreoffice_norestore(raw: str, on_phase=None) -> bool:
+    """Launch LibreOffice with --norestore so stale recovery dialogs from
+    prior crashes do not block new documents (and recovery data is untouched).
+
+    Returns True when a LibreOffice binary was found and spawned.
+    """
+    key = " ".join(str(raw or "").strip().lower().split())
+    if key not in _LIBREOFFICE_MODES:
+        return False
+    office = shutil.which("soffice") or shutil.which("libreoffice")
+    if not office:
+        return False
+    argv = [office, "--norestore", "--nologo",
+            *_LIBREOFFICE_MODES[key]]
+    _log_action_event(
+        "open_app", {"app": raw, "route": "libreoffice_norestore",
+                     "argv": argv[1:]})
+    _spawn_detached(argv)
+    if on_phase is not None:
+        on_phase("after")
+    _log_action_event(
+        "open_app_launched",
+        {"app": raw, "route": "libreoffice_norestore", "status": "ok"})
+    return True
+
+
 def _launch_app(app, on_phase=None) -> str:
     """Launch a desktop app or fall back to opening its website URL.
 
@@ -479,6 +513,16 @@ def _launch_app(app, on_phase=None) -> str:
     candidates = _app_candidates(raw)
     if on_phase is not None:
         on_phase("before")
+    try:
+        if _launch_libreoffice_norestore(raw, on_phase):
+            return "app"
+    except BackendUnavailable as exc:
+        errors.append(str(exc))
+        _log_action_event(
+            "open_app_fallback",
+            {"app": raw, "stage": "libreoffice_norestore",
+             "next": "gtk-launch", "error": _error_text(exc)},
+            level=logging.WARNING)
     if shutil.which("gtk-launch"):
         _log_action_event(
             "open_app",
