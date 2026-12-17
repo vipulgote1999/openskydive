@@ -32,6 +32,7 @@ import os
 import shutil
 import subprocess
 import tempfile
+import threading
 import time
 import wave
 from pathlib import Path
@@ -47,6 +48,12 @@ DEFAULT_MODEL_ID = "parakeet_unified_en"
 DEFAULT_MODEL_NAME = "Parakeet Unified English"
 DEFAULT_MODEL_FILE = "parakeet-unified-en-0.6b-Q8_0.gguf"
 _SPEECH_MODEL_PREFIXES = ("parakeet", "whisper", "speech")
+
+# Discovery helpers are polled by the GUI (many times per second). Log only
+# when the resolved discovery state changes, and keep the last signature per
+# logging session so a fresh configure_logging() still records the result.
+_DISCOVERY_LOG_LOCK = threading.Lock()
+_LAST_DISCOVERY_LOGS: dict[str, tuple[object, tuple]] = {}
 
 
 def _logging_active() -> bool:
@@ -65,6 +72,29 @@ def _log_stt_event(event: str, data: dict | None = None, *,
             "stt", event, data or {}, level=level, component="hex_stt")
     except Exception:
         pass
+
+
+def _log_stt_event_on_change(event: str, sig: tuple,
+                              data_factory, *,
+                              level: int = logging.DEBUG) -> None:
+    """Emit an STT discovery event only when its state signature changes."""
+    global _LAST_DISCOVERY_LOGS
+    if not _logging_active():
+        return
+    try:
+        state = _logging_utils.get_logging_state()
+    except Exception:
+        state = None
+    with _DISCOVERY_LOG_LOCK:
+        previous = _LAST_DISCOVERY_LOGS.get(event)
+        if previous is not None and previous[0] is state and previous[1] == sig:
+            return
+        _LAST_DISCOVERY_LOGS[event] = (state, sig)
+    try:
+        data = data_factory()
+    except Exception:
+        return
+    _log_stt_event(event, data, level=level)
 
 
 def _log_attempt(*, model: str, language: str, timeout: float,
@@ -136,9 +166,10 @@ def find_hex() -> str | None:
     else:
         exe = shutil.which("hex")
         source = "path"
-    _log_stt_event(
+    _log_stt_event_on_change(
         "hex_discovery",
-        {
+        (source, exe),
+        lambda: {
             "source": source,
             "found": exe is not None,
             "path": _redact_bounded(exe, 300) if exe else None,
@@ -189,9 +220,10 @@ def local_model_file() -> Path | None:
                 if p.is_file() and _is_speech_model_name(p.name))
             result = candidates[0] if candidates else None
     except OSError as exc:
-        _log_stt_event(
+        _log_stt_event_on_change(
             "model_discovery",
-            {
+            ("error", str(exc)),
+            lambda: {
                 "found": False,
                 "path": None,
                 "default": False,
@@ -200,9 +232,11 @@ def local_model_file() -> Path | None:
             level=logging.DEBUG,
         )
         return None
-    _log_stt_event(
+    result_text = str(result) if result is not None else None
+    _log_stt_event_on_change(
         "model_discovery",
-        {
+        ("found", result_text, is_default),
+        lambda: {
             "found": result is not None,
             "path": _redact_bounded(result, 300) if result is not None else None,
             "default": is_default,
@@ -217,9 +251,10 @@ def is_available() -> bool:
     hex_ok = find_hex() is not None
     model_ok = local_model_file() is not None
     available = hex_ok and model_ok
-    _log_stt_event(
+    _log_stt_event_on_change(
         "availability",
-        {
+        (available, hex_ok, model_ok),
+        lambda: {
             "available": available,
             "hex_found": hex_ok,
             "model_found": model_ok,
