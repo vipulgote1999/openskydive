@@ -272,6 +272,27 @@ class Action:
                     f"action app too long (max {MAX_OPEN_CHARS} chars)")
             if _has_control_char(app):
                 raise ValueError("action app contains control characters")
+        elif self.kind in ("overlay_text", "overlay_style"):
+            fs = self.args.get("font_size")
+            if fs is not None:
+                if isinstance(fs, bool) or not isinstance(fs, (int, float)):
+                    raise TypeError(
+                        f"action font_size must be a number, got {fs!r}")
+                if not math.isfinite(float(fs)):
+                    raise ValueError("action font_size must be finite")
+                if not 8 <= float(fs) <= 72:
+                    raise ValueError("action font_size must be 8..72")
+                self.args["font_size"] = int(fs)
+            if self.kind == "overlay_text":
+                to = self.args.get("timeout")
+                if to is not None:
+                    if isinstance(to, bool) or not isinstance(to, (int, float)):
+                        raise TypeError(
+                            f"action timeout must be a number, got {to!r}")
+                    if not math.isfinite(float(to)):
+                        raise ValueError("action timeout must be finite")
+                    if not 0 <= float(to) <= 120:
+                        raise ValueError("action timeout must be 0..120")
         elif self.kind == "wait":
             if "seconds" in self.args:
                 secs = self.args.get("seconds")

@@ -342,6 +342,7 @@ class AgentSession:
         # attached by the CLI after session creation. None is a no-op; all
         # hooks are best-effort and must never disturb the agent loop.
         self.cursor_overlay = None
+        self.guidance_overlay = None
         self.speech_output = speech_output
         self.config = config or SessionConfig()
         if self.config.mode not in ("drive", "dry-run", "guide"):
@@ -1353,14 +1354,37 @@ class AgentSession:
 
     def _dispatch_overlay(self, result: SessionResult, action: Action) -> None:
         ov = self.overlay
-        if ov is None:
+        guidance = getattr(self, "guidance_overlay", None)
+        if ov is None and guidance is None:
             return
         a = action.args
         if action.kind == "annotate":
-            ov.annotate(int(a.get("x", 0)), int(a.get("y", 0)),
-                        int(a.get("radius", 28)), str(a.get("label", "")))
+            if guidance is not None:
+                try:
+                    guidance.annotate(int(a.get("x", 0)), int(a.get("y", 0)),
+                                      int(a.get("radius", 28)),
+                                      str(a.get("label", "")))
+                except Exception:
+                    pass
+            elif ov is not None:
+                ov.annotate(int(a.get("x", 0)), int(a.get("y", 0)),
+                            int(a.get("radius", 28)), str(a.get("label", "")))
         elif action.kind == "overlay_text":
-            ov.show_text(str(a.get("text", "")))
+            text = str(a.get("text", ""))
+            if guidance is not None:
+                try:
+                    guidance.show_text(
+                        text,
+                        x=a.get("x"), y=a.get("y"),
+                        font_size=a.get("font_size"),
+                        timeout=a.get("timeout"))
+                except Exception:
+                    try:
+                        guidance.show_text(text)
+                    except Exception:
+                        pass
+            elif ov is not None:
+                ov.show_text(text)
 
     def _speak(self, result: SessionResult, text: str) -> None:
         audible = False
@@ -1747,7 +1771,9 @@ class AgentSession:
             self._dispatch_overlay(result, action)
             self._event(result, "overlay", action.describe(), action)
         elif action.kind == "overlay_style":
-            setter = getattr(self.overlay, "set_style", None)
+            guidance = getattr(self, "guidance_overlay", None)
+            setter = getattr(guidance if guidance is not None else self.overlay,
+                             "set_style", None)
             if setter is not None:
                 setter(bg=action.args.get("bg"),
                        fg=action.args.get("fg"),
@@ -2196,7 +2222,10 @@ class AgentSession:
                             self._dispatch_overlay(result, action)
                             self._event(result, "overlay", action.describe(), action)
                         elif action.kind == "overlay_style":
-                            setter = getattr(self.overlay, "set_style", None)
+                            guidance = getattr(self, "guidance_overlay", None)
+                            setter = getattr(
+                                guidance if guidance is not None else self.overlay,
+                                "set_style", None)
                             if setter is not None:
                                 setter(bg=action.args.get("bg"),
                                        fg=action.args.get("fg"),

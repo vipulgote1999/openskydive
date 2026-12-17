@@ -330,6 +330,71 @@ def _resolve_cursor_for_session(args, session, notices) -> None:
     notices.append(f"cursor overlay: {note}")
 
 
+def _close_guidance_overlay(session, reason: str = "exit") -> None:
+    """Close the separate desktop guidance surface once; never raises."""
+    if session is None:
+        return
+    try:
+        if getattr(session, "_guidance_overlay_closed", False):
+            return
+        setattr(session, "_guidance_overlay_closed", True)
+    except Exception:
+        pass
+    overlay = getattr(session, "guidance_overlay", None)
+    if overlay is None:
+        return
+    status = None
+    try:
+        status = overlay.status()
+    except Exception:
+        pass
+    for name in ("close", "stop"):
+        fn = getattr(overlay, name, None)
+        if callable(fn):
+            try:
+                fn()
+            except Exception:
+                pass
+    _cli_log("lifecycle", "guidance_overlay_close", {
+        "reason": reason, "status": status,
+    }, level=logging.INFO)
+
+
+def _resolve_guidance_for_session(args, session, notices) -> None:
+    """Create the separate floating guidance-card overlay when available."""
+    explicit = getattr(args, "guidance_overlay", None)
+    env_flag = str(os.environ.get("OPENSKYDIVE_GUIDANCE_OVERLAY", "")).strip().lower()
+    disabled_env = env_flag in ("0", "false", "off", "no", "disable", "disabled")
+    enabled_env = env_flag in ("1", "true", "on", "yes", "enable", "enabled")
+    if explicit is False or (explicit is None and disabled_env):
+        return
+    if explicit is None and not enabled_env:
+        if getattr(args, "demo", False):
+            return
+        backend = str(getattr(args, "display_backend", "auto") or "auto").lower()
+        if backend in ("synthetic", "wayland", "portal"):
+            return
+        if not os.environ.get("DISPLAY"):
+            return
+        if "unittest" in sys.modules:
+            # Do not pop real X windows from unguarded unit tests.
+            return
+    if getattr(args, "demo", False) or not os.environ.get("DISPLAY"):
+        return
+    try:
+        from .guidance_overlay import GuidanceOverlay
+        overlay = GuidanceOverlay()
+        overlay.start()
+        session.guidance_overlay = overlay
+        session._guidance_overlay_closed = False
+        render_mode = overlay.status().get("render_mode") or "x11"
+        notices.append(
+            f"guidance overlay: floating step cards ({render_mode}, click-through)")
+    except Exception as exc:
+        notices.append(
+            f"guidance overlay: unavailable ({type(exc).__name__}: {exc})")
+
+
 def build_session(args):
     notices: list[str] = []
     idle_s = getattr(args, "idle_unload_s", None)
@@ -498,6 +563,7 @@ def build_session(args):
         pass
     holder["session"] = session
     _resolve_cursor_for_session(args, session, notices)
+    _resolve_guidance_for_session(args, session, notices)
     return session, speech_input, notices
 
 
@@ -862,6 +928,7 @@ def run_demo(args, log_state=None) -> int:
         return 0 if ok else 1
     finally:
         _close_cursor_overlay(session, reason="demo")
+        _close_guidance_overlay(session, reason="demo")
 
 
 def run_repl(args, session, speech_input) -> int:
@@ -869,6 +936,7 @@ def run_repl(args, session, speech_input) -> int:
         return _run_repl_loop(args, session, speech_input)
     finally:
         _close_cursor_overlay(session, reason="repl")
+        _close_guidance_overlay(session, reason="repl")
 
 
 def _run_repl_loop(args, session, speech_input) -> int:
@@ -1101,6 +1169,12 @@ def main(argv=None) -> int:
                         "disabled headless/demo unless explicit (--cursor-overlay / "
                         "--no-cursor-overlay; env OPENSKYDIVE_CURSOR_OVERLAY=auto|1|0; "
                         "Wayland/headless degrades with a notice)")
+    p.add_argument("--guidance-overlay", action=argparse.BooleanOptionalAction,
+                   default=None,
+                   help="separate transparent click-through X11 plane that writes "
+                        "floating guidance step cards over any app (Freefall-style); "
+                        "auto on X11 DISPLAY, off for headless/demo; env "
+                        "OPENSKYDIVE_GUIDANCE_OVERLAY=auto|1|0")
     p.add_argument("--log-dir", default=None,
                    help="directory for structured debug logs and events.jsonl "
                         "(default: OPENSKYDIVE_LOG_DIR or "
@@ -1245,6 +1319,7 @@ def main(argv=None) -> int:
     finally:
         if session is not None:
             _close_cursor_overlay(session, reason="exit")
+            _close_guidance_overlay(session, reason="exit")
         _log_cli_exit(exit_code, args)
 
 
