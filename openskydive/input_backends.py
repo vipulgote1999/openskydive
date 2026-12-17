@@ -1055,8 +1055,48 @@ class X11InputBackend:
             time.sleep(0.5)
         return False
 
+    def _browser_window_id(self):
+        try:
+            for w in self.list_windows():
+                title = str(w.get("title", "")).lower()
+                if any(name in title for name in (
+                        "google chrome", "chromium", "firefox", "brave",
+                        "microsoft edge", "vivaldi", "opera")):
+                    return w.get("id")
+        except Exception:
+            pass
+        return None
+
     def open_url(self, url):
+        try:
+            before = set(self._visible_window_ids())
+        except Exception:
+            before = set()
         _open_url(url)
+        # xdg-open often reuses an existing browser window that stays behind
+        # the terminal; raise the browser so the opened page is what the
+        # planner/verifier sees next (avoids a wasted verification retry).
+        deadline = time.monotonic() + 2.5
+        target = None
+        fallback = None
+        while time.monotonic() < deadline:
+            try:
+                new = [w for w in self._visible_window_ids() if w not in before]
+            except Exception:
+                new = []
+            if new:
+                target = new[-1]
+                break
+            if fallback is None:
+                fallback = self._browser_window_id()
+            time.sleep(0.1)
+        target = target or fallback
+        if target:
+            try:
+                self._activate_window(target)
+                self._expected_window = target
+            except Exception:
+                pass
 
     def open_app(self, app):
         state = {"before": None}
