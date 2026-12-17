@@ -519,6 +519,14 @@ def build_session(args):
     if idle_s is not None:
         from .server_lifecycle import configure
         configure(idle_s)
+    # Capture gates: fail closed before opening any capture backend.
+    from .capture_gates import (
+        validate_display_selection, validate_exclusions,
+    )
+    display_index = validate_display_selection(
+        getattr(args, "display", 0), args.display_backend)
+    excluded_apps = validate_exclusions(
+        args.display_backend, getattr(args, "exclude_app", None))
     private_binding = None
     private_scope = None
     private_query = getattr(args, "private", None)
@@ -528,6 +536,10 @@ def build_session(args):
     frame_source, note = resolve_frame_source(
         args.display_backend, private_scope=private_scope)
     notices.append(f"frames: {note}")
+    if getattr(args, "display", 0):
+        notices.append(f"display: {display_index} (primary)")
+    if excluded_apps:
+        notices.append(f"excluded apps: {', '.join(excluded_apps)}")
     if private_binding is not None:
         notices.append(
             f"private mode: target pid={private_binding.pid} "
@@ -1311,6 +1323,13 @@ def main(argv=None) -> int:
                    help="provider/backend strategy (default: saved settings, env OPENSKYDIVE_BACKEND, or auto)")
     p.add_argument("--display-backend", default="auto",
                    choices=["auto", "synthetic", "x11", "wayland", "portal"])
+    p.add_argument("--display", type=int, default=0, metavar="N",
+                   help="monitor/display index to capture (default 0); an "
+                        "invalid or unsupported index is refused fail-closed")
+    p.add_argument("--exclude-app", action="append", default=None,
+                   metavar="APP",
+                   help="hide an app from capture; refused fail-closed on "
+                        "backends that cannot honor exclusions")
     p.add_argument("--private", metavar="APP|pid:N", default=None,
                    help="private capture: bind one app instance (exact app "
                         "name or pid:N) and capture only its windows onto a "
