@@ -28,6 +28,11 @@ class TestCli(unittest.TestCase):
         self.assertIn("Exec=openskydive", text)
         self.assertIn("Terminal=true", text)
 
+    def test_legacy_tk_gui_backend_is_rejected(self):
+        with self.assertRaises(SystemExit) as cm:
+            run(["--gui", "--gui-backend", "tk", "--backend", "mock"])
+        self.assertEqual(cm.exception.code, 2)
+
     def test_gui_without_tk_or_display_is_clear_error(self):
         import os
         saved = os.environ.pop("DISPLAY", None)
