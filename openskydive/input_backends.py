@@ -1392,6 +1392,61 @@ class X11InputBackend:
         raise BackendUnavailable(
             f"no visible window title matches {title!r}")
 
+    def _dismiss_impress_template_dialog(self, timeout: float = 6.0) -> bool:
+        """Close LibreOffice Impress's startup 'Select a Template' dialog.
+
+        The gallery is a separate window; Escape sent to the main Impress
+        window can leave it open, and later clicks/typing can select/open a
+        template (live real61/real62 loaded Yellow Idea unexpectedly). Wait
+        for the dialog window by title, focus it explicitly, send Escape, and
+        confirm it disappeared.
+        """
+        deadline = time.monotonic() + max(0.1, float(timeout))
+        dialog_id = None
+        while time.monotonic() < deadline:
+            try:
+                for w in self.list_windows():
+                    if "select a template" in str(
+                            w.get("title", "")).lower():
+                        dialog_id = w.get("id")
+                        break
+            except Exception:
+                pass
+            if dialog_id:
+                break
+            time.sleep(0.25)
+        if not dialog_id:
+            return False
+        # Close via WM_DELETE/windowclose instead of injected Escape: the
+        # session's global Esc-Esc watcher grabs/replays Escape, so an
+        # injected Escape inside open_app did not reliably reach this dialog
+        # (live CLI tests left the gallery open and opened Yellow Idea).
+        for _attempt in range(4):
+            try:
+                still = any(
+                    str(w.get("id")) == str(dialog_id)
+                    for w in self.list_windows())
+            except Exception:
+                return True
+            if not still:
+                return True
+            try:
+                _run(["xdotool", "windowclose", str(dialog_id)])
+            except Exception:
+                pass
+            end = time.monotonic() + 1.5
+            while time.monotonic() < end:
+                try:
+                    still = any(
+                        str(w.get("id")) == str(dialog_id)
+                        for w in self.list_windows())
+                except Exception:
+                    return True
+                if not still:
+                    return True
+                time.sleep(0.1)
+        return False
+
     def _focus_new_window(self, before, attempts: int = 8) -> bool:
         """Poll for a window that appeared after launch and activate
         it (new windows can stay behind fullscreen/chrome windows on
@@ -1519,6 +1574,13 @@ class X11InputBackend:
                         pass
 
         _launch_app(app, on_phase)
+        _app_low = str(app or "").lower()
+        if "libreoffice" in _app_low and "impress" in _app_low:
+            try:
+                if self._dismiss_impress_template_dialog():
+                    self._track_focus()
+            except Exception:
+                pass
 
     def send_message(self, text):
         self.type_text(text)
