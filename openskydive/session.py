@@ -211,6 +211,9 @@ class SessionConfig:
     retain_frames: bool = False          # OFF by default (privacy, F12)
     output_dir: Path = Path("frames")
     takeover_pause_timeout: float | None = None  # None = wait until resumed
+    # Auto-resume after user takeover once the user's pointer stops moving
+    # for this many seconds (0/None disables). Explicit resume/stop always win.
+    takeover_auto_resume_s: float | None = 10.0
     max_steps: int = 25                 # planner steps per instruction
     frame_wait_timeout: float = 0.5     # max wait for the feed to advance per step
     # Short, steer-preemptible grace before asking the frame producer for an
@@ -433,6 +436,8 @@ class AgentSession:
                     "confirm_timeout_s": cfg.confirm_timeout_s,
                     "provider_timeout_s": cfg.provider_timeout_s,
                     "max_re_verifications": cfg.max_re_verifications,
+                    "takeover_pause_timeout": cfg.takeover_pause_timeout,
+                    "takeover_auto_resume_s": cfg.takeover_auto_resume_s,
                     "execute_chunk": cfg.execute_chunk,
                     "private": _safe_getattr(cfg, "private", None),
                     "privacy": _safe_getattr(cfg, "privacy", None),
@@ -1446,7 +1451,13 @@ class AgentSession:
         return abs(pos[0] - exp[0]) > 8 or abs(pos[1] - exp[1]) > 8
 
     def _wait_out_takeover(self, result: SessionResult) -> str | None:
-        """Returns 'stop'/'takeover' if the instruction must abort, else None."""
+        """Returns 'stop'/'takeover' if the instruction must abort, else None.
+
+        While paused, poll the real pointer; once it has been stationary for
+        ``takeover_auto_resume_s`` (default 10s) the user has released control
+        and the task resumes. Pointer motion keeps extending the idle window;
+        explicit stop and takeover abort timeout still win.
+        """
         self._set_state("paused-by-user")
         # User input wins immediately: never leave synthetic keys/buttons
         # held down while paused or after aborting.
@@ -1455,11 +1466,48 @@ class AgentSession:
         self._event(result, "takeover",
                     "user took control of the pointer; agent paused (user input wins)")
         self._resume.clear()
+        started = time.monotonic()
         deadline = None if self.config.takeover_pause_timeout is None \
-            else time.monotonic() + self.config.takeover_pause_timeout
+            else started + self.config.takeover_pause_timeout
+        auto_s_raw = getattr(self.config, "takeover_auto_resume_s", None)
+        try:
+            auto_s = float(auto_s_raw) if auto_s_raw is not None else 0.0
+        except (TypeError, ValueError):
+            auto_s = 0.0
+        if not math.isfinite(auto_s) or auto_s <= 0:
+            auto_s = 0.0
+        poll_every = min(0.25, max(0.02, auto_s / 4.0)) if auto_s else 0.25
+        last_activity = started
+        last_pos = self._safe_pointer() if auto_s else None
+        next_pointer_poll = started + poll_every
         while not self._resume.is_set() and not self._stop.is_set():
-            if deadline is not None and time.monotonic() > deadline:
+            now = time.monotonic()
+            if deadline is not None and now > deadline:
                 return "takeover"
+            if auto_s:
+                if now >= next_pointer_poll:
+                    pos = self._safe_pointer()
+                    if pos is not None:
+                        if last_pos is not None and (
+                                abs(pos[0] - last_pos[0]) > 2
+                                or abs(pos[1] - last_pos[1]) > 2):
+                            last_activity = now
+                        last_pos = pos
+                    next_pointer_poll = now + poll_every
+                if now - last_activity >= auto_s:
+                    try:
+                        if hasattr(self.input_backend, "user_moved"):
+                            self.input_backend.user_moved = False
+                    except Exception:
+                        pass
+                    self._expected_pointer = self._safe_pointer()
+                    self._resume.set()
+                    self._set_state("running")
+                    self._cursor_call_any(("on_resume",), "User released control")
+                    self._event(
+                        result, "takeover-resumed",
+                        f"user pointer idle for {auto_s:g}s; resuming task")
+                    return None
             time.sleep(0.02)
         return "stop" if self._stop.is_set() else None
 
@@ -2137,6 +2185,20 @@ class AgentSession:
                     if abort:
                         result.stopped_by = abort
                         break
+                    # After a pause the user may have changed the screen:
+                    # refresh the perceived frame before continuing the plan.
+                    try:
+                        latest = buffer.get_latest(timeout=0.05)
+                    except Exception:
+                        latest = None
+                    if (latest is not None
+                            and getattr(latest, "seq", None)
+                            != getattr(current, "seq", None)):
+                        current = latest
+                        recent.append(current)
+                        self._event(
+                            result, "perceived",
+                            f"frame seq={current.seq} source={current.source}")
                     self._set_state("running")
                 instant_action = False
                 if pending:
