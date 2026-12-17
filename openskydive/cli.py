@@ -697,6 +697,8 @@ def build_session(args):
         output_dir=Path(args.output_dir),
         takeover_pause_timeout=args.takeover_timeout,
         takeover_auto_resume_s=getattr(args, "takeover_auto_resume", 10.0),
+        max_steps=(int(args.max_steps) if getattr(args, "max_steps", None)
+                   is not None else 25),
         max_seconds=args.max_seconds,
         provider_timeout_s=provider_timeout_s,
         usage_limit_s=getattr(args, "usage_limit_s", None),
@@ -1493,6 +1495,9 @@ def main(argv=None) -> int:
                         "idle for SECONDS (default 10; 0 disables)")
     p.add_argument("--max-seconds", type=float, default=None,
                    help="per-instruction wall-clock budget; stops with reason 'deadline'")
+    p.add_argument("--max-steps", type=int, default=None, metavar="N",
+                   help="maximum planner actions per instruction (default 25); "
+                        "useful for complex multi-shape drawing tasks")
     p.add_argument("--idle-unload-s", type=float, default=None,
                    help="seconds of app inactivity before the local Dexter model "
                         "is unloaded from memory (default 60; 0 disables; "
