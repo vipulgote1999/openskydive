@@ -1256,6 +1256,8 @@ class TestPlannedHybridProvider(unittest.TestCase):
         typed = [a.args["text"] for a in acts if a.kind == "type"]
         self.assertEqual(typed, ["OpenSkydive real file test",
                                  "/home/vipul/Documents/openskydive-real-test.txt"])
+        clicks = [a for a in acts if a.kind == "click"]
+        self.assertTrue(clicks and "document body" in clicks[0].args["target"])
         keys = [a.args["keys"] for a in acts if a.kind == "key"]
         self.assertIn(["ctrl", "n"], keys)
         self.assertIn(["ctrl", "shift", "s"], keys)

@@ -721,6 +721,12 @@ def _fast_editor_actions(text: str) -> list[Action] | None:
         Action("wait", {"seconds": 4}, "fast-path"),
         Action("key", {"keys": ["ctrl", "n"]}, "fast-path"),
         Action("wait", {"seconds": 2}, "fast-path"),
+        # The embedded OpenSkydive xed side panel can hold keyboard focus
+        # when the editor launches; click the document area first.
+        Action("click", {"x": 900, "y": 450,
+                         "target": "empty document body in text editor"},
+               "fast-path"),
+        Action("wait", {"seconds": 1}, "fast-path"),
         Action("type", {"text": content}, "fast-path"),
         Action("wait", {"seconds": 1}, "fast-path"),
         Action("key", {"keys": ["ctrl", "shift", "s"]}, "fast-path"),
