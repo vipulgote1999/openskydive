@@ -801,6 +801,25 @@ def audio_segments(chunks, segment_bytes: int):
         yield [bytes(buf)]
 
 
+def audio_utterances(chunks, *, rate: int = 16000, **vad_kwargs):
+    """Yield utterance-sized [pcm] lists segmented by EnergyVAD.
+
+    Ported from Freefall's live voice loop: instead of cutting the audio at
+    fixed timer boundaries (which chopped mid-sentence), speech utterances
+    close after the VAD's hangover silence / steady-noise escape / max cap
+    and are yielded as one chunk list for the audio provider.
+    """
+    from .vad import EnergyVAD
+    vad = EnergyVAD(rate=int(rate), **vad_kwargs)
+    for chunk in chunks:
+        for ev in vad.feed(chunk, emit_speech=False):
+            if ev.kind == "end" and ev.pcm:
+                yield [bytes(ev.pcm)]
+    for ev in vad.flush():
+        if ev.kind == "end" and ev.pcm:
+            yield [bytes(ev.pcm)]
+
+
 def resolve_audio_chunk_source():
     cmd = os.environ.get("OPENSKYDIVE_RECORD_STREAM_CMD", "").strip()
     if cmd:

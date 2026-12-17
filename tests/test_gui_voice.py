@@ -457,7 +457,9 @@ class TestGuiVoiceEndpointing(unittest.TestCase):
         finally:
             listener.stop()
         self.assertEqual(transcripts, ["open the browser and search"])
-        self.assertEqual(len(stt.calls), 1)
+        # Early transcription started in the 300 ms pause, then was
+        # discarded when speech resumed; the full utterance was transcribed.
+        self.assertEqual(len(stt.calls), 2)
 
     def test_ptt_release_flushes_spoken_utterance(self):
         s = FakeSession(active=True)

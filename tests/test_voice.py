@@ -3,7 +3,7 @@ import struct
 import unittest
 
 from openskydive.voice import (
-    chunk_level, is_stop_utterance, tapped_chunks,
+    audio_utterances, chunk_level, is_stop_utterance, tapped_chunks,
 )
 
 
@@ -74,6 +74,21 @@ class TestTappedChunks(unittest.TestCase):
         self.assertEqual(levels[0], 0.0)
         self.assertGreater(levels[1], 0.5)
 
+
+class TestAudioUtteranceVAD(unittest.TestCase):
+    def test_splits_speech_on_hangover_not_fixed_timer(self):
+        import struct
+        tone = struct.pack("<480h", *([8000] * 480))      # 30 ms voiced
+        silence = b"\x00\x00" * 480                      # 30 ms silence
+        # 300 ms continuous speech (would be split by fixed 100 ms
+        # segments), then 600 ms silence, then another 120 ms utterance.
+        chunks = ([tone] * 10 + [silence] * 20 + [tone] * 4
+                  + [silence] * 20)
+        utterances = list(audio_utterances(chunks, rate=16000))
+        self.assertEqual(len(utterances), 2)
+        self.assertEqual(len(utterances[0]), 1)
+        self.assertGreaterEqual(len(utterances[0][0]), 3000 * 2)
+        self.assertGreaterEqual(len(utterances[1][0]), 120 * 16 * 2 - 64)
 
 if __name__ == "__main__":
     unittest.main()

@@ -641,7 +641,7 @@ class GuiVoiceListener(threading.Thread):
     def __init__(self, session, on_transcript, stt=None,
                  segment_s: float = 3.0, source_factory=None,
                  busy=None, poll_s: float = 0.1, log=None,
-                 flush_on_release: bool = False):
+                 flush_on_release: bool = False, early: bool | None = None):
         super().__init__(daemon=True, name="openskydive-gui-voice")
         self._session = session
         self._on_transcript = on_transcript
@@ -651,6 +651,7 @@ class GuiVoiceListener(threading.Thread):
         self._busy = busy or (lambda: False)
         self._poll_s = float(poll_s)
         self._flush_on_release = bool(flush_on_release)
+        self._early = early
         self._stop_event = threading.Event()
         self._source = None
         self._log = log or (lambda _m: None)
@@ -775,6 +776,7 @@ class GuiVoiceListener(threading.Thread):
         from .voice import chunk_level
         from .vad import EnergyVAD
         from .utterance import clean_transcript
+        from .early import EarlyTranscriber, early_enabled
         source = self._make_source()
         if source is None:
             message = "no microphone recorder available (arecord)"
@@ -815,8 +817,32 @@ class GuiVoiceListener(threading.Thread):
         last_chunk_log = time.monotonic()
         segment_index = 0
         vad = EnergyVAD(rate=_RECORD_RATE)
+        early_enabled_flag = (early_enabled() if self._early is None
+                              else bool(self._early))
+        early_obj = None
+        vad_active = False
 
-        def handle_utterance(pcm: bytes) -> bool:
+        def _take_early():
+            nonlocal early_obj
+            if early_obj is None:
+                return None
+            try:
+                return early_obj.take()
+            except Exception:
+                return None
+            finally:
+                early_obj = None
+
+        def _cancel_early():
+            nonlocal early_obj
+            if early_obj is not None:
+                try:
+                    early_obj.cancel()
+                except Exception:
+                    pass
+                early_obj = None
+
+        def handle_utterance(pcm: bytes, early_text: str | None = None) -> bool:
             nonlocal segment_index
             if not pcm:
                 return False
@@ -831,7 +857,10 @@ class GuiVoiceListener(threading.Thread):
             }, level=logging.DEBUG)
             self.stt_state = "transcribing"
             transcribe_start = time.perf_counter()
-            text = self._stt.transcribe(pcm)
+            if early_text is not None:
+                text = early_text
+            else:
+                text = self._stt.transcribe(pcm)
             text = clean_transcript(text or "")
             transcribe_ms = (time.perf_counter()
                              - transcribe_start) * 1000.0
@@ -871,8 +900,10 @@ class GuiVoiceListener(threading.Thread):
                     # unfinished buffer (existing toggle semantics).
                     if self._flush_on_release:
                         for ev in vad.flush():
-                            if handle_utterance(ev.pcm):
+                            et = _take_early()
+                            if handle_utterance(ev.pcm, early_text=et):
                                 return True
+                    _cancel_early()
                     return False
                 level = chunk_level(chunk)
                 self._set_level(level)
@@ -888,19 +919,41 @@ class GuiVoiceListener(threading.Thread):
                         "buffered_bytes": len(vad.utterance()),
                     }, level=logging.DEBUG)
                     last_chunk_log = now
-                for ev in vad.feed(chunk, emit_speech=False):
+                events = vad.feed(chunk, emit_speech=False)
+                started = any(ev.kind == "start" for ev in events)
+                if started:
+                    vad_active = True
+                    if early_enabled_flag:
+                        early_obj = EarlyTranscriber(
+                            self._stt, _RECORD_RATE, noise_db=vad.noise_db)
+                        try:
+                            early_obj.feed(vad.utterance(), vad.utterance)
+                        except Exception:
+                            _cancel_early()
+                elif vad_active and early_obj is not None:
+                    try:
+                        early_obj.feed(chunk, vad.utterance)
+                    except Exception:
+                        _cancel_early()
+                for ev in events:
                     if ev.kind == "start":
                         _log_voice("vad_start", {
                             "t": round(ev.t, 3),
                             "noise_db": round(float(vad.noise_db), 2),
+                            "early": bool(early_enabled_flag),
                         }, level=logging.DEBUG)
                     elif ev.kind == "end":
-                        if handle_utterance(ev.pcm):
+                        vad_active = False
+                        et = _take_early()
+                        if handle_utterance(ev.pcm, early_text=et):
                             return True
             # Source EOF: flush a trailing in-progress utterance.
             for ev in vad.flush():
-                if handle_utterance(ev.pcm):
+                vad_active = False
+                et = _take_early()
+                if handle_utterance(ev.pcm, early_text=et):
                     return True
+            _cancel_early()
         except Exception as exc:
             message = f"capture error: {exc}"
             self._log(message)
@@ -916,6 +969,7 @@ class GuiVoiceListener(threading.Thread):
             self.last_error = str(exc)
             self.stt_state = "error"
         finally:
+            _cancel_early()
             self._source = None
             try:
                 source.close()

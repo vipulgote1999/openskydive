@@ -830,7 +830,7 @@ def _run_voice_stream(session, stream, global_esc: bool = True,
 
 def _run_voice_audio_stream(session, source, seg_bytes: int,
                               max_seconds=None, listen_shortcut: bool = False,
-                              listen_ptt: bool = False):
+                              listen_ptt: bool = False, use_vad: bool = False):
     """Realtime audio loop: one guarded audio step per segment.
 
     ``source`` is an already-started chunk source (``chunks()`` tapped
@@ -877,9 +877,15 @@ def _run_voice_audio_stream(session, source, seg_bytes: int,
     results = []
     started = _time.monotonic()
     try:
+        if use_vad:
+            from .voice import audio_utterances
+            segment_iter = audio_utterances(
+                tapped_chunks(source.chunks(), _tap), rate=16000)
+        else:
+            segment_iter = audio_segments(
+                tapped_chunks(source.chunks(), _tap), seg_bytes)
         try:
-            for seg in audio_segments(
-                    tapped_chunks(source.chunks(), _tap), seg_bytes):
+            for seg in segment_iter:
                 if not _active():
                     continue  # dropped: toggled off (or stopped)
                 r = session.run_audio_instruction(seg)
@@ -1082,13 +1088,22 @@ def _dispatch_cli(p, args, session, speech_input) -> int:
         # recorder clip yields its segments back-to-back (single-use).
         # With --listen-shortcut/--listen-ptt the Ctrl+Space watcher
         # gates sending (see _run_voice_audio_stream).
-        seg_bytes = max(1, int(16000 * 2 * args.voice_audio_segment_s))
+        seg_s = (args.voice_audio_segment_s
+                 if getattr(args, "voice_audio_segment_s", None) is not None
+                 else 3.0)
+        seg_bytes = max(1, int(16000 * 2 * seg_s))
+        vad_flag = getattr(args, "voice_audio_vad", None)
+        if vad_flag is None:
+            use_vad = getattr(args, "voice_audio_segment_s", None) is None
+        else:
+            use_vad = bool(vad_flag)
         try:
             results = _run_voice_audio_stream(
                 session, source, seg_bytes,
                 max_seconds=args.max_seconds,
                 listen_shortcut=getattr(args, "listen_shortcut", False),
-                listen_ptt=getattr(args, "listen_ptt", False))
+                listen_ptt=getattr(args, "listen_ptt", False),
+                use_vad=use_vad)
         finally:
             source.close()
         if args.events_json:
@@ -1267,7 +1282,13 @@ def main(argv=None) -> int:
                    help="streaming audio chunks (OPENSKYDIVE_RECORD_STREAM_CMD) "
                         "via realtime-audio provider: one guarded audio step "
                         "per audio segment (realtime loop; fresh frame each)")
-    p.add_argument("--voice-audio-segment-s", type=float, default=3.0,
+    p.add_argument("--voice-audio-vad", action=argparse.BooleanOptionalAction,
+                   default=None,
+                   help="endpoint --voice-audio-stream with energy VAD "
+                        "(Freefall-style 500 ms hangover) instead of fixed "
+                        "timer segments; auto-on unless --voice-audio-segment-s "
+                        "is explicitly given")
+    p.add_argument("--voice-audio-segment-s", type=float, default=None,
                    help="audio segment length in seconds for "
                         "--voice-audio-stream (16 kHz s16 mono assumed); "
                         "each segment is one realtime audio step")

@@ -437,6 +437,21 @@ class TestListenShortcutCli(unittest.TestCase):
         self.assertFalse(s.listening_active)
         self.assertIsNone(s.listening_level)
 
+    def test_voice_audio_stream_vad_groups_speech_by_hangover(self):
+        import openskydive.cli as cli
+        import struct
+        tone = struct.pack("<1600h", *([4000] * 1600))  # 100 ms voiced
+        silence = b"\x00\x00" * 1600                   # 100 ms silence
+        chunks = ([tone] * 4 + [silence] * 6
+                  + [tone] * 3 + [silence] * 6)
+        s = _FakeAudioSession()
+        src = _FakeChunkSource(chunks)
+        results = cli._run_voice_audio_stream(
+            s, src, 100, use_vad=True)
+        self.assertEqual(len(s.sent), 2)
+        self.assertEqual(len(results), 2)
+        self.assertGreaterEqual(len(s.sent[0][0]), 400 * 16 * 2 - 128)
+
     def test_voice_audio_stream_legacy_mode_sends_all_segments(self):
         # No shortcut flags: legacy behaviour (every segment sent),
         # with listening held active for the loop duration.
