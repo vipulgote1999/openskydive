@@ -2,7 +2,9 @@ import math
 import struct
 import unittest
 
-from openskydive.voice import chunk_level, tapped_chunks
+from openskydive.voice import (
+    chunk_level, is_stop_utterance, tapped_chunks,
+)
 
 
 def tone(amplitude, n=256):
@@ -28,6 +30,38 @@ class TestChunkLevel(unittest.TestCase):
     def test_level_clamped_to_one(self):
         self.assertLessEqual(chunk_level(tone(32000)), 1.0)
         self.assertEqual(chunk_level(struct.pack("<4h", 32767, 32767, 32767, 32767)), 1.0)
+
+
+class TestStopUtterance(unittest.TestCase):
+    def test_repeated_stop_phrases_are_stop(self):
+        for text in (
+            "stop",
+            "Stop!",
+            "stop it",
+            "stop now",
+            "never mind",
+            "Stop! Stop! Stop! Stop!",
+            "Stop it! Stop it!",
+            "stop " * 12,
+            "stop, stop it; never mind!",
+            "please stop",
+        ):
+            self.assertTrue(is_stop_utterance(text), repr(text))
+
+    def test_mixed_tasks_and_negations_are_not_stop(self):
+        for text in (
+            "",
+            "   ",
+            "please",
+            "stop stop the music",
+            "don't stop",
+            "do not stop",
+            "stop it and open Mail",
+            "never mind the music",
+            "stopstop",
+            None,
+        ):
+            self.assertFalse(is_stop_utterance(text), repr(text))
 
 
 class TestTappedChunks(unittest.TestCase):
