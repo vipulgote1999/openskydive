@@ -186,6 +186,21 @@ class TestInputBackends(unittest.TestCase):
         b._active_window_id = lambda: "999"
         self.assertEqual(b._find_app_window("Files"), "20")
 
+    def test_evince_document_viewer_launches_binary_directly(self):
+        from unittest.mock import patch
+        import openskydive.input_backends as ib
+        calls = []
+        with patch.object(
+                ib.shutil, "which",
+                side_effect=lambda name: "/usr/bin/evince"
+                if name == "evince" else None), \
+                patch.object(ib, "_spawn_detached",
+                             side_effect=lambda argv: calls.append(argv)), \
+                patch.object(ib, "_gtk_launch",
+                             side_effect=AssertionError("must not gtk-launch")):
+            self.assertEqual(ib._launch_app("Document Viewer (Evince)"), "app")
+        self.assertEqual(calls, [["/usr/bin/evince"]])
+
     def test_libreoffice_writer_launches_with_norestore_argv(self):
         from unittest.mock import patch
         import openskydive.input_backends as ib
