@@ -230,6 +230,45 @@ class TestAddressedToAgent(unittest.TestCase):
         self.assertEqual(cache, {"open editor": True})
         self.assertEqual(err2.getvalue(), "")
 
+    def test_incomplete_transcript_fails_closed_on_decider_error(self):
+        d = FakeDecider(
+            fail_times=1,
+            error="decider down Authorization: Bearer sk-supersecretvalue123")
+        s = make_session(d)
+        cache = {}
+        err = io.StringIO()
+        with redirect_stderr(err):
+            self.assertFalse(_addressed_to_agent(s, "I want you to", cache))
+        self.assertEqual(len(d.calls), 1)
+        self.assertEqual(cache, {})
+        warning = err.getvalue()
+        self.assertIn("decider check failed", warning)
+        self.assertNotIn("supersecretvalue", warning)
+        self.assertIn("[redacted]", warning)
+        # Error results are not cached: a retry consults the decider again
+        # and the valid high score is still trailing-vetoed.
+        with redirect_stderr(io.StringIO()):
+            self.assertFalse(_addressed_to_agent(s, "I want you to", cache))
+        self.assertEqual(len(d.calls), 2)
+        self.assertEqual(cache, {"I want you to": False})
+
+    def test_incomplete_transcript_fails_closed_on_malformed_answers(self):
+        cases = [
+            ("missing_intent", dict(drop="intent_complete")),
+            ("out_of_range", dict(addressed=1.1)),
+            ("duplicate", dict(duplicate="addressed_to_agent")),
+        ]
+        for label, kwargs in cases:
+            with self.subTest(case=label):
+                d = FakeDecider(**kwargs)
+                s = make_session(d)
+                cache = {}
+                with redirect_stderr(io.StringIO()):
+                    self.assertFalse(
+                        _addressed_to_agent(s, "I want you to", cache))
+                self.assertEqual(len(d.calls), 1)
+                self.assertEqual(cache, {})
+
     def test_ollaya_decider_answers_both_predicates(self):
         captured = {}
 
