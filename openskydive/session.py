@@ -1157,11 +1157,11 @@ class AgentSession:
             f"{base_instruction}\n\n"
             f"Verifier rejected the previous completion claim "
             f"(attempt {attempt}): {detail}. "
-            "Take corrective actions and do not report done until the "
-            "requested result is actually achieved. Plan every remaining "
-            "step needed to finish the whole task in one ordered list "
-            "(for example: click Compose, fill recipient/subject/body, click "
-            "Save); never stop after a single partial click."
+            "Take the corrective actions needed to actually achieve the "
+            "requested result; do not report done until the full requested "
+            "result is achieved (a single partial step is not completion). "
+            "If the newest screenshot already shows the requested result "
+            "achieved, reply with empty actions now — the verifier re-checks."
         )
 
     def _emit_planner_done(self, result: SessionResult, summary: str) -> None:
