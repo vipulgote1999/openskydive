@@ -1373,15 +1373,99 @@ def _coerce_confirmation_decision(result, request: ConfirmationRequest
     )
 
 
+TYPED_LINE_CAP = 4000
+TYPED_LINE_NOTE = " (the whole typed line)"
+_LINE_BREAKS = frozenset("\r\n\u2028\u2029")
+
+
+@dataclass
+class TypedLine:
+    """Text typed since the last Return (Freefall parity).
+
+    A command typed in pieces (`type "su"`, `type "do rm -rf /"`, Return)
+    passes each piece's check; the Return checks the whole accumulated line
+    against the deny and heuristic rules.  One record per guard/session.
+    """
+    text: str = ""
+    overflow: bool = False
+
+
+def _action_key_tokens(action: Action) -> list[str]:
+    return [t.lower() for t in (
+        _key_tokens(action.args.get("keys"))
+        + _key_tokens(action.args.get("key")))]
+
+
+def _is_return_action(action: Action) -> bool:
+    if action.kind != "key":
+        return False
+    tokens = _action_key_tokens(action)
+    if any(t in ("return", "enter") for t in tokens):
+        return True
+    if ("control" in tokens or "ctrl" in tokens) and (
+            "m" in tokens or "j" in tokens):
+        return True
+    return False
+
+
+def _lone_edit_key(action: Action) -> str | None:
+    if action.kind != "key":
+        return None
+    tokens = _action_key_tokens(action)
+    if len(tokens) != 1:
+        return None
+    if tokens[0] in ("backspace", "back_space", "delete", "del"):
+        return tokens[0]
+    return None
+
+
+def _after_last_line_break(text: str) -> tuple[str, bool]:
+    """Return (remaining line after last unescaped line break, had_break)."""
+    last = -1
+    for i, ch in enumerate(text):
+        if ch in _LINE_BREAKS and not (i > 0 and text[i - 1] == "\\"):
+            last = i
+    if last >= 0:
+        return text[last + 1:], True
+    return text, False
+
+
 class SafetyGuard:
     def __init__(self,
                  confirmer: Callable[..., bool] | None = None):
         # confirmer None => deny risky actions (safe non-interactive default)
         self.confirmer = confirmer
+        self.typed_line = TypedLine()
 
     @staticmethod
     def _haystack(action: Action) -> str:
         return " ".join(str(v) for v in action.args.values())
+
+    def _text_decision(self, text: str, *, note: str = "") -> Decision | None:
+        """Apply the deny/heuristic typed-text rules to one candidate line."""
+        if not text:
+            return None
+        synthetic = Action("type", {"text": text})
+        blocked = _blocked_reason(synthetic, text)
+        if blocked is not None:
+            return Decision("blocked", blocked + note if note else blocked)
+        readings = _deny_readings(text)
+        if any(_SHELL_VERB_RE.search(t) for t in readings):
+            return Decision(
+                "risky",
+                "typed text looks like a shell command; needs review" + note)
+        if any(_CMDSUB_RE.search(t) for t in readings):
+            return Decision(
+                "risky",
+                "typed text contains command substitution; needs review" + note)
+        if any(_CREDENTIAL_WORD_RE.search(t) for t in readings):
+            return Decision(
+                "risky", "typed text mentions credentials; needs review" + note)
+        if any(_URL_RE.search(t) and _TRANSFER_RE.search(t) for t in readings):
+            return Decision(
+                "risky",
+                "typed text transfers data to a URL/IP; needs review" + note)
+        return None
 
     def _classify(self, action: Action) -> Decision:
         hay = self._haystack(action)
@@ -1394,6 +1478,31 @@ class SafetyGuard:
             return Decision(
                 "risky", "close/quit window shortcut needs confirmation")
         if action.kind in ("type", "key"):
+            # Whole-line check: Return checks the line typed since the last
+            # Return; a typed line break also presses Return mid-text.
+            check_line = None
+            if action.kind == "key" and _is_return_action(action):
+                check_line = self.typed_line.text
+            elif action.kind == "type":
+                text = str(action.args.get("text", "") or "")
+                if any(ch in _LINE_BREAKS for ch in text):
+                    # Text typed before a line break presses Return mid-text:
+                    # check the completed line (previous typed text + prefix).
+                    head = []
+                    for ch in text:
+                        if ch in _LINE_BREAKS:
+                            break
+                        head.append(ch)
+                    check_line = self.typed_line.text + "".join(head)
+            if self.typed_line.overflow and check_line:
+                return Decision(
+                    "risky", "typed line exceeded the safety cap; needs review"
+                    + TYPED_LINE_NOTE)
+            if check_line:
+                line_dec = self._text_decision(
+                    check_line, note=TYPED_LINE_NOTE)
+                if line_dec is not None:
+                    return line_dec
             readings = _deny_readings(hay)
             if any(_SHELL_VERB_RE.search(text) for text in readings):
                 return Decision(
@@ -1412,6 +1521,25 @@ class SafetyGuard:
         if _is_modified_delete(action):
             return Decision("risky", "modified delete key needs review")
         return Decision("ok")
+
+    def _update_typed_line(self, action: Action) -> None:
+        """Track typed text only after the action is allowed/confirmed."""
+        if action.kind == "type":
+            text = str(action.args.get("text", "") or "")
+            combined = self.typed_line.text + text
+            rest, had_break = _after_last_line_break(combined)
+            self.typed_line.text = rest
+            if had_break:
+                self.typed_line.overflow = False
+            if len(self.typed_line.text) > TYPED_LINE_CAP:
+                self.typed_line.text = self.typed_line.text[-TYPED_LINE_CAP:]
+                self.typed_line.overflow = True
+        elif action.kind == "key":
+            if _is_return_action(action):
+                self.typed_line.text = ""
+                self.typed_line.overflow = False
+            elif _lone_edit_key(action) is not None:
+                self.typed_line.text = self.typed_line.text[:-1]
 
     def check(self, action: Action) -> Decision:
         decision = self._classify(action)
@@ -1672,6 +1800,7 @@ class SafetyGuard:
                 raise PermissionError(
                     f"risky action not confirmed: {action.describe()} "
                     f"({detail})")
+            self._update_typed_line(action)
             try:
                 _log_guard(
                     "authorize",
@@ -1694,6 +1823,7 @@ class SafetyGuard:
             except Exception:
                 pass
             return
+        self._update_typed_line(action)
         try:
             _log_guard(
                 "authorize",

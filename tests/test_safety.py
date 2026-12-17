@@ -2,6 +2,7 @@ import unittest
 
 from openskydive import instant
 from openskydive.actions import Action
+import openskydive.safety as safety_mod
 from openskydive.safety import (
     ActionBlocked, ConfirmationDecision, ConfirmationRequest, SafetyGuard,
     allowing_confirmer, denying_confirmer, interactive_confirmer,
@@ -482,6 +483,50 @@ class TestSafety(unittest.TestCase):
                              "ok", repr(text))
             self.assertLess(
                 g.score(Action("type", {"text": text}))[0], 100, repr(text))
+
+    def test_typed_line_accumulator_blocks_split_command_on_return(self):
+        g = SafetyGuard(allowing_confirmer)
+        g.authorize(Action("type", {"text": "r"}))
+        g.authorize(Action("type", {"text": "m -rf /tmp/x"}))
+        self.assertEqual(g.typed_line.text, "rm -rf /tmp/x")
+        with self.assertRaises(ActionBlocked, msg="split rm -rf /tmp/x"):
+            g.authorize(Action("key", {"keys": ["Return"]}))
+        self.assertEqual(g.typed_line.text, "rm -rf /tmp/x")
+
+    def test_typed_line_return_risky_and_cleared(self):
+        g = SafetyGuard(allowing_confirmer)
+        g.authorize(Action("type", {"text": "echo "}))
+        g.authorize(Action("type", {"text": "$(id)"}))
+        decision = g._classify(Action("key", {"keys": ["Return"]}))
+        self.assertEqual(decision.verdict, "risky")
+        self.assertIn("whole typed line", decision.reason)
+        g.authorize(Action("key", {"keys": ["Return"]}))
+        self.assertEqual(g.typed_line.text, "")
+        self.assertEqual(
+            g._classify(Action("key", {"keys": ["Return"]})).verdict, "ok")
+
+    def test_typed_line_edit_keys_and_newline_reset(self):
+        g = SafetyGuard(allowing_confirmer)
+        g.authorize(Action("type", {"text": "abc"}))
+        g.authorize(Action("key", {"keys": ["BackSpace"]}))
+        self.assertEqual(g.typed_line.text, "ab")
+        g.authorize(Action("type", {"text": "hello\nworld"}))
+        self.assertEqual(g.typed_line.text, "world")
+        # A blocked action does not extend the typed line.
+        with self.assertRaises(ActionBlocked):
+            g.authorize(Action("type", {"text": " rm -rf /"}))
+        self.assertEqual(g.typed_line.text, "world")
+
+    def test_typed_line_cap_overflow_requires_review(self):
+        g = SafetyGuard(allowing_confirmer)
+        # Each type action is capped at 2000 chars; accumulate past the cap.
+        for _ in range(3):
+            g.authorize(Action("type", {"text": "a" * 1500}))
+        self.assertTrue(g.typed_line.overflow)
+        self.assertEqual(len(g.typed_line.text), safety_mod.TYPED_LINE_CAP)
+        d = g._classify(Action("key", {"keys": ["Return"]}))
+        self.assertEqual(d.verdict, "risky")
+        self.assertIn("safety cap", d.reason)
 
     def test_risky_denied_by_default(self):
         g = SafetyGuard()
