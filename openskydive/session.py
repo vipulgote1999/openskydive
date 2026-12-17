@@ -303,6 +303,46 @@ def _same_frame_content(a, b) -> bool:
     return False
 
 
+def _frame_changed_significantly(a, b, *, threshold: float = 0.05) -> bool:
+    """True when two frames differ enough to count as visible screen progress.
+
+    Small ambient changes (a blinking cursor, synthetic moving decoration) are
+    ignored so an unchanged task screen can stop verification retries early;
+    raw pixel buffers are sampled cheaply instead of diffing every byte.
+    Encoded-only frames (external screenshot tools) compare conservatively:
+    different bytes count as a changed screen so verification still runs.
+    """
+    if a is None or b is None:
+        return True
+    if a is b:
+        return False
+    if (getattr(a, "width", 0) != getattr(b, "width", 0)
+            or getattr(a, "height", 0) != getattr(b, "height", 0)):
+        return True
+    ap = getattr(a, "pixels", None)
+    bp = getattr(b, "pixels", None)
+    if ap is not None and bp is not None:
+        if ap == bp:
+            return False
+        if len(ap) != len(bp) or not ap:
+            return True
+        stride = max(1, len(ap) // 2048)
+        sa = ap[::stride]
+        sb = bp[::stride]
+        if sa == sb:
+            return False
+        total = len(sa)
+        if total == 0:
+            return True
+        diff = sum(1 for x, y in zip(sa, sb) if x != y)
+        return (diff / total) >= threshold
+    ae = getattr(a, "encoded", None)
+    be = getattr(b, "encoded", None)
+    if ae is not None and be is not None:
+        return ae != be
+    return True
+
+
 def _remember_recent(recent: deque, frame) -> None:
     """Append a perceived frame to the chronological model-facing stream.
 
@@ -2162,6 +2202,13 @@ class AgentSession:
             loop_instruction = instruction  # planner-facing (steer/feedback)
             instant_eligible = True
             verify_attempt = 1
+            # Verification-retry progress tracking: a rejected completion
+            # claim only deserves another verifier call if the planner (with
+            # feedback) executed an action or the visible screen actually
+            # changed. Small ambient frame changes do not count.
+            rejected_frame = None
+            progress_since_rejection = False
+            last_rejection_from_planner_no_actions = False
             while steps < self.config.max_steps:
                 if self._stop.is_set():
                     result.stopped_by = "stop"
@@ -2192,6 +2239,9 @@ class AgentSession:
                         loop_instruction = nxt
                         verify_attempt = 1
                         instant_eligible = True
+                        rejected_frame = None
+                        progress_since_rejection = False
+                        last_rejection_from_planner_no_actions = False
                         self._steer_applied += 1
                         result.steered.append(nxt)
                         self.conversation.append(f"user: {nxt}")
@@ -2336,6 +2386,44 @@ class AgentSession:
                                 # Apply steering instead of verifying a
                                 # completion claim the user just overrode.
                                 continue
+                            if (self.config.mode != "dry-run"
+                                    and rejected_frame is not None
+                                    and last_rejection_from_planner_no_actions
+                                    and not progress_since_rejection):
+                                # One feedback-driven planner retry was
+                                # already allowed; if it again claims done
+                                # with no executed action and no visible
+                                # screen progress, another verifier call
+                                # cannot change the outcome. Stop fail-closed
+                                # before paying for it again.
+                                check_frame = current
+                                try:
+                                    latest = buffer.get_latest(timeout=0.05)
+                                except Exception:
+                                    latest = None
+                                if latest is not None:
+                                    check_frame = latest
+                                if _frame_changed_significantly(
+                                        rejected_frame, check_frame):
+                                    progress_since_rejection = True
+                                else:
+                                    prior_reason = (
+                                        result.verification_reason or "").strip()
+                                    reason = (
+                                        "no progress after rejected "
+                                        "verification: planner returned no "
+                                        "actions and the screen is unchanged")
+                                    if prior_reason:
+                                        reason = (
+                                            f"{reason} (previous verifier "
+                                            f"reason: {prior_reason})")
+                                    result.verified = False
+                                    result.verification_reason = reason
+                                    completed_attempts = max(
+                                        1, verify_attempt - 1)
+                                    self._emit_unverified(
+                                        result, completed_attempts)
+                                    break
                             _settle = _completion_settle_seconds(
                                 result.executed_actions)
                             current = self._fresh_verification_frame(
@@ -2348,6 +2436,10 @@ class AgentSession:
                                 break
                             if outcome in ("stopped", "error"):
                                 break
+                            if outcome == "rejected":
+                                rejected_frame = current
+                                progress_since_rejection = False
+                                last_rejection_from_planner_no_actions = True
                             if verify_attempt <= self.config.max_re_verifications:
                                 loop_instruction = self._feedback_instruction(
                                     instruction, result.verification_reason,
@@ -2529,6 +2621,9 @@ class AgentSession:
                             self.history.append(action.describe())
                             seen.append(action.describe())
                             executed_now = True
+                            # Any executed action (including overlays/speak)
+                            # counts as progress for verification retries.
+                            progress_since_rejection = True
                             # Repeat backstop: identical consecutive executions
                             # (a looping live model) stop deterministically
                             # instead of burning steps until max_steps/deadline.
@@ -2624,6 +2719,13 @@ class AgentSession:
                         break
                     if outcome in ("stopped", "error"):
                         break
+                    if outcome == "rejected":
+                        rejected_frame = current
+                        progress_since_rejection = False
+                        # The instant path keeps its existing retry semantics;
+                        # only a retry after a planner no-action rejection may
+                        # stop early on unchanged no-progress screens.
+                        last_rejection_from_planner_no_actions = False
                     if verify_attempt <= self.config.max_re_verifications:
                         loop_instruction = self._feedback_instruction(
                             instruction, result.verification_reason,
