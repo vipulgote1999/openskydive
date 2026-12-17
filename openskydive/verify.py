@@ -903,6 +903,33 @@ class OpenAICompatibleVerifier:
                     pass
 
 
+_OLLAYA_VERIFIER_DEFAULT_TIMEOUT = 8.0
+
+
+def _ollaya_verifier_timeout() -> float:
+    """Resolve the Ollaya vision verifier timeout from env or default.
+
+    Keeps the old ``OPENSKYDIVE_OLLAYA_TIMEOUT`` override working while also
+    accepting a verifier-specific override; ignores invalid/non-positive
+    values and falls back to a shorter default (8s instead of 20s) so a
+    stuck local daemon does not stall completion verification.
+    """
+    for name in (
+        "OPENSKYDIVE_OLLAYA_VERIFIER_TIMEOUT",
+        "OPENSKYDIVE_OLLAYA_TIMEOUT",
+    ):
+        raw = os.environ.get(name, "").strip()
+        if not raw:
+            continue
+        try:
+            value = float(raw)
+        except (TypeError, ValueError):
+            continue
+        if math.isfinite(value) and value > 0:
+            return value
+    return _OLLAYA_VERIFIER_DEFAULT_TIMEOUT
+
+
 class OllayaVerifier:
     """Fast local visual verifier using Ollaya's vision decision models.
 
@@ -920,7 +947,7 @@ class OllayaVerifier:
         self,
         model: str = "d1:3b-vision",
         base_url: str | None = None,
-        timeout: float = 20.0,
+        timeout: float | None = None,
         threshold: float | None = None,
         max_image_width: int = 960,
         transport: Callable[[dict[str, Any]], Any] | None = None,
@@ -932,7 +959,9 @@ class OllayaVerifier:
             or os.environ.get("OPENSKYDIVE_OLLAYA_URL")
             or "http://127.0.0.1:11436"
         ).strip().rstrip("/")
-        self.timeout = float(timeout or 20.0)
+        if timeout is None:
+            timeout = _ollaya_verifier_timeout()
+        self.timeout = float(timeout or _OLLAYA_VERIFIER_DEFAULT_TIMEOUT)
         if threshold is None:
             try:
                 threshold = float(os.environ.get(
@@ -1207,6 +1236,57 @@ def requires_strict_position_verification(instruction: str) -> bool:
                 or _QUOTED_LITERAL_RE.search(text))
 
 
+class _VerifyCall:
+    """Result box for a verifier call running on a daemon thread."""
+
+    __slots__ = ("cond", "done", "result", "exc", "thread")
+
+    def __init__(self, cond: threading.Condition) -> None:
+        self.cond = cond
+        self.done = False
+        self.result: VerificationResult | None = None
+        self.exc: Exception | None = None
+        self.thread: threading.Thread | None = None
+
+
+def _start_verify_call(
+    verifier: Any,
+    instruction: str,
+    kwargs: dict[str, Any],
+    cond: threading.Condition,
+    on_error: Callable[[], None] | None = None,
+) -> _VerifyCall:
+    call = _VerifyCall(cond)
+
+    def run() -> None:
+        result: VerificationResult | None = None
+        error: Exception | None = None
+        try:
+            result = verifier.verify(instruction, **kwargs)
+        except Exception as exc:
+            error = exc
+            if on_error is not None:
+                try:
+                    on_error()
+                except Exception:
+                    pass
+        finally:
+            with cond:
+                call.result = result
+                call.exc = error
+                call.done = True
+                cond.notify_all()
+
+    thread = threading.Thread(
+        target=run,
+        name=f"verify-{getattr(verifier, 'name', 'verifier') or 'verifier'}",
+        daemon=True,
+    )
+    call.thread = thread
+    thread.start()
+    return call
+
+
 class EscalatingVerifier:
     """Fast local primary verifier with stronger fallback on rejection.
 
@@ -1216,13 +1296,135 @@ class EscalatingVerifier:
     verifier only when the primary rejects or errors, so confirmed
     completions stay fast while false negatives are re-checked
     independently.  Failures still fail: the fallback must also approve.
+
+    To hide the primary's occasional long timeout, the primary runs on a
+    daemon worker thread.  If it has not answered within ``hedge_s`` seconds
+    the fallback starts concurrently as a hedge: fallback approval wins (it
+    would have been needed after a rejection or strict recheck anyway),
+    non-strict fallback rejection still waits for a possibly-accepting
+    primary, and a strict fallback rejection decides immediately.  After an
+    explicit primary error/timeout the instance remembers the primary is
+    unhealthy and routes subsequent calls straight to the fallback.
     """
 
-    def __init__(self, primary: Any, fallback: Any) -> None:
+    DEFAULT_HEDGE_S = 1.0
+
+    def __init__(
+        self,
+        primary: Any,
+        fallback: Any,
+        hedge_s: float | None = None,
+    ) -> None:
         self.primary = primary
         self.fallback = fallback
         self.name = str(getattr(primary, "name", "") or "escalating")
         self.backend = str(getattr(primary, "backend", "") or self.name)
+        if hedge_s is None:
+            hedge_s = self.DEFAULT_HEDGE_S
+            raw = os.environ.get("OPENSKYDIVE_VERIFY_HEDGE_S", "").strip()
+            if raw:
+                try:
+                    parsed = float(raw)
+                except (TypeError, ValueError):
+                    parsed = None
+                if parsed is not None and math.isfinite(parsed) and parsed >= 0:
+                    hedge_s = parsed
+        try:
+            self.hedge_s = max(0.0, float(hedge_s))
+        except (TypeError, ValueError):
+            self.hedge_s = self.DEFAULT_HEDGE_S
+        # Per-instance (per-run/session) circuit breaker: once the primary
+        # explicitly errors/times out, skip it on later verification attempts.
+        self.primary_unhealthy = False
+
+    def _mark_primary_unhealthy(self) -> None:
+        self.primary_unhealthy = True
+
+    def _primary_name(self) -> str:
+        return str(getattr(self.primary, "name", "") or "primary")
+
+    def _annotate(
+        self,
+        fallback_verdict: VerificationResult,
+        verdict: VerificationResult | None,
+        strict: bool,
+        *,
+        hedged_pending: bool = False,
+    ) -> VerificationResult:
+        # Keep the primary's fast-path context in the reason for debugging
+        # while advertising the fallback backend that actually decided.
+        try:
+            if not getattr(fallback_verdict, "verified", False):
+                return fallback_verdict
+            primary_name = self._primary_name()
+            if hedged_pending:
+                if strict:
+                    suffix = (
+                        f"[hedged: rechecked for explicit target/literal "
+                        f"after {primary_name} still pending]")
+                else:
+                    suffix = (
+                        f"[hedged: escalated after {primary_name} "
+                        f"still pending]")
+                prior_reason = str(
+                    getattr(fallback_verdict, "reason", "") or "")
+                fallback_verdict.reason = (
+                    f"{prior_reason} {suffix}" if prior_reason else suffix)
+                return fallback_verdict
+            prior = getattr(verdict, "reason", "") if verdict is not None else ""
+            if prior:
+                primary_verified = (
+                    verdict is not None
+                    and getattr(verdict, "verified", False) is True)
+                if strict and primary_verified:
+                    fallback_verdict.reason = (
+                        f"{fallback_verdict.reason} "
+                        f"[rechecked for explicit target/literal after "
+                        f"{primary_name}: {prior}]")
+                else:
+                    fallback_verdict.reason = (
+                        f"{fallback_verdict.reason} "
+                        f"[escalated after {primary_name} "
+                        f"unverified: {prior}]")
+        except Exception:
+            pass
+        return fallback_verdict
+
+    def _handle_fallback_error(
+        self,
+        verdict: VerificationResult | None,
+        primary_exc: Exception | None,
+        strict: bool,
+        fallback_exc: Exception,
+    ) -> VerificationResult:
+        primary_verified = (
+            verdict is not None
+            and getattr(verdict, "verified", False) is True)
+        if verdict is not None and not (strict and primary_verified):
+            return verdict
+        if primary_exc is not None:
+            raise primary_exc
+        raise fallback_exc
+
+    def _verify_after_primary(
+        self,
+        instruction: str,
+        kwargs: dict[str, Any],
+        strict: bool,
+        verdict: VerificationResult | None,
+        primary_exc: Exception | None,
+    ) -> VerificationResult:
+        primary_verified = (
+            verdict is not None
+            and getattr(verdict, "verified", False) is True)
+        if primary_verified and not strict:
+            return verdict
+        try:
+            fallback_verdict = self.fallback.verify(instruction, **kwargs)
+        except Exception as fallback_exc:
+            return self._handle_fallback_error(
+                verdict, primary_exc, strict, fallback_exc)
+        return self._annotate(fallback_verdict, verdict, strict)
 
     def verify(
         self,
@@ -1232,48 +1434,113 @@ class EscalatingVerifier:
         result_events: list[Any] | None = None,
         attempts: int = 1,
     ) -> VerificationResult:
-        primary_exc: Exception | None = None
-        verdict: VerificationResult | None = None
-        try:
-            verdict = self.primary.verify(
-                instruction, frame=frame, history=history,
-                result_events=result_events, attempts=attempts)
-        except Exception as exc:
-            primary_exc = exc
-        primary_verified = (
-            verdict is not None
-            and getattr(verdict, "verified", False) is True)
         strict = requires_strict_position_verification(instruction)
-        if primary_verified and not strict:
-            return verdict
-        try:
-            fallback_verdict = self.fallback.verify(
-                instruction, frame=frame, history=history,
-                result_events=result_events, attempts=attempts)
-        except Exception:
-            if verdict is not None and not (strict and primary_verified):
-                return verdict
-            if primary_exc is not None:
-                raise primary_exc
-            raise
-        # Keep the primary's fast-path context in the reason for debugging
-        # while advertising the fallback backend that actually decided.
-        try:
-            prior = getattr(verdict, "reason", "") if verdict is not None else ""
-            if prior and getattr(fallback_verdict, "verified", False):
-                if strict and primary_verified:
+        kwargs: dict[str, Any] = {
+            "frame": frame,
+            "history": history,
+            "result_events": result_events,
+            "attempts": attempts,
+        }
+        # Strict instructions always require the fallback LLM verdict; the
+        # local Ollaya primary cannot change the outcome, yet previously
+        # consumed a call (and often a ~20 s timeout) before escalation.
+        if strict:
+            fallback_verdict = self.fallback.verify(instruction, **kwargs)
+            try:
+                if getattr(fallback_verdict, "verified", False):
+                    reason = str(getattr(fallback_verdict, "reason", "") or "")
+                    suffix = ("[rechecked for explicit target/literal: "
+                              "local primary skipped]")
                     fallback_verdict.reason = (
-                        f"{fallback_verdict.reason} "
-                        f"[rechecked for explicit target/literal after "
-                        f"{getattr(self.primary, 'name', 'primary')}: {prior}]")
-                else:
-                    fallback_verdict.reason = (
-                        f"{fallback_verdict.reason} "
-                        f"[escalated after {getattr(self.primary, 'name', 'primary')} "
-                        f"unverified: {prior}]")
-        except Exception:
-            pass
-        return fallback_verdict
+                        f"{reason} {suffix}" if reason else suffix)
+            except Exception:
+                pass
+            return fallback_verdict
+        if self.primary_unhealthy:
+            return self.fallback.verify(instruction, **kwargs)
+
+        cond = threading.Condition()
+        primary_call = _start_verify_call(
+            self.primary,
+            instruction,
+            kwargs,
+            cond,
+            on_error=self._mark_primary_unhealthy,
+        )
+        with cond:
+            if not primary_call.done:
+                cond.wait_for(lambda: primary_call.done, timeout=self.hedge_s)
+            primary_done = primary_call.done
+        if primary_done:
+            return self._verify_after_primary(
+                instruction,
+                kwargs,
+                strict,
+                primary_call.result,
+                primary_call.exc,
+            )
+
+        # Primary is slow: hedge by starting the fallback concurrently.
+        fallback_call = _start_verify_call(
+            self.fallback, instruction, kwargs, cond)
+        while True:
+            with cond:
+                if not primary_call.done and not fallback_call.done:
+                    cond.wait_for(
+                        lambda: primary_call.done or fallback_call.done)
+            with cond:
+                p_done = primary_call.done
+                f_done = fallback_call.done
+            if f_done:
+                fb_verdict = fallback_call.result
+                fb_exc = fallback_call.exc
+                if fb_exc is not None:
+                    if not p_done:
+                        with cond:
+                            cond.wait_for(lambda: primary_call.done)
+                    return self._handle_fallback_error(
+                        primary_call.result,
+                        primary_call.exc,
+                        strict,
+                        fb_exc,
+                    )
+                if (
+                    fb_verdict is not None
+                    and getattr(fb_verdict, "verified", False) is True
+                ):
+                    if p_done:
+                        return self._annotate(
+                            fb_verdict, primary_call.result, strict)
+                    return self._annotate(
+                        fb_verdict, None, strict, hedged_pending=True)
+                # Fallback rejected.  Strict verification defers to it even
+                # while the primary is still running; otherwise wait for a
+                # primary approval that would have won without escalation.
+                if strict:
+                    return fb_verdict
+                if p_done:
+                    p_verdict = primary_call.result
+                    if (
+                        p_verdict is not None
+                        and getattr(p_verdict, "verified", False) is True
+                    ):
+                        return p_verdict
+                    return fb_verdict
+                with cond:
+                    cond.wait_for(lambda: primary_call.done)
+                continue
+
+            # Fallback is still running; primary completed while hedging.
+            p_verdict = primary_call.result
+            if (
+                p_verdict is not None
+                and getattr(p_verdict, "verified", False) is True
+                and not strict
+            ):
+                return p_verdict
+            with cond:
+                cond.wait_for(lambda: fallback_call.done)
+            continue
 
 
 def resolve_verifier(
