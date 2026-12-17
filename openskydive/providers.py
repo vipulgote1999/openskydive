@@ -515,10 +515,19 @@ def _fast_browser_actions(text: str, *,
     lookup, injectable for tests) and opens the watch URL with autoplay;
     falls back to the direct search-results URL on lookup failure.
     """
-    direct = _extract_mock_browser_url(text)
-    if direct:
-        return [Action("open_url", {"url": direct}, "fast-path")]
     lower = (text or "").lower()
+    # A simple "open <url>" can skip the planner, but mixed instructions
+    # ("open <url>, click Compose, draft a mail") need the full planner —
+    # returning only open_url would discard the remaining steps.
+    extra_ui_verbs = re.search(
+        r"\b(click|type|typing|draft|fill|submit|save|press|write|"
+        r"compose|reply|send|delete|paste|select|choose|comment|like|"
+        r"scroll|drag|upload|download)\b", lower)
+    direct = _extract_mock_browser_url(text)
+    if direct and not extra_ui_verbs:
+        return [Action("open_url", {"url": direct}, "fast-path")]
+    if extra_ui_verbs:
+        return None
     query, kind = _extract_mock_browser_query(text)
     if query and _is_youtube_instruction(lower):
         if _wants_play(lower, kind):
@@ -834,7 +843,11 @@ _PLAN_SYSTEM = (
     "play the first result/video, open its watch URL directly with "
     "&autoplay=1 instead of the homepage. After opening a watch URL, wait "
     "briefly and inspect the player; never center-click or press k/Space to "
-    "test playback because they toggle play/pause. Browser "
+    "test playback because they toggle play/pause. If the instruction "
+    "contains verifier feedback about a rejected completion claim, plan ALL "
+    "remaining corrective steps needed to finish the whole task (e.g., open "
+    "the compose form AND fill every field AND save) — never just one "
+    "immediate click. Browser "
     "navigation is multi-step: open/focus Chrome, press ctrl+L to "
     "focus the address bar, type the URL, press Return, wait briefly "
     "and re-read the frame, then click the target or search box and "
@@ -3164,8 +3177,8 @@ class PlannedHybridProvider:
                         px, py = float(step.args["x"]), float(step.args["y"])
                         fw = float(getattr(frame, "width", 0) or 0)
                         fh = float(getattr(frame, "height", 0) or 0)
-                        threshold = max(180.0, 0.25 * max(fw, fh)) \
-                            if (fw or fh) else 300.0
+                        threshold = max(150.0, 0.12 * max(fw, fh)) \
+                            if (fw or fh) else 200.0
                         dist = ((gx - px) ** 2 + (gy - py) ** 2) ** 0.5
                         if dist > threshold:
                             if active:
