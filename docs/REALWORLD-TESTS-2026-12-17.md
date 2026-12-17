@@ -345,3 +345,11 @@ pointer-heavy tasks on the 6 GB GPU host used Dexter grounding + LLM verifier.
 - **Fix**: `input_backends._launch_libreoffice_norestore` launches `soffice --norestore --nologo --writer|--calc|--impress` for LibreOffice app names, leaving recovery data untouched and avoiding the blocking recovery dialog (`tests/test_input_backends.py` covers argv).
 - **LibreOffice Writer verified** (`real35.log`): “Open LibreOffice Writer, type 'OpenSkydive Writer Test 35' into the new document, and confirm the text is visible.” 5 actions (open_app, click body, type); D1 verified **0.84** (`completed_prob=0.72`); active window **`Untitled 1 — LibreOffice Writer`**; independent screenshot `/tmp/opencode/e2e/indep-real35.png` shows the typed line in a fresh Writer document — **MATCH**.
 - **Tests**: full suite `Ran 1446 tests in 84.126s — OK (skipped=43)`.
+
+## Removed duplicate legacy Tk UI / xed side panel (user request)
+
+- User reported seeing two OpenSkydive UIs: the old dark Tk control panel embedded in xed and the new web Flight Deck. Removed the legacy one:
+  - **Installed plugin uninstalled**: deleted `~/.local/share/xed/plugins/openskydivepanel` and `openskydivepanel.plugin`; edited dconf `/org/x/editor/plugins/active-plugins` to remove `openskydivepanel` (remaining: sort, docinfo, bracketcompletion, open-uri-context-menu, spell, textsize, filebrowser, joinlines, modelines, time).
+  - **Repo integration removed**: deleted `contrib/xed/openskydivepanel/`, `contrib/xed/openskydivepanel.plugin`, `scripts/xed_panel_tk.py` (and discarded the temporary new panel-session helper/tests). Live check: launched xed with a test file; screenshot `/tmp/opencode/e2e/xed-no-panel.png` shows normal xed with no OpenSkydive side panel and no panel log.
+  - **CLI/web UI**: `--gui` now always opens the web Flight Deck; `--gui-backend tk` is rejected (argparse exit 2), README and `webui.py` error text no longer advertise the Tk fallback. Regression check: Chrome/desktop real-server Settings test earlier in this turn (`real-webui-settings-report.json`, `real-webui-settings-saved.png`) confirmed the web UI path remains verified.
+- **Full suite after removal**: `Ran 1447 tests in 83.444s — OK (skipped=43)`.
