@@ -81,3 +81,31 @@ pointer-heavy tasks on the 6 GB GPU host used Dexter grounding + LLM verifier.
   (`arecord -f S16_LE -r 16000 -c 1`) produced `transcripts=[]` and
   `stt_calls=0` — **MATCH**.
 - Full suite after voice/early/VAD changes: `Ran 1383 tests — OK (skipped=43)`.
+
+## End-to-end follow-ups (real apps + real speech)
+
+- **open_app reactivation on a running app** (`real16a/16b`): opened
+  example.com in Chrome (verified D1 0.58, 5 s), then asked to open the
+  already-running Calculator. open_app duration **678 ms** (previously
+  failed after 5 s poll / 30 s gtk-launch stall), active window became
+  `Calculator`; verifier verified (D1 0.57 → escalated LLM 0.98), total 10 s
+  — **MATCH**.
+- **Parameterized learned recipe across different content** (`real17-gmail-*`):
+  first Gmail compose draft `Recipe Draft One` / `Hello from Recipe One`
+  verified D1 0.65 and learned `exact=1 templates=1`; second request with
+  `Recipe Draft Two` / `Hello from Recipe Two` logged
+  `recipe — reused learned recipe r-0522e4d081`, substituted the new
+  subject/body/recipient from template groups (no planner call), verified
+  D1 0.70; independent screenshot `/tmp/opencode/e2e/indep-gmail-recipe2.png`
+  shows recipient vipulgote5@gmail.com, `Recipe Draft Two`,
+  `Hello from Recipe Two` above signature, not sent — **MATCH**.
+- **Live voice command with real recorded speech** (`real18-voice-command.log`):
+  CLI `--voice` with `OPENSKYDIVE_RECORD_CMD` replaying real Hex history WAV
+  `198.wav` through real recorder/Hex STT pipeline produced transcript:
+  `Can you open calculators and do a calculation for me like 88 times 47?
+  What is the answer for it?` Session executed Calculator input after
+  verification retries; LLM verifier verified 0.97 (`Calculator visibly
+  shows 88×47 = 4136` [D1 escalated]); independent screenshot
+  `/tmp/opencode/e2e/indep-voice-calc.png` shows `88×47 = 4136` — **MATCH**.
+- Open items remain: delete/clean test Gmail drafts (two test drafts were
+  left unsent), more Wave 2 parity items, and expanded task coverage.
