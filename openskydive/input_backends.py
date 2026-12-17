@@ -464,6 +464,31 @@ _LIBREOFFICE_MODES = {
 }
 
 
+_EVINCE_NAMES = frozenset({
+    "evince", "document viewer", "document viewer (evince)",
+    "pdf viewer", "org.gnome.evince", "org.gnome.evince.desktop",
+})
+
+
+def _launch_evince(raw: str, on_phase=None) -> bool:
+    """Launch Evince directly (no .desktop file is installed on this host)."""
+    key = " ".join(str(raw or "").strip().lower().split())
+    if key not in _EVINCE_NAMES:
+        return False
+    exe = shutil.which("evince")
+    if not exe:
+        return False
+    _log_action_event(
+        "open_app", {"app": raw, "route": "evince_binary", "binary": exe})
+    _spawn_detached([exe])
+    if on_phase is not None:
+        on_phase("after")
+    _log_action_event(
+        "open_app_launched",
+        {"app": raw, "route": "evince_binary", "status": "ok"})
+    return True
+
+
 def _launch_libreoffice_norestore(raw: str, on_phase=None) -> bool:
     """Launch LibreOffice with --norestore so stale recovery dialogs from
     prior crashes do not block new documents (and recovery data is untouched).
@@ -514,6 +539,8 @@ def _launch_app(app, on_phase=None) -> str:
     if on_phase is not None:
         on_phase("before")
     try:
+        if _launch_evince(raw, on_phase):
+            return "app"
         if _launch_libreoffice_norestore(raw, on_phase):
             return "app"
     except BackendUnavailable as exc:
