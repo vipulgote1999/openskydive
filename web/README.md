@@ -1,8 +1,8 @@
 # OpenSkydive Web UI — Nocturne Flight Deck
 
 The React 19 + TypeScript + Vite frontend for OpenSkydive's `--gui` control
-surface. It replaces the legacy Tk panel as the default GUI; the Tk panel
-remains available with `--gui-backend tk`.
+surface. It is the only control UI for `--gui`; the legacy Tk panel and the
+xed side panel have been removed.
 
 ## Runtime model
 
@@ -251,4 +251,4 @@ glyphs are hand-authored inline SVG in `icons.tsx`.
   shortcuts toggle capture, and no microphone UI/device picker is exposed in
   the browser.
 - The web UI requires built static assets and a Chrome/Chromium-family browser
-  (plus `DISPLAY`/`WAYLAND_DISPLAY`). Use `--gui-backend tk` where unavailable.
+  (plus `DISPLAY`/`WAYLAND_DISPLAY`).
