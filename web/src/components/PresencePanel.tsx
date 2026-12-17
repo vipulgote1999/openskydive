@@ -213,7 +213,7 @@ export function PresencePanel({
                   className="voice__backend"
                   title={`${state.speechInput}${state.speechOutput ? ` · ${state.speechOutput}` : ""}`}
                 >
-                  STT: {state.speechInputAvailable ? `${sttShort(state)} · ${state.speechInput}` : state.speechInput}
+                  STT: {state.speechInputAvailable ? sttShort(state) : state.speechInput}
                   {state.sttRecorder ? ` · mic ${state.sttRecorder}` : ""}
                 </span>
                 <span className={`voice__sttState voice__sttState--${state.sttState || "idle"}`}>
