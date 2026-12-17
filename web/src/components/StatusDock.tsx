@@ -16,8 +16,8 @@ export function StatusDock({ state, turns, onStop }: Props) {
         <span className="statusDock__dot" aria-hidden="true" />
         <span
           className="statusDock__label"
-          role={phase.phase === "error" ? "alert" : "status"}
-          aria-live={phase.phase === "error" ? "assertive" : "polite"}
+          role={phase.phase === "error" ? "alert" : undefined}
+          aria-live={phase.phase === "error" ? "assertive" : undefined}
         >
           {phase.label}
         </span>
