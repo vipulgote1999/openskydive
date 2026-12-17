@@ -872,9 +872,9 @@ class OllayaVerifier:
         if threshold is None:
             try:
                 threshold = float(os.environ.get(
-                    "OPENSKYDIVE_OLLAYA_VERIFIER_THRESHOLD", "0.70"))
+                    "OPENSKYDIVE_OLLAYA_VERIFIER_THRESHOLD", "0.65"))
             except Exception:
-                threshold = 0.70
+                threshold = 0.65
         self.threshold = float(threshold)
         self.max_image_width = int(max_image_width or 0)
         self._transport = transport

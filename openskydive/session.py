@@ -1884,6 +1884,7 @@ class AgentSession:
                         f"frame seq={current.seq} source={current.source}")
             steps = 0
             last_desc: str | None = None
+            last_executed_kind: str | None = None
             repeat_count = 0
             pending: deque = deque()  # unexecuted chunk actions
             loop_instruction = instruction  # planner-facing (steer/feedback)
@@ -2049,8 +2050,11 @@ class AgentSession:
                                 # Apply steering instead of verifying a
                                 # completion claim the user just overrode.
                                 continue
+                            _settle = (3.5 if last_executed_kind in (
+                                "open_url", "open_app", "activate_window")
+                                else 0.35)
                             current = self._fresh_verification_frame(
-                                buffer, current)
+                                buffer, current, settle_s=_settle)
                             outcome = self._evaluate_completion_verification(
                                 result, original_instruction, current,
                                 summary, verify_attempt)
@@ -2218,6 +2222,7 @@ class AgentSession:
                             self.history.append(action.describe())
                             seen.append(action.describe())
                             executed_now = True
+                            last_executed_kind = action.kind
                             # Repeat backstop: identical consecutive executions
                             # (a looping live model) stop deterministically
                             # instead of burning steps until max_steps/deadline.
@@ -2301,7 +2306,10 @@ class AgentSession:
                         # Apply steering instead of verifying a completion
                         # claim the user just overrode.
                         continue
-                    current = self._fresh_verification_frame(buffer, current)
+                    _settle = (3.5 if action.kind in (
+                        "open_url", "open_app", "activate_window") else 0.35)
+                    current = self._fresh_verification_frame(
+                        buffer, current, settle_s=_settle)
                     outcome = self._evaluate_completion_verification(
                         result, original_instruction, current, summary,
                         verify_attempt)
