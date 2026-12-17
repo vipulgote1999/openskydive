@@ -1497,11 +1497,33 @@ class MockProvider:
         return acts
 
 
+_NOISY_INSTRUCTION_GUIDANCE = (
+    "Interpret the user's instruction by intent, not as flawless text: voice "
+    "transcripts and typing may contain speech-to-text mistakes, split or "
+    "joined words, missing punctuation, or filler noise. Silently correct "
+    "obvious errors in target identifiers before acting — for example "
+    "spoken contacts such as 'name at gmail dot com' or 'name at the rate "
+    "gmail dot com', and a noisy joined prefix like 'rategmail.com' in an "
+    "obvious Gmail context, mean name@gmail.com; obvious provider/domain/"
+    "file/URL/app typos should be repaired from context instead of copied "
+    "literally. "
+    "Never invent a nonsense recipient or domain from filler words. Preserve "
+    "the user's requested message/body/label wording unless it is clearly the "
+    "same kind of transcription mistake. Only perform fields actually "
+    "requested: do not invent extra required fields such as an email Subject "
+    "when the user only said 'saying <message>'; leave unspecified optional "
+    "fields blank. After typing, inspect the next screenshot to confirm the "
+    "value actually landed in the intended field; if a field is empty, "
+    "misplaced, or wrong, correct it instead of assuming success or stopping. "
+)
+
+
 _SYSTEM = (
     "You are the planner of a desktop computer-use agent. Reply with ONLY "
     "JSON: {\"actions\":[{\"kind\":..., ...args}]}. Allowed kinds: move, "
     "click, double_click, right_click, drag, scroll, type, key, wait, "
     "open_app, open_url, activate_window, annotate, overlay_text, speak. "
+    + _NOISY_INSTRUCTION_GUIDANCE +
     "For native apps (Files/Nemo, Text Editor/xed, Calculator, Settings, "
     "Terminal), use open_app with the plain app name (e.g. open_app "
     "{\"app\": \"Files\"} or \"nemo\", \"Text Editor\", "
@@ -1629,6 +1651,7 @@ _PLAN_SYSTEM = (
     "kinds: move, click, double_click, right_click, drag, scroll, "
     "type, key, wait, open_app, open_url, activate_window, annotate, "
     "overlay_text, speak. "
+    + _NOISY_INSTRUCTION_GUIDANCE +
     "Arg schemas: move/click/double_click/right_click {x,y} (plus "
     "optional target description); drag {x1,y1,x,y}; "
     "scroll {direction:up|down, amount}; type {text}; key {keys:[...]}; "
@@ -1650,10 +1673,17 @@ _PLAN_SYSTEM = (
     "(e.g. Compose button, Subject field, empty message body above "
     "signature, first video result) — a grounding model localizes it live; "
     "never omit args.target and never rely only on guessed coordinates for "
-    "dialogs that are not open yet. For form/email tasks: click Compose "
-    "(target Compose button), wait 1, click Subject (target Subject field), "
-    "type subject, click the empty body above any signature (target empty "
-    "message body above signature), type body, wait 1. Keep the plan minimal "
+    "dialogs that are not open yet. For form/email tasks: open/focus the form "
+    "if needed (click Compose with target Compose button only when no compose "
+    "window is visible), fill only fields actually requested. If a recipient "
+    "is specified, enter the corrected recipient in To and confirm it becomes "
+    "a recipient chip; if a subject is specified, fill Subject (target Subject "
+    "field); click the empty body above any signature (target empty message body "
+    "above signature) and type the requested body; wait 1. Do not invent a "
+    "Subject requirement when the user only asked to draft a recipient and "
+    "message. Verify in the next frame that each requested field contains the "
+    "intended value; correct empty or misplaced fields instead of stopping. "
+    "Keep the plan minimal "
     "and deliberate, but continue working until the user's requested "
     "result is actually achieved on screen (for example, a video is "
     "playing or the requested content is visible): never stop after "
