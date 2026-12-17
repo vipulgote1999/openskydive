@@ -118,6 +118,87 @@ class TestCli(unittest.TestCase):
         self.assertIn("[voice] click at 42,77", out)
         self.assertIn("executed click", out)
 
+    def test_voice_stop_utterance_skips_planner_and_ignores_when_idle(self):
+        import os
+        import sys
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            script = os.path.join(d, "stt.py")
+            with open(script, "w") as fh:
+                fh.write("print('Stop! Stop! Stop!')\n")
+            saved = os.environ.get("OPENSKYDIVE_STT_CMD")
+            os.environ["OPENSKYDIVE_STT_CMD"] = f"{sys.executable} {script}"
+            try:
+                code, out, err = run(["--voice", "--display-backend", "synthetic",
+                                      "--backend", "mock"])
+            finally:
+                if saved is None:
+                    os.environ.pop("OPENSKYDIVE_STT_CMD", None)
+                else:
+                    os.environ["OPENSKYDIVE_STT_CMD"] = saved
+        self.assertEqual(code, 0, err)
+        self.assertIn("stop utterance", out)
+        self.assertIn("ignored", out)
+        self.assertNotIn("[voice]", out)
+        self.assertNotIn("planned=", out)
+
+    def test_voice_stream_stop_stops_running_session_without_planner(self):
+        from types import SimpleNamespace
+        import openskydive.cli as cli
+
+        class FakeStream:
+            started = False
+            closed = False
+
+            def __init__(self):
+                self._partials = ["stop"]
+
+            def start(self):
+                self.started = True
+                return True
+
+            def next_partial(self, timeout=30):
+                return self._partials.pop(0) if self._partials else None
+
+            @property
+            def last_partial(self):
+                return "stop"
+
+            def close(self):
+                self.closed = True
+
+        class FakeSession:
+            state = "running"
+
+            def __init__(self):
+                self.config = SimpleNamespace(max_steps=1, decider=object())
+                self.stop_calls = 0
+                self.run_calls = 0
+                self.listening_level = None
+
+            def stop(self):
+                self.stop_calls += 1
+                self.state = "stopped"
+
+            def run_instruction(self, *args, **kwargs):
+                self.run_calls += 1
+                raise AssertionError("planner should not run for stop utterance")
+
+            def _set_listening(self, level):
+                self.listening_level = level
+
+        session = FakeSession()
+        stream = FakeStream()
+        out = io.StringIO()
+        with redirect_stdout(out):
+            partials, final = cli._run_voice_stream(
+                session, stream, global_esc=False)
+        self.assertEqual(partials, [])
+        self.assertIsNone(final)
+        self.assertEqual(session.stop_calls, 1)
+        self.assertEqual(session.run_calls, 0)
+        self.assertIn("stopped the running task", out.getvalue())
+
     def test_events_json_opt_in_writes_text_records_only(self):
         import json
         import os
