@@ -155,3 +155,28 @@ pointer-heavy tasks on the 6 GB GPU host used Dexter grounding + LLM verifier.
   recorded speech fixture (`198.wav`) and quiet real-mic capture were
   already verified (see above). Unmuting the audience/system sink or having
   the user speak a command is needed for a live spoken-mic command test.
+
+## Per-app notes + D1 verifier false-positive guard
+
+- **False positive found**: planner emitted only `open_app Calculator` for
+  "calculate nine times nine"; Calculator was blank, but D1 accepted with
+  `noul=0.67` while completed-state probability was only 0.30-0.35
+  (choice in_progress/low confidence). Fixed `OllayaVerifier` to also
+  require completed-state probability >= 0.40 (env override
+  `OPENSKYDIVE_OLLAYA_MIN_COMPLETED_PROB`); rejections escalate to the LLM
+  verifier, which rejects the blank screen (`verified=False, 0.98`).
+- **Per-app notes** (`app_notes.py`, `55d71e9`): Freefall port with
+  0600 atomic JSON store, lock, caps (10 apps × 5 notes × 200 chars),
+  corrupt-safe reads, `for_app`/`for_terms`/`prompt_block`, CLI
+  `--app-note APP=TEXT` / `--forget-app-notes APP`; session refreshes
+  active X11 window terms before planning and injects matching notes via
+  provider `app_notes_hint` without altering fast paths/recipes/safety.
+- **Real verification** (`real20c-app-notes.log`): note for Calculator
+  "Use keyboard input only: type the expression and press Return; never
+  click keypad buttons." Active app at start Calculator; planner request
+  contained the note (`requests_with_note=1`); planner planned
+  click display → Ctrl+A → type `8*8` → Return; D1 rejected (completed-state
+  prob 0.33 below floor), escalated LLM verified 0.97; independent
+  screenshot `/tmp/opencode/e2e/indep-notes-calc2.png` shows `8×8 = 64` —
+  **MATCH**.
+- Full suite: `Ran 1417 tests in 81.749s — OK (skipped=43)`.
