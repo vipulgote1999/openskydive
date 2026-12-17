@@ -159,10 +159,16 @@ class VoiceTranscriber:
             return
         sig = (str(requested), choice, backend, bool(fallback),
                self.model_name)
+        try:
+            state = _logging_utils.get_logging_state()
+        except Exception:
+            state = None
         with _BACKEND_LOG_LOCK:
-            if sig == _LAST_BACKEND_LOG:
+            if (_LAST_BACKEND_LOG is not None
+                    and _LAST_BACKEND_LOG[0] is state
+                    and _LAST_BACKEND_LOG[1] == sig):
                 return
-            _LAST_BACKEND_LOG = sig
+            _LAST_BACKEND_LOG = (state, sig)
         label = (f"faster-whisper {self.model_name}" if backend == "whisper"
                  else "Hex")
         _log_voice("backend_select", {
@@ -479,10 +485,16 @@ def voice_status(transcriber: "VoiceTranscriber | None" = None) -> dict:
                 status.get("recorder"), status.get("hex"),
                 status.get("whisper"),
             )
+            try:
+                state = _logging_utils.get_logging_state()
+            except Exception:
+                state = None
             should_log = False
             with _STATUS_LOG_LOCK:
-                if sig != _LAST_STATUS_LOG:
-                    _LAST_STATUS_LOG = sig
+                if (_LAST_STATUS_LOG is None
+                        or _LAST_STATUS_LOG[0] is not state
+                        or _LAST_STATUS_LOG[1] != sig):
+                    _LAST_STATUS_LOG = (state, sig)
                     should_log = True
             if should_log:
                 _log_voice("voice_status", {
