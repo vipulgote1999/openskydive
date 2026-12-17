@@ -1288,7 +1288,11 @@ def build_verifier(settings: dict[str, Any]):
     model_field = str(settings.get("verifier_model") or "").strip()
     key = resolve_api_key(settings, prefer_env=False)
     base = _effective_base(settings)
-    model = model_field or _effective_model(settings)
+    effective_model = _effective_model(settings)
+    # For openai-compatible verifiers verifier_model overrides the verifier
+    # model; for Ollaya it selects the local Ollaya vision model (d1:3b-vision
+    # default) while rejections escalate to the configured planner model.
+    model = model_field or effective_model
     try:
         if spec.lower() in ("heuristic", "local"):
             verifier = resolve_verifier(spec.lower())
@@ -1296,20 +1300,24 @@ def build_verifier(settings: dict[str, Any]):
             verifier = resolve_verifier(
                 spec, api_key=key, base_url=base,
                 model=model if spec.lower() == "openai-compatible" else None)
-        else:
-            verifier = resolve_verifier(spec)
-            if (spec.lower() == "ollaya"
-                    or spec.lower().startswith("ollaya:")) and key:
+        elif spec.lower() == "ollaya" or spec.lower().startswith("ollaya:"):
+            local_spec = spec
+            if spec.lower() == "ollaya" and model_field:
+                local_spec = f"ollaya:{model_field}"
+            verifier = resolve_verifier(local_spec)
+            if key:
                 # Local Ollaya d1 is the fast primary; an ambiguous/negative
                 # verdict escalates once to the configured LLM vision
-                # verifier (same OpenCode Go key/model) to avoid false
+                # verifier (same OpenCode Go key/planner model) to avoid false
                 # negatives on valid static screens.
                 try:
                     fallback = OpenAICompatibleVerifier(
-                        api_key=key, base_url=base, model=model)
+                        api_key=key, base_url=base, model=effective_model)
                     verifier = EscalatingVerifier(verifier, fallback)
                 except Exception:
                     pass
+        else:
+            verifier = resolve_verifier(spec)
     except Exception as exc:
         _log_settings("verifier_build_error", {
             "status": "error",
