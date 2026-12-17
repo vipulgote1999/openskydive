@@ -198,6 +198,7 @@ class SessionResult:
     frames_produced: int = 0
     frames_consumed: int = 0
     events: list[Event] = field(default_factory=list)
+    executed_actions: list[Action] = field(default_factory=list)
     verification: object | None = None
     verified: bool | None = None
     verification_reason: str = ""
@@ -352,6 +353,9 @@ class AgentSession:
         self.guidance_overlay = None
         self.recipe_store = None
         self.app_notes = None
+        self.routine_store = None
+        self.routine_save_name = None
+        self.saved_routines: list[str] = []
         self.speech_output = speech_output
         self.config = config or SessionConfig()
         if self.config.mode not in ("drive", "dry-run", "guide"):
@@ -940,8 +944,6 @@ class AgentSession:
                                executed_actions: list[Action]) -> None:
         """Learn only independently verified successes; penalize bad recipes."""
         store = getattr(self, "recipe_store", None)
-        if store is None:
-            return
         rid = getattr(self.provider, "last_recipe_id", None)
         replanned = bool(getattr(self.provider, "recipe_replanned", False))
         instant_used = any(e.kind == "instant" for e in result.events)
@@ -950,23 +952,36 @@ class AgentSession:
         ok = (result.verified is True and result.stopped_by is None
               and not result.steered and not result.denied
               and not result.blocked and not dry_run)
-        if rid:
-            if ok and not replanned:
+        if store is not None:
+            if rid:
+                if ok and not replanned:
+                    try:
+                        store.record_success(rid)
+                    except Exception:
+                        pass
+                elif result.stopped_by not in ("stop", "takeover", "deadline",
+                                              "no-frame"):
+                    try:
+                        store.record_failure(rid)
+                    except Exception:
+                        pass
+                if replanned:
+                    rid = None
+            if ok and not rid and executed_actions and not instant_used:
                 try:
-                    store.record_success(rid)
+                    store.learn(instruction, executed_actions, verified=True)
                 except Exception:
                     pass
-            elif result.stopped_by not in ("stop", "takeover", "deadline",
-                                          "no-frame"):
-                try:
-                    store.record_failure(rid)
-                except Exception:
-                    pass
-            if replanned:
-                return
-        if ok and not rid and executed_actions and not instant_used:
+        rstore = getattr(self, "routine_store", None)
+        rname = getattr(self, "routine_save_name", None)
+        if (rname and not (store is not None and rid and replanned)
+                and rstore is not None and ok and executed_actions):
             try:
-                store.learn(instruction, executed_actions, verified=True)
+                rstore.save(rname, executed_actions, request=instruction,
+                            verified=True)
+                self.saved_routines.append(str(rname))
+                self._event(result, "routine",
+                            f"saved routine {rname} ({len(executed_actions)} steps)")
             except Exception:
                 pass
 
@@ -1151,6 +1166,17 @@ class AgentSession:
             return "stopped"
 
         overridden = False
+        if verified:
+            try:
+                from .verify import creation_provenance_error
+                creation_err = creation_provenance_error(
+                    original_instruction, list(self.history))
+            except Exception:
+                creation_err = None
+            if creation_err:
+                verified = False
+                overridden = True
+                reason = creation_err
         if verified and self.config.mode == "dry-run":
             # Dry-run sends no desktop input, so it can never prove task
             # completion even if a verifier says otherwise.
@@ -2051,6 +2077,7 @@ class AgentSession:
             repeat_count = 0
             pending: deque = deque()  # unexecuted chunk actions
             recipe_event_sent = False
+            routine_event_sent = False
             loop_instruction = instruction  # planner-facing (steer/feedback)
             instant_eligible = True
             verify_attempt = 1
@@ -2256,6 +2283,10 @@ class AgentSession:
                     recipe_event_sent = True
                     self._event(result, "recipe",
                                 f"reused learned recipe {action_source.split(':', 1)[1]}")
+                if action_source.startswith("routine:") and not routine_event_sent:
+                    routine_event_sent = True
+                    self._event(result, "routine",
+                                f"replayed routine {action_source.split(':', 1)[1]}")
                 if self._stop.is_set():
                     result.stopped_by = "stop"
                     self._event(result, "stopped", "stop requested")
@@ -2393,6 +2424,7 @@ class AgentSession:
                             self._mark_dry_run_preview(result, action)
                             if not dry_run_preview:
                                 executed_actions.append(action)
+                                result.executed_actions.append(action)
                             result.executed.append(action.describe())
                             self.history.append(action.describe())
                             seen.append(action.describe())

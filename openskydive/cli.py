@@ -484,6 +484,44 @@ def _resolve_private_binding(query: str):
     return resolve_target(query, _x11_private_candidates())
 
 
+def _resolve_routines(args, session, notices) -> None:
+    """Attach routine replay/save support (--routine-run/--routine-save)."""
+    run_name = getattr(args, "routine_run", None)
+    save_name = getattr(args, "routine_save", None)
+    if not run_name and not save_name:
+        return
+    if ("unittest" in sys.modules
+            and not os.environ.get("OPENSKYDIVE_ROUTINES_FILE")):
+        return
+    from .routines import (
+        RoutineError, RoutineReplayProvider, Routines, default_routines_path,
+    )
+    store = Routines(default_routines_path())
+    if run_name:
+        entry = store.get(run_name)
+        if entry is None:
+            raise ValueError(f"--routine-run {run_name!r}: routine not found")
+        try:
+            actions = store.replay_actions(run_name)
+        except RoutineError as exc:
+            raise ValueError(str(exc)) from None
+        session.provider = RoutineReplayProvider(
+            session.provider, entry["name"], actions)
+        session.routine_store = store
+        store.record_use(run_name)
+        request = entry.get("request") or f"run routine {entry['name']}"
+        args.instruction = request
+        notices.append(
+            f"routine replay: {entry['name']} ({len(actions)} steps)")
+    if save_name:
+        session.routine_store = store
+        session.routine_save_name = save_name
+        notices.append(f"routine save: verified result will be saved as {save_name}")
+    if not run_name:
+        # Store still needed for --routine-save.
+        session.routine_store = store
+
+
 def _resolve_app_notes(args, session, notices) -> None:
     """Attach per-app notes store; apply --app-note/--forget-app-notes flags."""
     from .app_notes import AppNotes, AppNotesError, default_notes_path
@@ -711,6 +749,7 @@ def build_session(args):
     _resolve_guidance_for_session(args, session, notices)
     _resolve_recipe_store(args, session, notices)
     _resolve_app_notes(args, session, notices)
+    _resolve_routines(args, session, notices)
     return session, speech_input, notices
 
 
@@ -1355,6 +1394,12 @@ def main(argv=None) -> int:
     p.add_argument("--forget-app-notes", action="append", default=None,
                    metavar="APP",
                    help="remove all per-app notes for APP")
+    p.add_argument("--routine-save", metavar="NAME", default=None,
+                   help="after this instruction is independently verified, "
+                        "save its coordinate-free actions as routine NAME")
+    p.add_argument("--routine-run", metavar="NAME", default=None,
+                   help="replay saved routine NAME through the normal safety "
+                        "guard/executor/verifier using its saved request")
     p.add_argument("--recipes", action=argparse.BooleanOptionalAction,
                    default=None,
                    help="learn and reuse verified-success task recipes "
