@@ -129,3 +129,29 @@ pointer-heavy tasks on the 6 GB GPU host used Dexter grounding + LLM verifier.
   verified D1 **0.82 in 6 s**; independent screenshot
   `/tmp/opencode/e2e/indep-private-calc3.png` shows `7×8 = 56` — **MATCH**.
 - Full suite after changes: `Ran 1386 tests — OK (skipped=43)`.
+
+## Wave 2 safety/stream ports (2026-12-17)
+
+- **Typed-line accumulator** (`safety.py`): typed text is accumulated after
+  allowed/confirmed `type` actions; Return (or a typed line break) re-checks
+  the whole line against deny/heuristic rules, catching split commands like
+  `type "r"` + `type "m -rf /tmp/x"` + Return. Lone Backspace/Delete trims
+  the accumulator; 4000-char cap flags overflow for review; blocked/denied
+  actions do not extend it. 4 tests added in `tests/test_safety.py`.
+- **StreamGuard** (`stream_guard.py`): positioned text deltas (`Delta(text,
+  offset, attempt)`) reassembled in order, deduped, gap-buffered (256 cap),
+  overlapping chunks merged, restarts checked against already-run text and
+  divergence flagged; plain strings pass through. 9 tests in
+  `tests/test_stream_guard.py`.
+- **Context compaction** (`compaction.py` + session hook): token estimate,
+  threshold × context_window trigger, older turns replaced by redacted
+  summary (goal, steps done, last error), newest turns/system preserved,
+  optional summarizer with deterministic fallback; SessionConfig fields
+  `context_window`, `compaction_threshold`, `compaction_keep_turns`;
+  session logs `compaction` event. 8 tests in `tests/test_compaction.py`.
+- Full suite: `Ran 1407 tests in 81.898s — OK (skipped=43)`.
+- Live physical spoken-microphone test remains blocked: default audio sink
+  is muted and no human speaker is present during automated runs; real
+  recorded speech fixture (`198.wav`) and quiet real-mic capture were
+  already verified (see above). Unmuting the audience/system sink or having
+  the user speak a command is needed for a live spoken-mic command test.
