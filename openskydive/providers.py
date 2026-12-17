@@ -450,6 +450,29 @@ def _mock_search_url(query: str, youtube: bool) -> str:
         return ("https://www.youtube.com/results?search_query=" + encoded)
     return "https://www.google.com/search?q=" + encoded
 
+def _fast_browser_actions(text: str) -> list[Action] | None:
+    """Deterministic direct-URL fast path for obvious web search/play tasks.
+
+    Avoids slow brittle homepage navigation for common YouTube/search intents.
+    Returns a single open_url action, or None when no safe URL is obvious.
+    """
+    direct = _extract_mock_browser_url(text)
+    if direct:
+        return [Action("open_url", {"url": direct}, "fast-path")]
+    lower = (text or "").lower()
+    query, is_youtube = _extract_mock_browser_query(text)
+    if query and (is_youtube or "youtube" in lower):
+        return [Action("open_url", {"url": _mock_search_url(query, True)}, "fast-path")]
+    # common "search X on youtube" / "play X on youtube" without explicit site
+    if "youtube" in lower:
+        m = re.search(r"\b(?:search|find|look\s+up|play|watch)\b(?:\s+for)?\s+(.+?)(?:\s+on\s+youtube\b|$)", lower, re.I)
+        if m:
+            q = _clean_mock_query(m.group(1), "play" if "play" in lower or "watch" in lower else "search")
+            if q:
+                return [Action("open_url", {"url": _mock_search_url(q, True)}, "fast-path")]
+    return None
+
+
 
 def _detect_mock_site(low: str) -> str | None:
     if re.search(r"\byoutube\b|\byoutu\.be\b", low):
@@ -1312,6 +1335,12 @@ class OpenAICompatibleProvider:
         return {"type": "text", "text": hint}
 
     def plan(self, instruction: str, frame: Frame, history: list[str]) -> list[Action]:
+        # Fast path for obvious web search/play intents: open the target URL
+        # directly instead of brittle homepage/manual-navigation plans.
+        if not history:
+            fast = _fast_browser_actions(instruction)
+            if fast:
+                return _scale_actions(fast, 1.0)
         image, factor = self._image_b64(frame)
         content: list[dict] = [{"type": "text", "text": instruction}]
         mode_part = self._mode_part()
