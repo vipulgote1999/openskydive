@@ -398,6 +398,93 @@ class TestOpenAICompatibleVerifier(unittest.TestCase):
         with self.assertRaises(VerificationError):
             verifier.verify("x")
 
+    def test_http_request_includes_browser_ua_and_opencode_session_header(self):
+        captured = {}
+
+        response_body = json.dumps(self.api_response(
+            json.dumps({"verified": True, "reason": "ok",
+                        "confidence": 0.9}))).encode()
+
+        class FakeResponse:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+            def read(self):
+                return response_body
+
+        def fake_urlopen(req, timeout=None):
+            captured["req"] = req
+            return FakeResponse()
+
+        verifier = OpenAICompatibleVerifier(
+            "test-key-1234567890", base_url="https://opencode.ai/zen/go/v1",
+            model="m1")
+        with mock.patch("openskydive.verify.urllib.request.urlopen",
+                        side_effect=fake_urlopen):
+            r = verifier.verify("x")
+        self.assertTrue(r.verified)
+        req = captured["req"]
+        headers = {k.lower(): v for k, v in req.header_items()}
+        self.assertIn("Mozilla/5.0", headers.get("user-agent", ""))
+        self.assertTrue(headers.get("x-opencode-session"))
+        self.assertTrue(headers.get("authorization", "").startswith("Bearer "))
+        self.assertEqual(req.full_url,
+                         "https://opencode.ai/zen/go/v1/chat/completions")
+
+    def test_http_403_reports_status_and_redacted_body(self):
+        body_secret = "sk-http-body-secret-1234567890"
+
+        def raise_403(req, timeout=None):
+            raise urllib.error.HTTPError(
+                req.full_url, 403, "Forbidden", hdrs={},
+                fp=io.BytesIO(('{"error":"blocked by gateway","token":"'
+                               + body_secret + '"}').encode()))
+
+        verifier = OpenAICompatibleVerifier("test-key-1234567890")
+        with mock.patch("openskydive.verify.urllib.request.urlopen",
+                        side_effect=raise_403):
+            with self.assertRaises(VerificationError) as ctx:
+                verifier.verify("x")
+        message = str(ctx.exception)
+        self.assertIn("HTTP 403", message)
+        self.assertIn("blocked by gateway", message)
+        self.assertNotIn(body_secret, message)
+        self.assertNotIn("test-key-1234567890", message)
+        self.assertIn("[redacted]", message)
+
+    def test_large_frame_payload_uses_bounded_jpeg(self):
+        try:
+            import PIL  # noqa: F401
+        except Exception:
+            self.skipTest("Pillow not installed")
+        captured = {}
+
+        def transport(payload):
+            captured["payload"] = payload
+            return self.api_response(
+                json.dumps({"verified": False, "reason": "no", "confidence": 0.1}))
+
+        verifier = OpenAICompatibleVerifier(
+            "test-key-1234567890", transport=transport,
+            max_image_width=960)
+        w, h = 1920, 1080
+        pixels = os.urandom(w * h * 3)
+        frame = type("F", (), {"seq": 1, "timestamp": 0.0, "width": w,
+                               "height": h, "source": "synthetic",
+                               "pixels": bytes(pixels), "encoded": None})()
+        verifier.verify("x", frame=frame)
+        payload = captured["payload"]
+        user = payload["messages"][1]
+        image_url = user["content"][1]["image_url"]["url"]
+        self.assertTrue(image_url.startswith("data:image/jpeg;base64,"))
+        raw = base64.b64decode(image_url.split(",", 1)[1])
+        self.assertTrue(raw.startswith(b"\xff\xd8"))
+        self.assertLessEqual(len(image_url.split(",", 1)[1]), 220_000)
+        self.assertLess(len(json.dumps(payload)), 500_000)
+
     def test_missing_api_key_without_transport(self):
         verifier = OpenAICompatibleVerifier("")
         with self.assertRaises(VerificationError) as ctx:

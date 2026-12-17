@@ -23,12 +23,15 @@ Only the standard library is required (Pillow is never imported here).
 from __future__ import annotations
 
 import base64
+import io
 import json
 import math
 import os
 import re
 import time
+import urllib.error
 import urllib.request
+import uuid
 from dataclasses import dataclass
 from typing import Any, Callable, Protocol
 
@@ -46,7 +49,10 @@ def _logging_active() -> bool:
 
 def _remember_secret(value) -> None:
     try:
-        if isinstance(value, str) and len(value) >= 8:
+        # Only register realistically long keys globally: short placeholder
+        # values like "explicit"/"test-key" used by tests would otherwise
+        # redact ordinary log words everywhere (e.g. "explicit stop").
+        if isinstance(value, str) and len(value) >= 16:
             _logging_utils.remember_secret(value)
     except Exception:
         pass
@@ -457,6 +463,59 @@ def parse_verifier_reply(reply: Any) -> VerificationResult:
     )
 
 
+_VERIFIER_USER_AGENT = (
+    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/126.0 Safari/537.36"
+)
+_VERIFIER_IMAGE_BUDGET = 220_000  # base64 bytes of image payload
+
+
+def _jpeg_data_url(frame: Any, max_width: int,
+                   max_bytes: int) -> str | None:
+    """Encode a frame as a size-bounded JPEG data URL (Pillow optional)."""
+    try:
+        from PIL import Image
+    except Exception:
+        return None
+    try:
+        pixels = getattr(frame, "pixels", None)
+        width = int(getattr(frame, "width", 0) or 0)
+        height = int(getattr(frame, "height", 0) or 0)
+        if pixels and width > 0 and height > 0:
+            raw_px = bytes(pixels)
+            if len(raw_px) < width * height * 3:
+                return None
+            img = Image.frombytes("RGB", (width, height), raw_px[:width * height * 3])
+        else:
+            encoded = getattr(frame, "encoded", None)
+            if not encoded:
+                return None
+            img = Image.open(io.BytesIO(bytes(encoded))).convert("RGB")
+        if max_width and img.width > max_width:
+            ratio = max_width / float(img.width)
+            img = img.resize((max_width, max(1, int(round(img.height * ratio)))),
+                             Image.LANCZOS)
+        quality = 82
+        for _ in range(8):
+            buf = io.BytesIO()
+            img.save(buf, "JPEG", quality=quality, optimize=True)
+            data = buf.getvalue()
+            b64_len = (len(data) + 2) // 3 * 4
+            if b64_len <= max_bytes:
+                return "data:image/jpeg;base64," + base64.b64encode(data).decode("ascii")
+            if quality > 45:
+                quality -= 12
+            elif img.width > 360:
+                img = img.resize((max(320, int(img.width * 0.75)),
+                                  max(1, int(img.height * 0.75))),
+                                 Image.LANCZOS)
+            else:
+                break
+    except Exception:
+        return None
+    return None
+
+
 class OpenAICompatibleVerifier:
     """Strict JSON task-completion verifier over an OpenAI-compatible API."""
 
@@ -477,6 +536,9 @@ class OpenAICompatibleVerifier:
         self.timeout = timeout
         self._transport = transport
         self.max_image_width = int(max_image_width) if max_image_width else 0
+        self.image_max_bytes = _VERIFIER_IMAGE_BUDGET
+        self._session_id = uuid.uuid4().hex
+        self._last_image_info: dict[str, Any] = {}
         _remember_secret(self.api_key)
 
     @property
@@ -484,6 +546,7 @@ class OpenAICompatibleVerifier:
         return f"openai-compatible:{self.model}"
 
     def _image_data_url(self, frame: Any) -> str | None:
+        self._last_image_info = {}
         if frame is None:
             return None
         has_image = bool(
@@ -491,6 +554,7 @@ class OpenAICompatibleVerifier:
         )
         if not has_image:
             return None
+        png = None
         try:
             # Reuse the provider's stdlib downscaler; fall back to the full
             # PNG if the provider module or frame attributes are unusual.
@@ -502,7 +566,44 @@ class OpenAICompatibleVerifier:
                 png = frame_png(frame)
             except Exception:
                 return None
-        return "data:image/png;base64," + base64.b64encode(png).decode("ascii")
+        png_b64_len = (len(png) + 2) // 3 * 4
+        if png_b64_len <= self.image_max_bytes:
+            self._last_image_info = {"mime": "image/png", "bytes": len(png),
+                                     "base64_bytes": png_b64_len,
+                                     "max_bytes": self.image_max_bytes}
+            return "data:image/png;base64," + base64.b64encode(png).decode("ascii")
+        # Large screenshot: JPEG + byte budget keeps verifier bodies small
+        # (large PNG data URLs were causing gateway 403/413 responses).
+        jpeg = _jpeg_data_url(frame, self.max_image_width or 960,
+                              self.image_max_bytes)
+        if jpeg is not None:
+            self._last_image_info = {
+                "mime": "image/jpeg",
+                "base64_bytes": len(jpeg.split(",", 1)[-1]),
+                "max_bytes": self.image_max_bytes,
+            }
+            return jpeg
+        # Stdlib fallback: shrink the PNG harder, or omit the image rather than
+        # sending a multi-megabyte payload.
+        try:
+            from .providers import _downscaled_png
+
+            for width in (640, 480, 320):
+                png, _factor = _downscaled_png(frame, width)
+                size = (len(png) + 2) // 3 * 4
+                if size <= self.image_max_bytes:
+                    self._last_image_info = {
+                        "mime": "image/png", "bytes": len(png),
+                        "base64_bytes": size,
+                        "max_bytes": self.image_max_bytes}
+                    return ("data:image/png;base64,"
+                            + base64.b64encode(png).decode("ascii"))
+        except Exception:
+            pass
+        self._last_image_info = {
+            "mime": None, "base64_bytes": png_b64_len,
+            "max_bytes": self.image_max_bytes, "omitted": True}
+        return None
 
     def _build_payload(
         self,
@@ -589,7 +690,7 @@ class OpenAICompatibleVerifier:
                 {"type": "image_url", "image_url": {"url": image_url}},
             ]
 
-        return {
+        payload = {
             "model": self.model,
             "messages": [
                 {"role": "system", "content": _SYSTEM_PROMPT},
@@ -598,6 +699,13 @@ class OpenAICompatibleVerifier:
             "response_format": {"type": "json_object"},
             "temperature": 0,
         }
+        try:
+            from .providers import _is_opencode_base_url
+            if _is_opencode_base_url(self.base_url):
+                payload["reasoning_effort"] = "none"
+        except Exception:
+            pass
+        return payload
 
     def _post(self, payload: dict[str, Any]) -> str:
         url = self.base_url.rstrip("/") + "/chat/completions"
@@ -607,11 +715,34 @@ class OpenAICompatibleVerifier:
             headers={
                 "Authorization": f"Bearer {self.api_key}",
                 "Content-Type": "application/json",
+                "Accept": "application/json",
+                "User-Agent": _VERIFIER_USER_AGENT,
+                # OpenCode Go/Zen expects a client session header (same as
+                # the planner provider) — omit it and requests can be rejected.
+                "x-opencode-session": self._session_id,
             },
             method="POST",
         )
-        with urllib.request.urlopen(request, timeout=self.timeout) as response:
-            return response.read().decode("utf-8")
+        try:
+            with urllib.request.urlopen(request, timeout=self.timeout) as response:
+                return response.read().decode("utf-8")
+        except urllib.error.HTTPError as exc:
+            body = ""
+            try:
+                raw = exc.read(4096)
+                if isinstance(raw, (bytes, bytearray)):
+                    raw = bytes(raw).decode("utf-8", "replace")
+                body = redact(str(raw), extra=(self.api_key,))[:300]
+            except Exception:
+                body = ""
+            detail = f": {body}" if body else ""
+            raise VerificationError(
+                f"verifier HTTP {exc.code}{detail}") from exc
+        except urllib.error.URLError as exc:
+            reason = redact(str(getattr(exc, "reason", exc)),
+                            extra=(self.api_key,))
+            raise VerificationError(
+                f"verifier request failed: URLError: {reason}") from exc
 
     def verify(
         self,
