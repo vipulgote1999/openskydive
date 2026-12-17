@@ -123,6 +123,26 @@ class TestInputBackends(unittest.TestCase):
             with self.assertRaises(ib.BackendUnavailable):
                 ib._run(["gtk-launch", "libreoffice-calc"], timeout=30)
 
+    def test_impress_launch_dismisses_template_dialog_window(self):
+        from unittest.mock import patch
+        import openskydive.input_backends as ib
+        b = object.__new__(ib.X11InputBackend)
+        seq = [
+            [{"id": "main", "title": "Untitled 1 \u2014 LibreOffice Impress"}],
+            [{"id": "dlg", "title": "Select a Template"}],
+            [{"id": "dlg", "title": "Select a Template"}],
+            [],
+        ]
+        b.list_windows = lambda: seq.pop(0) if seq else []
+        runs = []
+        with patch.object(
+                ib, "_run",
+                side_effect=lambda argv, **kw: runs.append(list(argv))), \
+                patch.object(ib.time, "sleep", lambda s: None):
+            self.assertTrue(b._dismiss_impress_template_dialog(timeout=1))
+        self.assertIn(["xdotool", "windowclose", "dlg"], runs)
+        self.assertFalse(any("key" in r for r in runs))
+
     def test_focus_new_window_activates_newest(self):
         # After gtk-launch the new window may stay behind others;
         # open_app polls visible windows and activates the newest.
