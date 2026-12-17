@@ -24,6 +24,9 @@ export interface Turn {
   stoppedBy: string | null;
   error?: string;
   demo?: boolean;
+  verified?: boolean | null;
+  verificationReason?: string | null;
+  verificationError?: boolean;
 }
 
 export interface SessionState {
