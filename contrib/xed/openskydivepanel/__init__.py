@@ -8,7 +8,8 @@ reads the XID line on a reader thread, and reparents the Tk window into
 the socket with socket.add_id(xid) from the GTK main thread.
 
 The Tk child must run under a Python with tkinter (system python3 here
-has none): /tmp/opencode/osd-dexter-client/bin/python (3.13) with
+has none): the OpenSkydive venv interpreter first (verified to import
+Tk 9.0), then /tmp/opencode/osd-dexter-client/bin/python, with
 TCL_LIBRARY/TK_LIBRARY pointed at the uv Tcl/Tk 9.0 install. Override
 with $OPENSKYDIVE_TK_PYTHON / $OPENSKYDIVE_XED_PANEL_SCRIPT /
 $OPENSKYDIVE_PANEL_INSTRUCTION if needed.
@@ -36,6 +37,7 @@ _LABEL_FAILED = "OpenSkydive panel: failed to start (see xed-panel-tk.log)"
 def _find_tk_python() -> str:
     candidates = [
         os.environ.get("OPENSKYDIVE_TK_PYTHON"),
+        os.path.expanduser("~/.local/share/openskydive/venv/bin/python"),
         "/tmp/opencode/osd-dexter-client/bin/python",
         sys.executable,
     ]
