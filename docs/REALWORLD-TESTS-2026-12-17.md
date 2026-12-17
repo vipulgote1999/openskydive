@@ -229,3 +229,41 @@ pointer-heavy tasks on the 6 GB GPU host used Dexter grounding + LLM verifier.
   0.97); independent screenshot `/tmp/opencode/e2e/indep-routine-calc.png`
   shows `9×9 = 81` — MATCH.
 - Full suite: `Ran 1432 tests — OK (skipped=43)`.
+
+## Web Flight Deck responsive/UI polish + real xed save test
+
+- **Audit harness** (`/tmp/opencode/ui-qa/`): real built bundle
+  (`openskydive/webui/static`, built with `cd web && npm run build`) served
+  by a mock API/SSE server and inspected in Chrome 158 via CDP at
+  1280x880, 1008x661, 920x900 and 390x844 across idle, mock offline,
+  running+approval and Settings (open/scrolled) states. Assertions all
+  passed: no horizontal overflow, desktop topbar 58px single row (no
+  Settings/Live wrap), desktop presence has zero internal scroll and
+  safety/privacy visible, composer visible at 390x844 (sticky footer),
+  status detail clamped to two readable lines, voice meta wraps/not
+  ellipsized, enabled control/text contrast >=4.5 (e.g. active voice /
+  Allow once / send 5.87-16.9; mobile min 5.33), coarse touch targets
+  >=44px, approval card + Allow visible, settings panel fits viewport,
+  model pills 28px desktop/44px touch with ellipsis + scroll padding, idle
+  infinite animations 0.
+- **Screenshots**: `/tmp/opencode/ui-qa/{idle-1280x880,idle-1008x661,idle-920x900,idle-390x844,mock-1280x880,mock-390x844,running-1280x880,running-1008x661,running-390x844}.png` plus `*-settings*.png`.
+- **Changes**: `206e3b6` styles (topbar grid/chip ellipsis, compact
+  presence/short-height, sticky composer + fixed approval, 44px touch
+  targets, contrast/focus rings, truncation fixes, typography/empty-state
+  polish, static wash/quiet idle orb); `5c115e9` remove backdrop blobs;
+  `773fb1a` shorten voice meta; `aaf93cb` single live announcement;
+  `de35daf` chip semantic classes; `58bc291` rebuilt static bundle.
+- **Real-world xed save attempt** (`real24.log`, events pid 167452): task
+  "Open Text Editor (xed), type 'OpenSkydive route test 24', save as
+  `/tmp/opencode/e2e/real24-note.txt`". Agent opened xed, typed text,
+  Ctrl+Shift+S, waited, clicked "Name field" (960,540), typed the path,
+  clicked Save (1300,840). D1 verifier timed out at 20s; escalated LLM
+  verifier **rejected** (confidence 0.95): Save As dialog still open and
+  path was typed into the search field, Name still `Unsaved Document 2`.
+  Independent check: `/tmp/opencode/e2e/real24-note.txt` absent — MATCH
+  (failure correctly not marked complete). Capability gaps found: Save As
+  dialog field targeting by coordinates is wrong; run then hit pointer
+  takeover pause during verification and needed external kill at 80s
+  (no false completion logged).
+- **Tests**: `tests.test_webui` 50 tests OK; full suite `Ran 1432 tests —
+  OK (skipped=43)`.
