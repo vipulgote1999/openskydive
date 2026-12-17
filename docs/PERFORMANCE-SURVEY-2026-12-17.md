@@ -199,3 +199,73 @@ Estimated reductions (to validate with A/B runs; not yet measured in code):
 The biggest risk is trading correctness for speed: every verifier optimization
 must preserve fail-closed acceptance, creation-provenance checks, strict positional/
 literal checks, and stop/steer precedence.
+
+## Independent survey agent — code-level findings and prioritized plan
+
+Survey scope: re-derived 65 recent runs (2202.6 s wall) and inspected
+`session.py`, `providers.py`, `verify.py`, `input_backends.py`, `frames.py`,
+`settings.py`.
+
+### Confirmed measured breakdown
+- Verification: 123 attempts, **758.3 s (34.4%)**: Ollaya 342.7 s over 123 calls
+  (11 timeouts at ~20 s; 13 calls >10 s = 260.9 s) + LLM fallback 417.6 s over
+  118 calls (avg 3.54 s). Escalation occurred on **118/123 attempts (96%)**;
+  ​`requires_strict_position_verification` marked **71/123 attempts strict**
+  (52 rejected, 19 accepted), so most Ollaya calls are ineffective pre-checks.
+- Explicit waits: 331 actions, **642.5 s (29.2%)** — 157 fast-path waits (342.0 s)
+  and 174 planner waits (300.6 s).
+- Provider planner: 82 calls, **361.7 s (16.4%)** avg 4.41 s, p90 7.57 s; median
+  request payload ~89 KB, max 1.39 MB; >300 KB calls averaged 8.85 s vs ~4.0 s.
+- 28 runs required >1 provider planning call. 17 verification attempts repeated
+  with zero actions executed between attempts, costing 86 s in verifier calls.
+- Action execution total ~187.7 s (8.5%); `_sync_provider_mode_hint` runs up to
+  3 synchronous `xdotool`/`xprop` subprocesses before every plan, and wait pacing
+  is steer-preemptible but not stop-preemptible.
+
+### Async/concurrency verdict from survey
+- Async alone cannot shorten the sequential critical path; raw speedup ~0–2%,
+  only responsiveness/cancellation. Persistent HTTP keep-alive may save 1–4%
+  pending connect/TLS measurement. Parallel speculative verification is an
+  opt-in privacy/cost tradeoff, not the primary fix.
+- Best wins are algorithmic: skip unused primary calls, bound primary budget and
+  circuit-break timeouts, stop unchanged-screen retries, and replace fixed waits
+  with bounded readiness/condition waits.
+
+### Prioritized backlog
+- **P0-1 (high confidence, low effort):** skip Ollaya primary entirely when
+  fallback is configured and instruction is strict; call fallback directly,
+  preserve fail-closed semantics and logs. Est. **150–200 s (7–9%)**.
+- **P0-2:** per-attempt Ollaya budget (e.g. ~3–4 s override) + circuit breaker/
+  cooldown after timeout/error; preserve 20 s fail-closed default for standalone
+  Ollaya. Est. **60–110 s net (3–5%)**.
+- **P0-3:** remove redundant post-`open_app` sleeps and replace fixed fast-path
+  waits with bounded condition/readiness waits (window exists/focused, dialog
+  gone, file exists, frame quiescence) with original seconds as ceiling.
+  Est. **180–260 s (8–12%)**. *Partially implemented already: fixed fast-path
+  wait budgets cut 4–17 s each and live-validated.*
+- **P0-4:** fail-fast verification retries when no action executed and frame
+  digest is unchanged since rejection (fail-closed, no repeat verifier call).
+  Est. **50–85 s (2–4%)**.
+- **P1:** adaptive verification settle (30–60 s), adaptive planner wait early
+  exit opt-in (90–180 s, medium risk), HTTP keep-alive (20–80 s), opt-in
+  parallel verification (40–80 s), payload/image compression (20–50 s).
+- **P2:** Dexter connect timeout/circuit breaker/background warmup (10–40 s),
+  cancelled plan request cleanup, cache hot-path subprocess window probes,
+  lazy PNG encoding.
+- **Phase 1 combined target:** ~380–580 s saved of 2202 s (**17–26%**);
+  with validated Phase 2 **~25–35%** total wall reduction, target ~1.4–1.7×
+  faster on verification/wait-heavy workflows without success-rate regression.
+- **Do not** rewrite the loop wholesale to asyncio or parallelize desktop tasks;
+  preserve single-threaded input atomicity, fail-closed verification, strict/
+  positional/literal guards, steer/stop responsiveness, privacy/redaction, and
+  frame-cache no-reference rules.
+
+### Instrumentation to add for verification
+- Verifier per-attempt: strict flag, primary skipped/reason, primary_ms/status,
+  fallback_ms/status, escalation reason, frame digest prefix, budget/circuit.
+- Session phase timing: settle_ms, frame_wait_ms, plan_ms, action_ms, verify_ms,
+  wait_requested_s vs early-exit reason; result totals.
+- HTTP phases: connect/TLS/headers/TTFB/body/response bytes/connection reused.
+- Condition waits: requested/elapsed/early-exit reason and condition timeout rate.
+- Read-only replay analyzer over event JSONL plus synthetic-clock unit tests and
+  live X11/Xvfb e2e success-rate checks before/after each atomic change.
