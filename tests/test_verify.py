@@ -161,6 +161,87 @@ class TestHeuristicVerifier(unittest.TestCase):
         self.assertFalse(r.verified)
 
 
+class TestEscalatingVerifier(unittest.TestCase):
+    def test_primary_success_does_not_call_fallback(self):
+        from openskydive.verify import EscalatingVerifier, VerificationResult
+        calls = {"fallback": 0}
+        class Primary:
+            name = "ollaya"
+            backend = "ollaya:m"
+            def verify(self, *a, **k):
+                return VerificationResult(verified=True, reason="ok",
+                                          confidence=0.8, backend="ollaya:m")
+        class Fallback:
+            name = "openai-compatible"
+            backend = "openai-compatible:x"
+            def verify(self, *a, **k):
+                calls["fallback"] += 1
+                return VerificationResult(verified=True, reason="fb",
+                                          confidence=0.9,
+                                          backend="openai-compatible:x")
+        v = EscalatingVerifier(Primary(), Fallback())
+        self.assertEqual(v.name, "ollaya")
+        r = v.verify("task", frame=None)
+        self.assertTrue(r.verified)
+        self.assertEqual(calls["fallback"], 0)
+        self.assertEqual(r.backend, "ollaya:m")
+
+    def test_primary_rejection_escalates_and_accepts_fallback(self):
+        from openskydive.verify import EscalatingVerifier, VerificationResult
+        class Primary:
+            name = "ollaya"
+            backend = "ollaya:m"
+            def verify(self, *a, **k):
+                return VerificationResult(verified=False, reason="low",
+                                          confidence=0.2, backend="ollaya:m")
+        class Fallback:
+            name = "openai-compatible"
+            backend = "openai-compatible:x"
+            def verify(self, *a, **k):
+                return VerificationResult(verified=True, reason="seen",
+                                          confidence=0.9,
+                                          backend="openai-compatible:x")
+        r = EscalatingVerifier(Primary(), Fallback()).verify("task")
+        self.assertTrue(r.verified)
+        self.assertIn("escalated after ollaya", r.reason)
+
+    def test_primary_rejection_and_fallback_rejection_stays_unverified(self):
+        from openskydive.verify import EscalatingVerifier, VerificationResult
+        class Primary:
+            name = "ollaya"
+            backend = "ollaya:m"
+            def verify(self, *a, **k):
+                return VerificationResult(verified=False, reason="low",
+                                          confidence=0.2, backend="ollaya:m")
+        class Fallback:
+            name = "openai-compatible"
+            backend = "openai-compatible:x"
+            def verify(self, *a, **k):
+                return VerificationResult(verified=False, reason="no",
+                                          confidence=0.9,
+                                          backend="openai-compatible:x")
+        r = EscalatingVerifier(Primary(), Fallback()).verify("task")
+        self.assertFalse(r.verified)
+        self.assertEqual(r.reason, "no")
+
+    def test_primary_error_falls_back(self):
+        from openskydive.verify import EscalatingVerifier, VerificationResult
+        class Primary:
+            name = "ollaya"
+            backend = "ollaya:m"
+            def verify(self, *a, **k):
+                raise RuntimeError("down")
+        class Fallback:
+            name = "openai-compatible"
+            backend = "openai-compatible:x"
+            def verify(self, *a, **k):
+                return VerificationResult(verified=True, reason="ok",
+                                          confidence=0.9,
+                                          backend="openai-compatible:x")
+        r = EscalatingVerifier(Primary(), Fallback()).verify("task")
+        self.assertTrue(r.verified)
+
+
 class TestOllayaVerifier(unittest.TestCase):
     def _answers(self, noul, choice="completed", conf=0.6):
         return {"answers": {

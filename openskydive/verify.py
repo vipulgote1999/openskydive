@@ -74,6 +74,7 @@ def _safe_log_endpoint(url, secret: str = "") -> str:
 
 __all__ = [
     "HeuristicVerifier",
+    "EscalatingVerifier",
     "OllayaVerifier",
     "OpenAICompatibleVerifier",
     "VerificationError",
@@ -1095,6 +1096,65 @@ class OllayaVerifier:
 
 # ---------------------------------------------------------------------------
 # Configuration helper
+
+
+class EscalatingVerifier:
+    """Fast local primary verifier with stronger fallback on rejection.
+
+    The Ollaya d1:3b-vision verifier is fast (~0.6s warm) but can score
+    valid static screens (e.g. a dark text editor showing a saved file)
+    below its threshold.  Escalation asks the configured LLM vision
+    verifier only when the primary rejects or errors, so confirmed
+    completions stay fast while false negatives are re-checked
+    independently.  Failures still fail: the fallback must also approve.
+    """
+
+    def __init__(self, primary: Any, fallback: Any) -> None:
+        self.primary = primary
+        self.fallback = fallback
+        self.name = str(getattr(primary, "name", "") or "escalating")
+        self.backend = str(getattr(primary, "backend", "") or self.name)
+
+    def verify(
+        self,
+        instruction: str,
+        frame: Any = None,
+        history: list[str] | None = None,
+        result_events: list[Any] | None = None,
+        attempts: int = 1,
+    ) -> VerificationResult:
+        primary_exc: Exception | None = None
+        verdict: VerificationResult | None = None
+        try:
+            verdict = self.primary.verify(
+                instruction, frame=frame, history=history,
+                result_events=result_events, attempts=attempts)
+        except Exception as exc:
+            primary_exc = exc
+        if verdict is not None and getattr(verdict, "verified", False) is True:
+            return verdict
+        try:
+            fallback_verdict = self.fallback.verify(
+                instruction, frame=frame, history=history,
+                result_events=result_events, attempts=attempts)
+        except Exception:
+            if verdict is not None:
+                return verdict
+            if primary_exc is not None:
+                raise primary_exc
+            raise
+        # Keep the primary's fast-path context in the reason for debugging
+        # while advertising the fallback backend that actually decided.
+        try:
+            prior = getattr(verdict, "reason", "") if verdict is not None else ""
+            if prior and getattr(fallback_verdict, "verified", False):
+                fallback_verdict.reason = (
+                    f"{fallback_verdict.reason} "
+                    f"[escalated after {getattr(self.primary, 'name', 'primary')} "
+                    f"unverified: {prior}]")
+        except Exception:
+            pass
+        return fallback_verdict
 
 
 def resolve_verifier(

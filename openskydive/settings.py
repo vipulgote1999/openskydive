@@ -31,7 +31,7 @@ from . import logging_utils as _logging_utils
 from .opencode_auth import load_opencode_go_key
 from .providers import ProviderError, resolve_provider
 from .redact import redact
-from .verify import resolve_verifier
+from .verify import EscalatingVerifier, OpenAICompatibleVerifier, resolve_verifier
 
 # ---------------------------------------------------------------------------
 # Presets / defaults (OpenCode Go + DeepSeek V4.1 Flash 1214)
@@ -1298,6 +1298,18 @@ def build_verifier(settings: dict[str, Any]):
                 model=model if spec.lower() == "openai-compatible" else None)
         else:
             verifier = resolve_verifier(spec)
+            if (spec.lower() == "ollaya"
+                    or spec.lower().startswith("ollaya:")) and key:
+                # Local Ollaya d1 is the fast primary; an ambiguous/negative
+                # verdict escalates once to the configured LLM vision
+                # verifier (same OpenCode Go key/model) to avoid false
+                # negatives on valid static screens.
+                try:
+                    fallback = OpenAICompatibleVerifier(
+                        api_key=key, base_url=base, model=model)
+                    verifier = EscalatingVerifier(verifier, fallback)
+                except Exception:
+                    pass
     except Exception as exc:
         _log_settings("verifier_build_error", {
             "status": "error",
