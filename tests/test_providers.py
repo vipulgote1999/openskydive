@@ -1180,6 +1180,37 @@ class TestPlannedHybridProvider(unittest.TestCase):
         self.assertEqual([(a.kind, a.args["url"]) for a in acts],
                          [("open_url", "http://127.0.0.1:18080/page2")])
 
+    def test_libreoffice_impress_save_fast_path_types_title_and_saves_odp(self):
+        from openskydive.providers import (
+            _fast_browser_actions, _fast_libreoffice_impress_actions,
+        )
+        text = ("Open LibreOffice Impress, type 'OpenSkydive Impress Save "
+                "Test 59' into the slide title placeholder, save it as "
+                "/tmp/opencode/e2e/real59-impress.odp, and confirm the saved "
+                "file is visible.")
+        acts = _fast_browser_actions(text)
+        self.assertIsNotNone(acts)
+        self.assertEqual(acts[0].kind, "open_app")
+        self.assertEqual(acts[0].args["app"], "LibreOffice Impress")
+        keys = [a.args["keys"] for a in acts if a.kind == "key"]
+        self.assertIn(["Escape"], keys)
+        self.assertIn(["ctrl", "shift", "s"], keys)
+        self.assertIn(["alt", "n"], keys)
+        self.assertIn(["ctrl", "a"], keys)
+        self.assertIn(["Return"], keys)
+        typed = [a.args["text"] for a in acts if a.kind == "type"]
+        self.assertEqual(typed, [
+            "OpenSkydive Impress Save Test 59",
+            "/tmp/opencode/e2e/real59-impress.odp"])
+        clicks = [a for a in acts if a.kind == "click"]
+        self.assertEqual(len(clicks), 1)
+        self.assertEqual((clicks[0].args["x"], clicks[0].args["y"]),
+                         (960, 300))
+        self.assertIsNone(_fast_libreoffice_impress_actions(
+            "Open LibreOffice Impress and type 'hello'"))
+        self.assertIsNone(_fast_libreoffice_impress_actions(
+            "Open LibreOffice Impress, type 'hello', save it as /tmp/x.odt"))
+
     def test_libreoffice_writer_save_fast_path_types_and_saves_odt(self):
         from openskydive.providers import (
             _fast_browser_actions, _fast_libreoffice_writer_actions,
