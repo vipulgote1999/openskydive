@@ -801,6 +801,62 @@ def _safe_calc_value(expr: str) -> float | None:
         return None
 
 
+def _fast_libreoffice_writer_actions(text: str) -> list[Action] | None:
+    """Deterministic LibreOffice Writer new-document save (.odt).
+
+    Live real55/real56: LLM Save As clicks missed the Name field/Save button
+    and left a blank unsaved doc.  Verified keyboard path: wait for Writer,
+    click body, type content, Ctrl+Shift+S, Alt+N Name field, Ctrl+A path,
+    Return saves an ODT with the exact text.
+    """
+    raw = str(text or "")
+    low = raw.lower()
+    if "libreoffice writer" not in low:
+        return None
+    if not re.search(r"\b(?:save|saving)\b", low):
+        return None
+    pm = re.search(
+        r"(?<![\w/])(/(?:[\w.\-]+/)*[\w.\-]+\.odt)\b", raw, re.I)
+    if not pm:
+        return None
+    path = pm.group(1)
+    content = None
+    for pat in (
+            r"""\btype\s+(?:the\s+text\s+)?(["'])(?P<v>.+?)\1\s+into\s+"""
+            r"""the\s+(?:new\s+)?(?:document|writer(?:\s+document)?)""",
+            r"""\btype\s+(?:the\s+text\s+)?(["'])(?P<v>.+?)\1""",
+            r"""\b(?:document|new\s+document)\s+with\s+(?:the\s+text\s+)?"""
+            r"""(["'])(?P<v>.+?)\1"""):
+        m = re.search(pat, raw, re.I)
+        if m:
+            content = m.group("v").strip()
+            break
+    if not content:
+        return None
+    content = re.sub(r"\s*[.,;]\s*$", "", content).strip()
+    if not content:
+        return None
+    return [
+        Action("open_app", {"app": "LibreOffice Writer"}, "fast-path"),
+        Action("wait", {"seconds": 6}, "fast-path"),
+        Action("click", {"x": 960, "y": 540,
+                         "target": "empty Writer document body"}, "fast-path"),
+        Action("wait", {"seconds": 1}, "fast-path"),
+        Action("type", {"text": content}, "fast-path"),
+        Action("wait", {"seconds": 1}, "fast-path"),
+        Action("key", {"keys": ["ctrl", "shift", "s"]}, "fast-path"),
+        Action("wait", {"seconds": 3}, "fast-path"),
+        Action("key", {"keys": ["alt", "n"]}, "fast-path"),
+        Action("wait", {"seconds": 1}, "fast-path"),
+        Action("key", {"keys": ["ctrl", "a"]}, "fast-path"),
+        Action("wait", {"seconds": 0.5}, "fast-path"),
+        Action("type", {"text": path}, "fast-path"),
+        Action("wait", {"seconds": 1}, "fast-path"),
+        Action("key", {"keys": ["Return"]}, "fast-path"),
+        Action("wait", {"seconds": 3}, "fast-path"),
+    ]
+
+
 def _fast_libreoffice_calc_actions(text: str) -> list[Action] | None:
     """Deterministic LibreOffice Calc A1 formula entry.
 
@@ -1084,6 +1140,9 @@ def _fast_browser_actions(text: str, *, video_lookup=None,
     editor = _fast_editor_actions(text)
     if editor is not None:
         return editor
+    lo_writer = _fast_libreoffice_writer_actions(text)
+    if lo_writer is not None:
+        return lo_writer
     lo_calc = _fast_libreoffice_calc_actions(text)
     if lo_calc is not None:
         return lo_calc
