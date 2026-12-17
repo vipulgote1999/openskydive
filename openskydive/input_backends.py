@@ -171,6 +171,21 @@ _APP_CLASS_ALIASES = {
 }
 
 
+def _class_matches_token(wm_class: str, token: str) -> bool:
+    """True when a WM_CLASS property contains *token* as a whole class
+    component (case-insensitive). Prevents substring collisions such as
+    token ``calc`` matching GNOME Calculator (``gnome-calculator``) when
+    opening LibreOffice Calc."""
+    tok = str(token or "").strip().lower()
+    if not tok:
+        return False
+    for m in re.finditer(r'"([^"]+)"', str(wm_class or "")):
+        comp = m.group(1).strip().lower()
+        if comp == tok or comp.rsplit(".", 1)[-1] == tok:
+            return True
+    return False
+
+
 def _app_match_tokens(app) -> list[str]:
     """WM_CLASS / title match tokens for re-activating a running app."""
     raw = str(app or "").strip().lower()
@@ -1284,6 +1299,12 @@ class X11InputBackend:
                 if wid in seen:
                     continue
                 seen.add(wid)
+                try:
+                    wm_class = self._xprop_window(wid, "WM_CLASS")
+                except Exception:
+                    wm_class = ""
+                if not _class_matches_token(wm_class, tok):
+                    continue
                 title = self._window_title(wid)
                 low = title.lower()
                 if not low or low in ("desktop", "muffin guard window"):
@@ -1297,7 +1318,8 @@ class X11InputBackend:
             if active and active in matches:
                 return active
             return matches[0]
-        # Fallback: title substring for apps whose WM_CLASS is unusual.
+        # Fallback: whole-word title match for apps whose WM_CLASS is
+        # unusual. Word boundaries avoid "calc" matching "Calculator".
         try:
             windows = self.list_windows()
         except Exception:
@@ -1307,7 +1329,9 @@ class X11InputBackend:
             if not low or low in ("desktop", "muffin guard window"):
                 continue
             for tok in tokens:
-                if len(tok) >= 4 and tok in low:
+                if len(tok) >= 4 and re.search(
+                        rf"(?<![a-z0-9]){re.escape(tok)}(?![a-z0-9])",
+                        low):
                     return str(w.get("id"))
         return None
 
