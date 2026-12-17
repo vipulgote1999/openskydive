@@ -31,9 +31,10 @@ from .redact import redact
 from .safety import (
     SafetyGuard, allowing_confirmer, denying_confirmer, interactive_confirmer,
 )
-from .session import AgentSession, EscEscDetector, SessionConfig
+from .session import AgentSession, EscEscDetector, SessionConfig, SessionResult
 from .voice import (
-    audio_segments, is_actionable_partial, resolve_audio_chunk_source,
+    audio_segments, is_actionable_partial, is_stop_utterance,
+    resolve_audio_chunk_source,
     resolve_speech_input,
     resolve_speech_output, resolve_speech_stream, tapped_chunks,
 )
@@ -518,6 +519,38 @@ def _print_result(result, out=None) -> None:
           f"frames={result.frames_consumed}/{result.frames_produced}", file=out)
 
 
+def _handle_voice_stop_utterance(session, transcript: str) -> bool:
+    """Handle a voice transcript that consists only of stop phrases.
+
+    Returns True when handled (so callers skip decider/planner). If a task
+    is running, ask the session to stop; otherwise ignore it.
+    """
+    if not is_stop_utterance(transcript):
+        return False
+    running = getattr(session, "state", None) == "running"
+    stopped = False
+    if running:
+        stop_fn = getattr(session, "stop", None)
+        if callable(stop_fn):
+            try:
+                stop_fn()
+                stopped = True
+            except Exception as exc:
+                _cli_log("error", "voice_stop_failed",
+                         {"error_type": type(exc).__name__},
+                         level=logging.WARNING)
+    if stopped:
+        print("voice: stop utterance — stopped the running task")
+    else:
+        print("voice: stop utterance — nothing running; ignored")
+    _cli_log("voice", "stop_utterance", {
+        "running": running,
+        "stopped": stopped,
+        "transcript_chars": len(transcript or ""),
+    }, level=logging.INFO)
+    return True
+
+
 def _run_instruction(session, instruction: str, mode: str, global_esc: bool = True,
                        inbox=None, toggle_shortcut: bool = False,
                        listen_shortcut: bool = False, listen_ptt: bool = False):
@@ -533,6 +566,9 @@ def _run_instruction(session, instruction: str, mode: str, global_esc: bool = Tr
     toggling listening on/off mid-run is persistent session state,
     so ending the run (and its watcher) does not by itself
     clear a toggled-on listening indicator."""
+    if mode.startswith("voice") and _handle_voice_stop_utterance(
+            session, instruction):
+        return SessionResult(instruction=instruction, input_mode=mode)
     watcher = KeyWatcher(session, fd=0, inbox=inbox)
     started = False
     grabber = start_global_watcher(session) if global_esc else None
@@ -647,6 +683,7 @@ def _run_voice_stream(session, stream, global_esc: bool = True,
     partial_results = []
     final_result = None
     last_acted = ""
+    last_stop = None
     decision_cache: dict[str, bool] = {}
     stream.start()
     try:
@@ -655,6 +692,11 @@ def _run_voice_stream(session, stream, global_esc: bool = True,
             if partial is None:
                 break
             _set_listening(session, 0.6)
+            if is_stop_utterance(partial):
+                if partial != last_stop:
+                    _handle_voice_stop_utterance(session, partial)
+                    last_stop = partial
+                continue
             if (partial != last_acted and is_actionable_partial(partial)
                     and _addressed_to_agent(session, partial, decision_cache)):
                 last_acted = partial
@@ -674,6 +716,10 @@ def _run_voice_stream(session, stream, global_esc: bool = True,
         stream.close()
         _set_listening(session, None)
     final = stream.last_partial or last_acted
+    if final and is_stop_utterance(final):
+        if final != last_stop:
+            _handle_voice_stop_utterance(session, final)
+        return partial_results, final_result
     if (final and final != last_acted
             and _addressed_to_agent(session, final, decision_cache)):
         final_result = _run_instruction(session, final, "voice", global_esc,
@@ -892,6 +938,8 @@ def _run_repl_loop(args, session, speech_input) -> int:
                 print("voice: no transcript available (configure OPENSKYDIVE_STT_CMD); "
                       "type the instruction instead")
                 continue
+            if _handle_voice_stop_utterance(session, transcript):
+                continue
             line, mode = transcript, "voice"
         session.resume()
         result = _run_instruction(session, line, mode, args.global_esc, inbox=inbox,
@@ -980,6 +1028,10 @@ def _dispatch_cli(p, args, session, speech_input) -> int:
             finally:
                 _set_listening(session, None)
             if transcript:
+                if _handle_voice_stop_utterance(session, transcript):
+                    if args.events_json:
+                        _write_events_json(args.events_json, [])
+                    return 0
                 instruction, mode = transcript, "voice"
             else:
                 print("(voice: no transcript; falling back to --instruction text)")
