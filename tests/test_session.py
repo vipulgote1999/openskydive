@@ -1,3 +1,4 @@
+import time
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -1001,6 +1002,55 @@ class TestSession(unittest.TestCase):
         self.assertEqual(r.stopped_by, "takeover")
         self.assertEqual(backend.executed, [])
         self.assertTrue(any(e.kind == "takeover" for e in r.events))
+
+    def test_user_takeover_auto_resumes_after_pointer_idle(self):
+        s, backend = make_session(
+            provider=MockProvider(),
+            takeover_pause_timeout=1.0,
+            takeover_auto_resume_s=0.15)
+        backend.simulate_user_move(5, 5)
+        r = s.run_instruction("click at 10,10")
+        self.assertIsNone(r.stopped_by)
+        self.assertIn("click x=10 y=10", r.executed)
+        kinds = [e.kind for e in r.events]
+        self.assertIn("takeover", kinds)
+        self.assertIn("takeover-resumed", kinds)
+        self.assertFalse(backend.user_moved)
+
+    def test_takeover_auto_resume_resets_while_pointer_keeps_moving(self):
+        s, backend = make_session(
+            provider=MockProvider(),
+            takeover_pause_timeout=1.2,
+            takeover_auto_resume_s=0.2)
+        move_until = time.monotonic() + 0.35
+        counter = {"n": 0}
+
+        def moving_pointer():
+            counter["n"] += 1
+            if time.monotonic() < move_until:
+                return (100 + counter["n"] * 4, 100)
+            return (900, 900)
+
+        backend.get_pointer = moving_pointer
+        backend.simulate_user_move(5, 5)
+        started = time.monotonic()
+        r = s.run_instruction("click at 10,10")
+        elapsed = time.monotonic() - started
+        self.assertIsNone(r.stopped_by)
+        self.assertIn("takeover-resumed", [e.kind for e in r.events])
+        # Idle timer only starts after the last pointer motion (~0.35s).
+        self.assertGreaterEqual(elapsed, 0.45)
+        self.assertIn("click x=10 y=10", r.executed)
+
+    def test_takeover_auto_resume_zero_disables_and_timeout_aborts(self):
+        s, backend = make_session(
+            provider=MockProvider(),
+            takeover_pause_timeout=0.1,
+            takeover_auto_resume_s=0)
+        backend.simulate_user_move(5, 5)
+        r = s.run_instruction("click at 10,10")
+        self.assertEqual(r.stopped_by, "takeover")
+        self.assertNotIn("takeover-resumed", [e.kind for e in r.events])
 
     def test_no_frames_retained_by_default(self):
         with TemporaryDirectory() as d:
