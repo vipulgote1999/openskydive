@@ -746,24 +746,25 @@ def _fast_editor_actions(text: str) -> list[Action] | None:
     app = "gedit" if re.search(r"\bgedit\b", low) else "xed"
     return [
         Action("open_app", {"app": app}, "fast-path"),
-        Action("wait", {"seconds": 2.0}, "fast-path"),
+        Action("wait", {"seconds": 0.4}, "fast-path"),
         Action("key", {"keys": ["ctrl", "n"]}, "fast-path"),
-        Action("wait", {"seconds": 1.0}, "fast-path"),
+        Action("wait", {"seconds": 0.25}, "fast-path"),
         # The embedded OpenSkydive xed side panel can hold keyboard focus
         # when the editor launches; click the document area first.
         Action("click", {"x": 900, "y": 450,
                          "target": "empty document body in text editor"},
                "fast-path"),
-        Action("wait", {"seconds": 0.4}, "fast-path"),
+        Action("wait", {"seconds": 0.15}, "fast-path"),
         Action("type", {"text": content}, "fast-path"),
-        Action("wait", {"seconds": 0.5}, "fast-path"),
+        Action("wait", {"seconds": 0.2}, "fast-path"),
         Action("key", {"keys": ["ctrl", "shift", "s"]}, "fast-path"),
-        Action("wait", {"seconds": 1.5}, "fast-path"),
+        Action("wait", {"seconds": 1.5,
+                        "until_window_title": "Save"}, "fast-path"),
         Action("key", {"keys": ["alt", "n"]}, "fast-path"),
-        Action("wait", {"seconds": 0.4}, "fast-path"),
+        Action("wait", {"seconds": 0.15}, "fast-path"),
         Action("key", {"keys": ["ctrl", "a"]}, "fast-path"),
         Action("type", {"text": path}, "fast-path"),
-        Action("wait", {"seconds": 0.4}, "fast-path"),
+        Action("wait", {"seconds": 0.2}, "fast-path"),
         Action("key", {"keys": ["Return"]}, "fast-path"),
         Action("wait", {"seconds": 2.0,
                         "until_file_exists": path,
@@ -840,21 +841,21 @@ def _fast_libreoffice_impress_actions(text: str) -> list[Action] | None:
         return None
     return [
         Action("open_app", {"app": "LibreOffice Impress"}, "fast-path"),
-        Action("wait", {"seconds": 1.5}, "fast-path"),
+        Action("wait", {"seconds": 0.35}, "fast-path"),
         Action("click", {"x": 960, "y": 300,
                          "target": "slide title placeholder"}, "fast-path"),
-        Action("wait", {"seconds": 0.4}, "fast-path"),
+        Action("wait", {"seconds": 0.15}, "fast-path"),
         Action("type", {"text": content}, "fast-path"),
-        Action("wait", {"seconds": 0.4}, "fast-path"),
+        Action("wait", {"seconds": 0.2}, "fast-path"),
         Action("key", {"keys": ["ctrl", "shift", "s"]}, "fast-path"),
         Action("wait", {"seconds": 1.5,
                         "until_window_title": "Save"}, "fast-path"),
         Action("key", {"keys": ["alt", "n"]}, "fast-path"),
-        Action("wait", {"seconds": 0.4}, "fast-path"),
-        Action("key", {"keys": ["ctrl", "a"]}, "fast-path"),
         Action("wait", {"seconds": 0.15}, "fast-path"),
+        Action("key", {"keys": ["ctrl", "a"]}, "fast-path"),
+        Action("wait", {"seconds": 0.1}, "fast-path"),
         Action("type", {"text": path}, "fast-path"),
-        Action("wait", {"seconds": 0.4}, "fast-path"),
+        Action("wait", {"seconds": 0.2}, "fast-path"),
         Action("key", {"keys": ["Return"]}, "fast-path"),
         Action("wait", {"seconds": 2.0,
                         "until_file_exists": path,
@@ -899,21 +900,23 @@ def _fast_libreoffice_writer_actions(text: str) -> list[Action] | None:
         return None
     return [
         Action("open_app", {"app": "LibreOffice Writer"}, "fast-path"),
-        Action("wait", {"seconds": 2.5}, "fast-path"),
+        # open_app already waited for an active window; only a short paint
+        # settle is needed before clicking the document body.
+        Action("wait", {"seconds": 0.35}, "fast-path"),
         Action("click", {"x": 960, "y": 540,
                          "target": "empty Writer document body"}, "fast-path"),
-        Action("wait", {"seconds": 0.4}, "fast-path"),
+        Action("wait", {"seconds": 0.15}, "fast-path"),
         Action("type", {"text": content}, "fast-path"),
-        Action("wait", {"seconds": 0.5}, "fast-path"),
+        Action("wait", {"seconds": 0.2}, "fast-path"),
         Action("key", {"keys": ["ctrl", "shift", "s"]}, "fast-path"),
         Action("wait", {"seconds": 1.5,
                         "until_window_title": "Save"}, "fast-path"),
         Action("key", {"keys": ["alt", "n"]}, "fast-path"),
-        Action("wait", {"seconds": 0.4}, "fast-path"),
-        Action("key", {"keys": ["ctrl", "a"]}, "fast-path"),
         Action("wait", {"seconds": 0.15}, "fast-path"),
+        Action("key", {"keys": ["ctrl", "a"]}, "fast-path"),
+        Action("wait", {"seconds": 0.1}, "fast-path"),
         Action("type", {"text": path}, "fast-path"),
-        Action("wait", {"seconds": 0.4}, "fast-path"),
+        Action("wait", {"seconds": 0.2}, "fast-path"),
         Action("key", {"keys": ["Return"]}, "fast-path"),
         Action("wait", {"seconds": 2.0,
                         "until_file_exists": path,
@@ -957,13 +960,13 @@ def _fast_libreoffice_calc_actions(text: str) -> list[Action] | None:
         return None
     return [
         Action("open_app", {"app": "LibreOffice Calc"}, "fast-path"),
-        Action("wait", {"seconds": 2.5}, "fast-path"),
+        Action("wait", {"seconds": 0.35}, "fast-path"),
         Action("key", {"keys": ["ctrl", "home"]}, "fast-path"),
-        Action("wait", {"seconds": 0.3}, "fast-path"),
+        Action("wait", {"seconds": 0.15}, "fast-path"),
         Action("type", {"text": "=" + expr}, "fast-path"),
-        Action("wait", {"seconds": 0.3}, "fast-path"),
+        Action("wait", {"seconds": 0.15}, "fast-path"),
         Action("key", {"keys": ["Return"]}, "fast-path"),
-        Action("wait", {"seconds": 1.0}, "fast-path"),
+        Action("wait", {"seconds": 0.4}, "fast-path"),
     ]
 
 
@@ -1002,13 +1005,13 @@ def _fast_calculator_actions(text: str) -> list[Action] | None:
         return None
     return [
         Action("open_app", {"app": "Calculator"}, "fast-path"),
-        Action("wait", {"seconds": 1.2}, "fast-path"),
+        Action("wait", {"seconds": 0.3}, "fast-path"),
         Action("key", {"keys": ["Escape"]}, "fast-path"),
         Action("key", {"keys": ["Escape"]}, "fast-path"),
         Action("type", {"text": expr}, "fast-path"),
-        Action("wait", {"seconds": 0.4}, "fast-path"),
+        Action("wait", {"seconds": 0.15}, "fast-path"),
         Action("key", {"keys": ["Return"]}, "fast-path"),
-        Action("wait", {"seconds": 0.5}, "fast-path"),
+        Action("wait", {"seconds": 0.3}, "fast-path"),
     ]
 
 
@@ -1048,7 +1051,11 @@ def _fast_excalidraw_actions(text: str, *, width: int = 1920,
     labels = ["Input", "Attention", "Feed Forward", "Output"]
     acts: list[Action] = [
         Action("open_url", {"url": "https://excalidraw.com"}, "fast-path"),
-        Action("wait", {"seconds": 5}, "fast-path"),
+        Action("wait", {"seconds": 5.0,
+                        "until_window_title": "Excalidraw"}, "fast-path"),
+        # Title appears as soon as the document head parses; allow the
+        # canvas/React bundle a brief settle before sending shortcuts.
+        Action("wait", {"seconds": 0.7}, "fast-path"),
         # Title first, using text tool shortcut t on blank canvas.
         Action("key", {"keys": ["t"]}, "fast-path"),
         Action("click", {"x": start_x + 10, "y": title_y,
@@ -1091,7 +1098,7 @@ def _fast_excalidraw_actions(text: str, *, width: int = 1920,
                              "target": "blank canvas to deselect"},
                    "fast-path"),
         ])
-    acts.append(Action("wait", {"seconds": 1}, "fast-path"))
+    acts.append(Action("wait", {"seconds": 0.3}, "fast-path"))
     return acts
 
 
@@ -1116,13 +1123,15 @@ def _fast_evince_actions(text: str) -> list[Action] | None:
     path = m.group(1)
     return [
         Action("open_app", {"app": "Evince"}, "fast-path"),
-        Action("wait", {"seconds": 1.0}, "fast-path"),
+        Action("wait", {"seconds": 0.25}, "fast-path"),
         Action("key", {"keys": ["ctrl", "o"]}, "fast-path"),
-        Action("wait", {"seconds": 1.0}, "fast-path"),
+        Action("wait", {"seconds": 1.0,
+                        "until_window_title": "Open Document"}, "fast-path"),
+        Action("wait", {"seconds": 0.1}, "fast-path"),
         Action("key", {"keys": ["ctrl", "l"]}, "fast-path"),
-        Action("wait", {"seconds": 0.4}, "fast-path"),
+        Action("wait", {"seconds": 0.15}, "fast-path"),
         Action("type", {"text": path}, "fast-path"),
-        Action("wait", {"seconds": 0.3}, "fast-path"),
+        Action("wait", {"seconds": 0.15}, "fast-path"),
         Action("key", {"keys": ["Return"]}, "fast-path"),
         Action("wait", {"seconds": 1.5,
                         "until_window_title": os.path.basename(path)},
@@ -1168,28 +1177,28 @@ def _fast_nemo_rename_actions(text: str, *, width: int = 1920,
     row_y = max(80, int(height * 0.222))
     return [
         Action("open_app", {"app": "Files"}, "fast-path"),
-        Action("wait", {"seconds": 1.2}, "fast-path"),
+        Action("wait", {"seconds": 0.3}, "fast-path"),
         Action("key", {"keys": ["ctrl", "l"]}, "fast-path"),
-        Action("wait", {"seconds": 0.25}, "fast-path"),
+        Action("wait", {"seconds": 0.12}, "fast-path"),
         Action("type", {"text": directory}, "fast-path"),
-        Action("wait", {"seconds": 0.2}, "fast-path"),
+        Action("wait", {"seconds": 0.1}, "fast-path"),
         Action("key", {"keys": ["Return"]}, "fast-path"),
         Action("wait", nav_wait, "fast-path"),
         Action("key", {"keys": ["ctrl", "f"]}, "fast-path"),
-        Action("wait", {"seconds": 0.25}, "fast-path"),
+        Action("wait", {"seconds": 0.12}, "fast-path"),
         Action("type", {"text": old_name}, "fast-path"),
-        Action("wait", {"seconds": 0.2}, "fast-path"),
+        Action("wait", {"seconds": 0.1}, "fast-path"),
         Action("key", {"keys": ["Return"]}, "fast-path"),
-        Action("wait", {"seconds": 1.2}, "fast-path"),
+        Action("wait", {"seconds": 0.5}, "fast-path"),
         Action("click", {"x": row_x, "y": row_y,
                          "target": f"{old_name} search result"}, "fast-path"),
-        Action("wait", {"seconds": 0.3}, "fast-path"),
+        Action("wait", {"seconds": 0.15}, "fast-path"),
         Action("key", {"keys": ["F2"]}, "fast-path"),
-        Action("wait", {"seconds": 0.4}, "fast-path"),
+        Action("wait", {"seconds": 0.2}, "fast-path"),
         Action("key", {"keys": ["ctrl", "a"]}, "fast-path"),
         Action("wait", {"seconds": 0.1}, "fast-path"),
         Action("type", {"text": new_name}, "fast-path"),
-        Action("wait", {"seconds": 0.2}, "fast-path"),
+        Action("wait", {"seconds": 0.1}, "fast-path"),
         Action("key", {"keys": ["Return"]}, "fast-path"),
         Action("wait", {"seconds": 1.2,
                         "until_file_exists": target_path}, "fast-path"),
