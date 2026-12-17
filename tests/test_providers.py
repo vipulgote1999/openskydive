@@ -1169,6 +1169,38 @@ class TestPlannedHybridProvider(unittest.TestCase):
         self.assertEqual([(a.kind, a.args["x"]) for a in acts],
                          [("click", 42)])
 
+    def test_direct_url_fast_path_skips_mixed_multi_step_instruction(self):
+        from openskydive.providers import _fast_browser_actions
+        self.assertIsNone(_fast_browser_actions(
+            "Open http://127.0.0.1:18080/app in Chrome, click Compose, and "
+            "draft a mail to Vipul Gote. Click Save Draft."))
+        self.assertIsNone(_fast_browser_actions(
+            "Open http://127.0.0.1:18080/app and type hello into the field"))
+        acts = _fast_browser_actions("Open http://127.0.0.1:18080/page2")
+        self.assertEqual([(a.kind, a.args["url"]) for a in acts],
+                         [("open_url", "http://127.0.0.1:18080/page2")])
+
+    def test_mid_distance_dexter_grounding_also_rejected(self):
+        from openskydive.providers import PlannedHybridProvider
+
+        class LLM:
+            name = "llm"
+
+            def plan_task(self, instruction, frame, history):
+                return [Action("click", {"x": 96, "y": 252,
+                                         "target": "Compose button"})]
+
+        class OffDexter:
+            name = "dexter"
+
+            def plan(self, instruction, frame, history):
+                return [Action("move", {"x": 542, "y": 127})]
+
+        h = PlannedHybridProvider(OffDexter(), LLM())
+        acts = h.plan("draft a mail", FRAME, [])
+        self.assertEqual((acts[0].kind, acts[0].args["x"], acts[0].args["y"]),
+                         ("click", 96, 252))
+
     def test_far_dexter_grounding_falls_back_to_planned_coords(self):
         from openskydive.providers import PlannedHybridProvider
 
