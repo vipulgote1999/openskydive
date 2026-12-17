@@ -476,7 +476,7 @@ class TestOpenAICompatibleProvider(unittest.TestCase):
         # plan; valid entries still execute.
         def transport(payload):
             return {"choices": [{"message": {"content":
-                    '{"actions":[{"wait": 2}, {"kind":"click","x":1,"y":2}, "junk"]}'}}]}
+                    '{"actions":[{"unknown_shape": 2}, {"kind":"click","x":1,"y":2}, "junk"]}'}}]}
 
         provider = OpenAICompatibleProvider("k", transport=transport)
         acts = provider.plan("click at 1,2", FRAME, [])
