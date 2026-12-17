@@ -199,3 +199,33 @@ pointer-heavy tasks on the 6 GB GPU host used Dexter grounding + LLM verifier.
   (Freefall PR #1563/#576/#275). Live: `--display 9` printed clear error
   without capture; `--display 0` real Chrome task verified D1 0.61 in 5 s,
   active window `Example Domain - Google Chrome` — MATCH.
+
+## Live spoken-microphone test + creation-provenance guard + routines
+
+- **Live spoken microphone** (`real22-live-mic.log`): user spoke into the
+  real microphone for 25 s; Hex transcribed actual speech:
+  `Open Google Chrome and go to Excalib Drop and draw a transformer
+  architecture there.` OpenSkydive resolved `Excalib Drop` to
+  `https://excalidraw.com`, opened Chrome and navigated there (6 actions:
+  open_app/wait/ctrl+L/type URL/Return/wait). D1 rejected (0.52; completed
+  prob 0.19); LLM escalation accepted 0.90 because the Excalidraw canvas
+  showed a transformer diagram (restored/user-drawn); independent
+  screenshot `/tmp/opencode/e2e/indep-live-mic.png` confirms page +
+  diagram visible. **Mismatch found**: OpenSkydive performed no drawing
+  action, so this was a provenance false-positive.
+- **Fix (`a045c06`)**: deterministic `creation_provenance_error()` gates
+  creation/edit instructions: verified requires a non-navigation
+  modification action (non-URL/path type, click, drag, annotate,
+  overlay_text). Navigation-only history is rejected by session
+  verification; verifier prompt also strengthened. This intentionally
+  means the Excalidraw task now returns unverified/replans instead of
+  accepting pre-existing content; autonomous drawing remains unsolved.
+- **Routines (`02a8f11`)**: sanitized named routine store (0600 JSON,
+  lock/atomic, max 40 steps/50 routines, rejects clicks/risky/blocked/
+  secret steps via SafetyGuard+redact, only verified tasks save) +
+  `--routine-save`/`--routine-run` replay through normal safety/verifier.
+  Live: Calculator `9*9=81` saved 8-step routine `calc9` (LLM 0.98);
+  `--routine-run calc9` replayed 8 actions with no planner call (LLM
+  0.97); independent screenshot `/tmp/opencode/e2e/indep-routine-calc.png`
+  shows `9×9 = 81` — MATCH.
+- Full suite: `Ran 1432 tests — OK (skipped=43)`.
