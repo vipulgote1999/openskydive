@@ -391,6 +391,21 @@ class TestActionValidation(unittest.TestCase):
         with self.assertRaises(TypeError):
             Action("drag", {"x1": 1.5, "y1": 0, "x": 2, "y": 2})
 
+    def test_drag_accepts_x2_y2_and_from_aliases(self):
+        a = Action("drag", {"x1": 10, "y1": 20, "x2": 30, "y2": 40})
+        self.assertEqual(a.args, {"x1": 10, "y1": 20, "x": 30, "y": 40})
+        b = Action("drag", {"start_x": 1, "start_y": 2,
+                            "end_x": 3, "end_y": 4})
+        self.assertEqual(b.args, {"x1": 1, "y1": 2, "x": 3, "y": 4})
+        with self.assertRaises(ValueError):
+            Action("drag", {"x1": 1, "y1": 2, "x2": -3, "y2": 4})
+        with self.assertRaises(ValueError):
+            Action("drag", {"x1": 1, "y1": 2})
+        with self.assertRaises(ValueError):
+            Action("drag", {"x2": 3, "y2": 4})
+        with self.assertRaises(TypeError):
+            Action("drag", {"x1": 1, "y1": 2, "x2": 3.5, "y2": 4})
+
     def test_from_dict_from_json_and_to_dict_compat(self):
         a = Action.from_dict({"kind": "type", "text": "hi"}, source="p")
         self.assertEqual((a.kind, a.args, a.source), ("type", {"text": "hi"}, "p"))
