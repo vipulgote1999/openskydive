@@ -16,6 +16,7 @@ from openskydive.decide import (
     needs_replan,
     resolve_decider,
     risk,
+    safety_risk,
     step_done,
     target,
 )
@@ -345,6 +346,89 @@ class TestLocalDecider(unittest.TestCase):
             self.assertIsInstance(a, Answer)
             self.assertGreaterEqual(a.latency_ms, 0.0)
         self.assertEqual(len(run(LocalDecider().decide([]))), 0)
+
+
+class TestSafetyRiskFailClosed(unittest.TestCase):
+    def test_valid_risk_scores_ask_only_when_high(self):
+        class FakeDecider:
+            async def decide(self, questions, *, text="", **kwargs):
+                self.question = questions[0]
+                return [Answer(name="risk", kind="score", score=4.0,
+                               backend="fake")]
+
+        decider = FakeDecider()
+        needs, reason = run(safety_risk(decider, "delete everything"))
+        self.assertTrue(needs)
+        self.assertIn("risk", reason)
+        self.assertEqual((decider.question.name, decider.question.kind),
+                         ("risk", "score"))
+
+        class LowDecider:
+            async def decide(self, questions, *, text="", **kwargs):
+                return [Answer(name="risk", kind="score", score=0.0,
+                               backend="fake")]
+
+        self.assertEqual(
+            run(safety_risk(LowDecider(), "open the settings page")),
+            (False, ""))
+        self.assertEqual(run(safety_risk(None, "anything")), (False, ""))
+        # LocalDecider agrees on high-risk vs harmless text.
+        self.assertTrue(
+            run(safety_risk(LocalDecider(), "delete all files immediately"))[0])
+        self.assertFalse(
+            run(safety_risk(LocalDecider(), "open the settings page"))[0])
+
+    def test_malformed_or_failing_decider_fails_closed(self):
+        class StaticDecider:
+            def __init__(self, answers):
+                self.answers = answers
+
+            async def decide(self, questions, *, text="", **kwargs):
+                return self.answers
+
+        class RaisingDecider:
+            def __init__(self, exc):
+                self.exc = exc
+
+            async def decide(self, questions, *, text="", **kwargs):
+                raise self.exc
+
+        bad_replies = [
+            None,
+            "not a list",
+            [],
+            [Answer(name="other", kind="score", score=4.0)],
+            [Answer(name="risk", kind="predicate", probability=1.0)],
+            [Answer(name="risk", kind="score", score=None)],
+            [Answer(name="risk", kind="score", score="high")],
+            [Answer(name="risk", kind="score", score=True)],
+            [Answer(name="risk", kind="score", score=float("nan"))],
+            [Answer(name="risk", kind="score", score=float("inf"))],
+            [Answer(name="risk", kind="score", score=5.0)],
+            [Answer(name="risk", kind="score", score=-1.0)],
+            [Answer(name="risk", kind="score", score=4.0),
+             Answer(name="risk", kind="score", score=1.0)],
+            {"unexpected": 1},
+            {"risk": {"score": "bad"}},
+        ]
+        for reply in bad_replies:
+            with self.subTest(reply=reply):
+                needs, reason = run(
+                    safety_risk(StaticDecider(reply), "anything"))
+                self.assertTrue(needs)
+                self.assertIn("needs review", reason)
+        for exc in (MalformedDecisionError("bad payload sk-secret"),
+                    DecisionError("network down"),
+                    RuntimeError("secret-token")):
+            with self.subTest(exc=type(exc).__name__):
+                needs, reason = run(
+                    safety_risk(RaisingDecider(exc), "delete files"))
+                self.assertTrue(needs)
+                self.assertIn("needs review", reason)
+                self.assertNotIn("secret", reason)
+                self.assertNotIn("token", reason)
+        with self.assertRaises(ValueError):
+            run(safety_risk(StaticDecider([]), "x", levels=1))
 
 
 class TestOpenAICompatibleDecider(unittest.TestCase):
