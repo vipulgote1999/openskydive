@@ -1374,9 +1374,37 @@ class X11InputBackend:
 
     def list_windows(self) -> list[dict]:
         """Visible windows as {"id", "title"} dicts (stable X11 ids,
-        better handles than titles alone). Per-window getwindowname
-        failures (window closed mid-enumeration, untitled windows)
-        skip that entry — never raise."""
+        better handles than titles alone). Per-window failures skip that
+        entry — never raise.
+
+        Prefer ``wmctrl -l`` when available: one ~3 ms call instead of
+        xdotool search + one getwindowname subprocess per window (~60 ms
+        with many windows), which matters because wait conditions poll
+        this repeatedly. Fall back to xdotool when wmctrl is absent or
+        fails (e.g. minimal X11 sessions).
+        """
+        try:
+            r = subprocess.run(
+                ["wmctrl", "-l"], capture_output=True, text=True,
+                timeout=2, stdin=subprocess.DEVNULL)
+            if r.returncode == 0 and r.stdout.strip():
+                out = []
+                for line in r.stdout.splitlines():
+                    parts = line.split(None, 3)
+                    if len(parts) < 4:
+                        continue
+                    wid, title = parts[0], parts[3].strip()
+                    if not title:
+                        continue
+                    try:
+                        wid = str(int(wid, 16))
+                    except ValueError:
+                        pass
+                    out.append({"id": wid, "title": title})
+                if out:
+                    return out
+        except Exception:
+            pass
         try:
             r = subprocess.run(
                 ["xdotool", "search", "--onlyvisible", "--name", ".*"],
@@ -1438,7 +1466,7 @@ class X11InputBackend:
                 pass
             if dialog_id:
                 break
-            time.sleep(0.25)
+            time.sleep(_WINDOW_POLL_INTERVAL_S)
         if not dialog_id:
             return False
         # Close via WM_DELETE/windowclose instead of injected Escape: the
@@ -1471,7 +1499,7 @@ class X11InputBackend:
                 time.sleep(0.1)
         return False
 
-    def _focus_new_window(self, before, attempts: int = 8) -> bool:
+    def _focus_new_window(self, before, attempts: int = 40) -> bool:
         """Poll for a window that appeared after launch and activate
         it (new windows can stay behind fullscreen/chrome windows on
         a busy desktop — live Calc flow failed exactly this way)."""
@@ -1481,7 +1509,7 @@ class X11InputBackend:
                 self._activate_window(new[-1])
                 self._expected_window = new[-1]
                 return True
-            time.sleep(0.5)
+            time.sleep(_WINDOW_POLL_INTERVAL_S)
         return False
 
     def _browser_window_id(self):
@@ -1562,13 +1590,13 @@ class X11InputBackend:
                 # window instead of failing focus after a 5s poll.
                 target = None
                 try:
-                    for _ in range(2 if existing else 10):
+                    for _ in range(10 if existing else 50):
                         new = [w for w in self._visible_window_ids()
                                if w not in before]
                         if new:
                             target = new[-1]
                             break
-                        time.sleep(0.5)
+                        time.sleep(_WINDOW_POLL_INTERVAL_S)
                 except Exception:
                     pass
                 if target is None:
@@ -1980,6 +2008,10 @@ _BASE_DELAY = {"move": 0.01, "click": 0.02, "double_click": 0.03,
                "right_click": 0.02, "drag": 0.05, "scroll": 0.015,
                "type": 0.01, "key": 0.015, "open_app": 0.05,
                "open_url": 0.05, "activate_window": 0.02, "wait": 0.0}
+
+# Window readiness polling interval. Finer than the old 0.5 s so launches
+# return a few hundred ms sooner without extending the overall timeout.
+_WINDOW_POLL_INTERVAL_S = 0.1
 
 _WAIT_CONDITION_POLL_INTERVAL = 0.05
 _WAIT_CONDITION_KEYS = (
