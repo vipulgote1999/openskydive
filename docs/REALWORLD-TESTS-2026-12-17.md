@@ -267,3 +267,54 @@ pointer-heavy tasks on the 6 GB GPU host used Dexter grounding + LLM verifier.
   (no false completion logged).
 - **Tests**: `tests.test_webui` 50 tests OK; full suite `Ran 1432 tests —
   OK (skipped=43)`.
+
+## Excalidraw drawing, takeover auto-resume and xed save fast path
+
+- **Real Excalidraw attempt + takeover stall** (`real25.log`, events pid
+  171453): task "Open Google Chrome, go to https://excalidraw.com, draw a
+  rectangle on the canvas using the rectangle tool, and type the label
+  'OpenSkydive Draw Test' using the text tool". Agent opened Chrome,
+  navigated to Excalidraw; at 09:20:41 immediate user pointer takeover set
+  `paused-by-user`, and the session waited forever for explicit resume
+  (external timeout 95 s, rc=124). Root cause: `_wait_out_takeover` only
+  looped on `_resume`/`_stop`.
+- **Fix (`5772e46`, `e15a9ec`, `acc5427`)**: while paused, poll pointer
+  position; motion resets the idle timer, and after `takeover_auto_resume_s`
+  (default 10 s, `--takeover-auto-resume`, 0 disables) auto-resume clears
+  `user_moved`, updates expected pointer, emits `takeover-resumed`, calls
+  cursor `on_resume`, and refreshes the perceived frame from the buffer.
+  Unit tests cover stationary auto-resume, moving-pointer timer reset,
+  disabled abort timeout, and frame refresh.
+- **Real Excalidraw drawing completed** (`real26.log`): blank Excalidraw
+  already open; instruction "In the open Excalidraw window, draw a blue
+  rectangle on the canvas using the rectangle tool, and type the label
+  'OpenSkydive Draw Test' using the text tool". Actual pointer/drag/type
+  actions: click rectangle tool (850,236), drag (600,560)->(1000,800),
+  verify rejected black stroke/no text, click blue swatch (170,344) and
+  select rectangle (794,960), verify rejected missing text, click text
+  tool (1120,240), click canvas (720,630), type `OpenSkydive Draw Test`,
+  key Escape. Verifier escalated after D1 completed probability 0.24
+  (<0.40 floor) to LLM 0.90 verified "blue-stroked rectangle ... text
+  inside it". Independent screenshot
+  `/tmp/opencode/e2e/indep-real26.png` shows blue rounded rectangle with
+  label — **MATCH**. D1's low-probability miss was guarded; no false
+  completion.
+- **xed Save As root cause + fix** (`real24.log` vs `real27.log`):
+  real24 missed the deterministic `_fast_editor_actions` path because
+  wording was "type 'OpenSkydive route test 24', and save the file as
+  ..." (no "into the document"), so the LLM clicked (960,540) for the Name
+  field and typed the path into the search field; LLM verifier correctly
+  rejected and file remained absent (`125bebb`, `e9c24b5` broaden quoted/
+  unquoted content parsing; system prompts also recommend GTK `alt+n`
+  Name mnemonic).
+- **Real xed save verified** (`real27.log`): instruction "Open the Text
+  Editor (xed), type 'OpenSkydive saved file test 27', and save the file
+  as `/tmp/opencode/e2e/real27-note.txt`". Deterministic 17-action flow
+  ran (Ctrl+N, click body, type content, Ctrl+Shift+S, Alt+N, Ctrl+A,
+  type path, Return). LLM verifier 0.90 (D1 rejected low probability).
+  Independent check: `/tmp/opencode/e2e/real27-note.txt` exists, size 31
+  bytes, content `OpenSkydive saved file test 27`; active window title
+  `real27-note.txt (/tmp/opencode/e2e)`; screenshot
+  `/tmp/opencode/e2e/indep-real27.png` shows editor title + typed text —
+  **MATCH**.
+- **Tests**: full suite `Ran 1436 tests in 83.377s — OK (skipped=43)`.
