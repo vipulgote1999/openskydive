@@ -242,6 +242,10 @@ class SessionConfig:
     # Private capture target binding (privacy.py) / mode metadata.
     private: object | None = None
     privacy: object | None = None
+    # Long-session context compaction (Freefall PR #1173 idea).
+    context_window: int = 128000
+    compaction_threshold: float = 0.7   # 0 disables compaction
+    compaction_keep_turns: int = 2
 
     def __post_init__(self) -> None:
         self.max_re_verifications = max(0, int(self.max_re_verifications))
@@ -915,6 +919,20 @@ class AgentSession:
                 clearer()
             except Exception:
                 pass
+
+    def _maybe_compact_conversation(self, result: SessionResult) -> None:
+        """Keep long sessions within the context window via summarized turns."""
+        from .compaction import compact_messages
+        res = compact_messages(
+            self.conversation,
+            context_window=getattr(self.config, "context_window", 128000),
+            threshold=getattr(self.config, "compaction_threshold", 0.7),
+            keep_turns=getattr(self.config, "compaction_keep_turns", 2))
+        if res.compacted:
+            self.conversation = res.messages
+            self._event(
+                result, "compaction",
+                f"compacted conversation {res.before_tokens}->{res.after_tokens} tokens")
 
     def _record_recipe_outcome(self, result: SessionResult,
                                instruction: str,
@@ -1934,6 +1952,10 @@ class AgentSession:
         self._event(result, "instruction", instruction)
         self._event(result, "input_mode", input_mode)
         self.conversation.append(f"user: {instruction}")
+        try:
+            self._maybe_compact_conversation(result)
+        except Exception:
+            pass
 
         buffer = LatestFrameBuffer()
         producer = FrameProducer(self.frame_source, buffer, self.config.fps)
