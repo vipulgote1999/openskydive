@@ -75,7 +75,7 @@ class TestServerIdleManager(unittest.TestCase):
                 return False  # dies immediately after start
 
         fake = DyingSystemd()
-        mgr, _ = self._mgr(fake, is_active=fake.is_active)
+        mgr, _ = self._mgr(fake)
         t0 = _time.monotonic()
         self.assertFalse(mgr.ensure_loaded(timeout_s=30.0))
         self.assertLess(_time.monotonic() - t0, 5.0)
