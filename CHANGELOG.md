@@ -1,5 +1,26 @@
 # Changelog
 
+## [0.3.3]
+
+### Performance and responsiveness
+- Adaptive verification frame settle: poll in 40ms chunks and return after a
+  changed frame plus short quiescence instead of always sleeping the 3.5s
+  navigation settle; unchanged fallback and stop/steer behavior preserved.
+- Condition-based wait actions: declarative validated window/file readiness
+  conditions (until_window_title/gone, until_file_exists/gone,
+  until_file_min_bytes) with `seconds` as max cap; Impress/Writer/xed/Evince/
+  Nemo fast paths use them and planner prompts discourage unnecessary waits.
+  Live direct path: Impress 6.53s, Writer 6.76s, Nemo 5.90s, Evince 4.34s;
+  Writer end-to-end CLI 10s (was 25s; -60%).
+- Cursor flight clamp reduced 0.55–1.20s → 0.06–0.22s; X11 drag settle sleeps
+  reduced while preserving WM motion steps and release safety. Full 45-action
+  Excalidraw fast path 13.73s.
+- Voice gate fail-closed for clearly incomplete trailing speech when decider
+  errors/malformed (actionable commands still fail open).
+- GUI poller caches slow status/settings and discovery/status/speech/netpolicy
+  logs deduplicated by state, removing ~20 events/sec idle log churn.
+- Full headless suite: **1527 tests OK (skipped=43)**.
+
 ## [0.3.2]
 
 ### Instruction understanding
