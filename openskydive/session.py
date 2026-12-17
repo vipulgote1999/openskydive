@@ -896,6 +896,30 @@ class AgentSession:
             except Exception:
                 pass
 
+    def _fresh_verification_frame(self, buffer, current, *, settle_s: float = 0.35):
+        """Prefer a frame captured after UI work settles for verification.
+
+        Click handlers/paint can land just after the frame that triggered the
+        action; verifying that stale frame produced false negatives (e.g.
+        Compose modal opened but verifier still saw the pre-click page).
+        """
+        try:
+            deadline = time.monotonic() + max(0.0, settle_s)
+            while time.monotonic() < deadline:
+                if self._stop.is_set() or self._steer_pending():
+                    break
+                time.sleep(min(0.05, max(0.0, deadline - time.monotonic())))
+            newer = buffer.get_newer_than(current.seq, timeout=0.35)
+            if newer is not None:
+                return newer
+            latest = buffer.get_latest(timeout=0.05)
+            if latest is not None and getattr(latest, "seq", None) != getattr(
+                    current, "seq", None):
+                return latest
+        except Exception:
+            pass
+        return current
+
     def _evaluate_completion_verification(
         self,
         result: SessionResult,
@@ -1134,7 +1158,10 @@ class AgentSession:
             f"Verifier rejected the previous completion claim "
             f"(attempt {attempt}): {detail}. "
             "Take corrective actions and do not report done until the "
-            "requested result is actually achieved."
+            "requested result is actually achieved. Plan every remaining "
+            "step needed to finish the whole task in one ordered list "
+            "(for example: click Compose, fill recipient/subject/body, click "
+            "Save); never stop after a single partial click."
         )
 
     def _emit_planner_done(self, result: SessionResult, summary: str) -> None:
@@ -2022,6 +2049,8 @@ class AgentSession:
                                 # Apply steering instead of verifying a
                                 # completion claim the user just overrode.
                                 continue
+                            current = self._fresh_verification_frame(
+                                buffer, current)
                             outcome = self._evaluate_completion_verification(
                                 result, original_instruction, current,
                                 summary, verify_attempt)
@@ -2272,6 +2301,7 @@ class AgentSession:
                         # Apply steering instead of verifying a completion
                         # claim the user just overrode.
                         continue
+                    current = self._fresh_verification_frame(buffer, current)
                     outcome = self._evaluate_completion_verification(
                         result, original_instruction, current, summary,
                         verify_attempt)
