@@ -303,3 +303,18 @@ Survey scope: re-derived 65 recent runs (2202.6 s wall) and inspected
   - Full headless suite: `Ran 1486 tests in 91.331s — OK (skipped=43)`.
   - `scripts/benchmark.py` ALL PASS: open-and-type 67ms, click-coords 42ms,
     circle-and-type 41ms, risky-denied 21ms; scored **6/6** PASS.
+
+## Release and system installation
+
+- Released **v0.3.1** with wheel (`908K`) and sdist (`1.4M`) assets:
+  https://github.com/vipulgote1999/openskydive/releases/tag/v0.3.1
+- Installed the downloaded GitHub release wheel into
+  `/home/vipul/.local/share/openskydive/venv` (replaced 0.3.0):
+  - `openskydive.__version__ == 0.3.1`
+  - module path `/home/vipul/.local/share/openskydive/venv/lib/python3.13/site-packages/openskydive/__init__.py`
+  - `uv pip check`: all 27 packages compatible.
+- Verified installed launcher `/home/vipul/.local/bin/openskydive` on a live
+  desktop task from outside the repo (`/tmp`): `Open Calculator, compute 21 * 2,
+  confirm 42` completed in **8s** including wrapper/env overhead; active
+  `Calculator`, screenshot shows `21×2 = 42`. This confirms the launcher and
+  system installation now include the performance optimizations.
