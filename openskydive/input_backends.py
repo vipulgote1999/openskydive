@@ -987,11 +987,13 @@ class X11InputBackend:
             return []
 
     def _activate_window(self, win_id) -> None:
-        for argv in (["xdotool", "windowactivate", "--sync", str(win_id)],
+        # No --sync: xdotool can block up to 10s waiting for a compositor
+        # focus change that never reports back on busy desktops.
+        for argv in (["xdotool", "windowactivate", str(win_id)],
                      ["xdotool", "windowraise", str(win_id)]):
             try:
                 subprocess.run(argv, capture_output=True, text=True,
-                               timeout=10, stdin=subprocess.DEVNULL,
+                               timeout=2, stdin=subprocess.DEVNULL,
                                check=True)
             except Exception:
                 pass
@@ -1040,7 +1042,7 @@ class X11InputBackend:
         raise BackendUnavailable(
             f"no visible window title matches {title!r}")
 
-    def _focus_new_window(self, before, attempts: int = 40) -> bool:
+    def _focus_new_window(self, before, attempts: int = 8) -> bool:
         """Poll for a window that appeared after launch and activate
         it (new windows can stay behind fullscreen/chrome windows on
         a busy desktop — live Calc flow failed exactly this way)."""
@@ -1066,7 +1068,7 @@ class X11InputBackend:
                 before = state["before"]
                 if before is not None:
                     try:
-                        self._focus_new_window(before, attempts=60)
+                        self._focus_new_window(before, attempts=10)
                         self._track_focus()
                     except Exception:
                         pass  # focus is best-effort; launch already succeeded
