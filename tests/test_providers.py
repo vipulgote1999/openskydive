@@ -1255,6 +1255,13 @@ class TestPlannedHybridProvider(unittest.TestCase):
             "'Excalidraw', and confirm search results are visible.")
         self.assertEqual(acts2[0].args["url"],
                          "https://duckduckgo.com/?q=Excalidraw")
+        acts3 = _fast_browser_actions(
+            "Open Google Chrome, go to https://duckduckgo.com, search for "
+            "'Excalidraw open source whiteboard', and confirm search "
+            "results are visible.")
+        self.assertEqual(
+            acts3[0].args["url"],
+            "https://duckduckgo.com/?q=Excalidraw+open+source+whiteboard")
         # Unknown host + requested search must not collapse to homepage.
         self.assertIsNone(_fast_browser_actions(
             "Go to https://example.com and search for widgets"))
