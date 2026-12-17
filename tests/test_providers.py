@@ -3525,6 +3525,26 @@ class TestFastBrowserActions(unittest.TestCase):
         self.assertEqual(acts[0].args["url"],
                          "https://www.youtube.com/watch?v=n61ULEU7CO0&autoplay=1")
 
+    def test_fetch_youtube_prefers_first_video_renderer_over_playlist_id(self):
+        import io
+        from unittest import mock
+        from openskydive.providers import _fetch_youtube_first_video_id
+        html = (b'<html>{"watchEndpoint":{"videoId":"PLAYLIST123"}'
+                b'"itemSectionRenderer":{"contents":[{"videoRenderer":'
+                b'{"videoId":"FIRSTVID000","title":{"runs":[{"text":"x"}]}}}]}}'
+                b'</html>')
+        class Resp:
+            def __enter__(self): return self
+            def __exit__(self, *a): return False
+            def read(self, n=-1): return html
+        _fetch_youtube_first_video_id.cache_clear() if hasattr(
+            _fetch_youtube_first_video_id, 'cache_clear') else None
+        import openskydive.providers as prov
+        prov._YT_FETCH_CACHE.clear()
+        with mock.patch.object(prov.urllib.request, 'urlopen', return_value=Resp()):
+            vid = _fetch_youtube_first_video_id('unique-test-query')
+        self.assertEqual(vid, 'FIRSTVID000')
+
     def test_youtube_play_lookup_failure_falls_back_to_results(self):
         from openskydive.providers import _fast_browser_actions
         acts = _fast_browser_actions(

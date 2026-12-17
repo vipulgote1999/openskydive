@@ -486,7 +486,14 @@ def _fetch_youtube_first_video_id(query: str, timeout: float = 2.5) -> str | Non
             raw = resp.read(2_097_152)
         if isinstance(raw, (bytes, bytearray)):
             raw = bytes(raw).decode("utf-8", "ignore")
-        m = _YT_VIDEO_ID_RE.search(str(raw))
+        text = str(raw)
+        # Prefer the first organic search-result videoRenderer block: raw
+        # first "videoId" occurrences can be a playlist/radio shelf (live
+        # bug: opened an unrelated playlist video instead of result #1).
+        m = re.search(r'"videoRenderer":\s*\{"videoId":"([A-Za-z0-9_-]{11})"',
+                      text)
+        if m is None:
+            m = _YT_VIDEO_ID_RE.search(text)
         if m:
             vid = m.group(1)
     except Exception:
