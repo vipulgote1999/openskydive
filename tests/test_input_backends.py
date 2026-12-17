@@ -84,6 +84,11 @@ class TestInputBackends(unittest.TestCase):
         self.assertEqual(_app_candidates("Text Editor")[0], "org.x.editor")
         self.assertEqual(_app_candidates("Calculator")[0],
                          "org.gnome.Calculator")
+        self.assertEqual(_app_candidates("Files (Nemo)")[0], "nemo")
+        self.assertEqual(_app_candidates("Files app (Nemo)")[0], "nemo")
+        self.assertEqual(_app_candidates("Text Editor (xed)")[0], "org.x.editor")
+        self.assertEqual(_app_candidates("Calculator app")[0],
+                         "org.gnome.Calculator")
 
     def test_x11_open_app_tries_candidates_until_success(self):
         import os, shutil

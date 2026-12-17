@@ -111,7 +111,8 @@ _APP_ID_MAP = {
     "calculator": "org.gnome.Calculator",
     "gnome calculator": "org.gnome.Calculator",
     "files": "nemo", "file manager": "nemo", "nemo": "nemo",
-    "nautilus": "nemo", "thunar": "nemo",
+    "nemo files": "nemo", "files app": "nemo", "files app (nemo)": "nemo",
+    "files (nemo)": "nemo", "nautilus": "nemo", "thunar": "nemo",
 }
 
 # Preferred browser binaries for URL opening / browser app fallback.
@@ -202,6 +203,28 @@ def _app_match_tokens(app) -> list[str]:
     return out
 
 
+def _app_variants(app) -> list[str]:
+    """Plausible normalized app names for alias/class lookup."""
+    raw = str(app).strip()
+    if raw.lower().endswith(".desktop"):
+        raw = raw[:-8].strip()
+    variants: list[str] = []
+    def add(value):
+        v = re.sub(r"\s+", " ", str(value or "").strip()).strip(" ,;:-")
+        if v and v.lower() not in [x.lower() for x in variants]:
+            variants.append(v)
+    add(raw)
+    # "Files (Nemo)" / "Text Editor (xed)" / "Files app (Nemo)"
+    for inner in re.findall(r"\(([^()]*)\)", raw):
+        add(inner)
+    stripped = re.sub(r"\([^()]*\)", " ", raw)
+    stripped = re.sub(r"\s+\bapp\b\s*$", "", stripped.strip(), flags=re.I)
+    add(stripped)
+    for part in re.split(r"[/|,]", stripped):
+        add(part)
+    return variants
+
+
 def _app_candidates(app) -> list[str]:
     """gtk-launch desktop-id candidates for a model-supplied app name:
     known display-name mapping first, then the raw name, then a
@@ -209,16 +232,26 @@ def _app_candidates(app) -> list[str]:
     "Google Chrome"/"LibreOffice Calc", gtk-launch wants ids)."""
     raw = str(app).strip()
     base = raw[:-8] if raw.lower().endswith(".desktop") else raw
-    mapped = _APP_ID_MAP.get(base.lower())
-    norm = re.sub(r"[^a-z0-9]+", "-", base.lower()).strip("-")
+    variants = _app_variants(raw)
+    mapped = None
+    for v in variants:
+        mapped = _APP_ID_MAP.get(v.lower())
+        if mapped:
+            break
     out = []
-    for cand in (mapped, base, norm):
+    def push(cand):
         if cand and cand not in out:
             out.append(cand)
+    push(mapped)
+    for v in variants:
+        push(v)
+        push(re.sub(r"[^a-z0-9]+", "-", v.lower()).strip("-"))
+    # Preserve raw as a last-resort candidate (existing behavior).
+    push(base)
+    norm = re.sub(r"[^a-z0-9]+", "-", base.lower()).strip("-")
     extras = _BROWSER_EXTRA_CANDIDATES.get((mapped or norm).lower(), ())
     for cand in extras:
-        if cand and cand not in out:
-            out.append(cand)
+        push(cand)
     return out or [raw]
 
 
