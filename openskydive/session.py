@@ -202,7 +202,7 @@ class SessionConfig:
     max_identical_repeats: int = 3   # stop after N identical consecutive executions (loop backstop); <=0 disables
     execute_chunk: bool = False      # execute full provider chunks per plan (Dexter auto-enables)
     provider_timeout_s: float | None = None  # per-plan-call hang budget
-    stream_frames: int = 8               # recent frames sent to plan_stream providers (F1)
+    stream_frames: int = 3               # recent frames sent to plan_stream providers (F1)
     first_frame_timeout: float = 2.0     # initial frame wait (slow sources: portal)
     announce_actions: bool = False           # speak each executed action
     # Control mode (Skydive/Freefall parity): "drive" acts for real;
