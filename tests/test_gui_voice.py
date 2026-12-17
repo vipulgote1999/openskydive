@@ -709,6 +709,55 @@ class TestListenShortcutStatus(unittest.TestCase):
         self.assertEqual(status, "unavailable")
         self.assertIn("XGrabKey failed", reason)
 
+    def test_shortcut_watcher_uses_global_listen_constants_and_callbacks(self):
+        from openskydive import globalkey
+        from openskydive.gui_voice import start_listen_shortcut
+        from unittest import mock
+
+        for mode in ("toggle", "ptt"):
+            with self.subTest(mode=mode):
+                captured = {}
+
+                class FakeWatcher:
+                    def __init__(self, *args, **kwargs):
+                        captured["args"] = args
+                        captured["kwargs"] = kwargs
+                        self.listen_machine = None
+
+                    def start_watching(self):
+                        return True
+
+                class S:
+                    def __init__(self):
+                        self.listening_active = False
+                        self.starts = 0
+                        self.stops = 0
+
+                    def start_listening(self):
+                        self.starts += 1
+                        self.listening_active = True
+
+                    def stop_listening(self):
+                        self.stops += 1
+                        self.listening_active = False
+
+                s = S()
+                with mock.patch(
+                        "openskydive.globalkey.GlobalGrabWatcher",
+                        FakeWatcher):
+                    watcher, status, reason = start_listen_shortcut(
+                        s, mode=mode)
+                self.assertEqual((status, reason), ("active", None))
+                kw = captured["kwargs"]
+                self.assertEqual(kw["keysym"], globalkey.LISTEN_KEYSYM)
+                self.assertEqual(kw["modifiers"], globalkey.LISTEN_MODIFIERS)
+                self.assertEqual(kw["grab_mode"], globalkey.GRAB_MODE_SYNC)
+                self.assertEqual(kw["state_machine"].mode, mode)
+                self.assertIs(watcher.listen_machine, kw["state_machine"])
+                kw["on_press"]()
+                self.assertTrue(s.listening_active)
+                self.assertEqual(s.starts, 1)
+
 
 class TestGuiVoiceInputMode(unittest.TestCase):
     def test_gui_controller_preserves_voice_input_mode(self):
