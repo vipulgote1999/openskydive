@@ -1,5 +1,28 @@
 # Changelog
 
+## [0.3.1]
+
+### Performance
+- Completion verification: strict positional/literal/placeholder instructions
+  skip the redundant local Ollaya call and go straight to the required LLM
+  verifier; non-strict primary runs on a daemon worker with hedged fallback
+  (`OPENSKYDIVE_VERIFY_HEDGE_S`, default 1.0 s), per-instance timeout/error
+  circuit breaker, and Ollaya default timeout reduced 20 s → 8 s (env
+  `OPENSKYDIVE_OLLAYA_VERIFIER_TIMEOUT` / `OPENSKYDIVE_OLLAYA_TIMEOUT`).
+- Session verification retry fail-fast: one feedback-driven planner retry is
+  still allowed, but a repeated no-action plan with no executed action and an
+  unchanged screen stops fail-closed as `unverified` without another verifier
+  call.
+- Tightened deterministic fast-path waits after backend readiness/focus fixes:
+  Impress 23.5s→6.75s, Writer 16.5s→7.85s, Calc 10s→4.1s, Nemo 9.6s→6.5s,
+  Evince 8s→4.2s, Calculator 4s→2.1s, xed 16s→8.2s.
+- Live validated gains: Writer save 25s→14s (-44%), DuckDuckGo strict search
+  10s→7s (-30%), Calculator `17.5*4=70` 5s, no-progress task 114.8s→18s (-84%),
+  Impress save 31s→24s (action phase 9.5s).
+- Full headless suite: **1486 tests OK (skipped=43)**; local benchmark harness
+  ALL PASS (open-and-type 67 ms, click-coords 42 ms, circle-and-type 41 ms,
+  risky-denied 21 ms) and scored 6/6.
+
 All notable changes to OpenSkydive are documented here.
 This project follows a continuous-improvement loop; see
 `docs/ROADMAP.md` for per-loop records and `docs/BENCHMARKS.md`
