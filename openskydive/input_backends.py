@@ -1020,6 +1020,74 @@ class X11InputBackend:
         except Exception:
             return None
 
+    def _xprop_window(self, win_id, prop: str) -> str:
+        try:
+            r = subprocess.run(
+                ["xprop", "-id", str(win_id), prop],
+                capture_output=True, text=True, timeout=3,
+                stdin=subprocess.DEVNULL)
+            if r.returncode == 0:
+                return r.stdout.strip()
+        except Exception:
+            pass
+        return ""
+
+    def _window_pid(self, win_id) -> str:
+        try:
+            r = subprocess.run(
+                ["xdotool", "getwindowpid", str(win_id)],
+                capture_output=True, text=True, timeout=3,
+                stdin=subprocess.DEVNULL)
+            if r.returncode == 0:
+                return r.stdout.strip() or ""
+        except Exception:
+            pass
+        return ""
+
+    @staticmethod
+    def _parse_xid(value: str):
+        m = re.search(r"0x[0-9a-fA-F]+", str(value or ""))
+        if not m:
+            return None
+        try:
+            return int(m.group(0), 16)
+        except ValueError:
+            return None
+
+    def _same_app_or_dialog(self, active, expected) -> bool:
+        """True when active is a dialog/other window of the expected app.
+
+        Live Evince flow: Ctrl+O opens an ``Open Document`` dialog (separate
+        X11 window, same PID/class, WM_TRANSIENT_FOR the parent).  Reactivating
+        the parent on the next key steals focus from the dialog and the PDF
+        chooser path breaks.  Same-app focus drift should be adopted instead
+        of yanked back.
+        """
+        if not active or not expected:
+            return False
+        if str(active) == str(expected):
+            return True
+        active_id = str(active)
+        expected_id = str(expected)
+        transient = self._parse_xid(
+            self._xprop_window(active_id, "WM_TRANSIENT_FOR"))
+        try:
+            expected_xid = int(expected_id, 0)
+        except Exception:
+            expected_xid = None
+        if transient is not None and expected_xid is not None:
+            if transient == expected_xid:
+                return True
+        apid = self._window_pid(active_id)
+        epid = self._window_pid(expected_id)
+        if apid and epid and apid == epid:
+            return True
+        acls = self._xprop_window(active_id, "WM_CLASS")
+        ecls = self._xprop_window(expected_id, "WM_CLASS")
+        if acls and ecls and acls == ecls:
+            return True
+        return False
+
     def _ensure_focus(self) -> None:
         exp = getattr(self, "_expected_window", None)
         if not exp:
@@ -1028,8 +1096,32 @@ class X11InputBackend:
             active = self._active_window_id()
         except Exception:
             active = None
-        if active is not None and str(active) != str(exp):
-            self._activate_window(exp)
+        if active is None or str(active) == str(exp):
+            return
+        if self._same_app_or_dialog(active, exp):
+            # A dialog or another window of the same app took focus (e.g.
+            # Ctrl+O file chooser).  Follow it instead of stealing back.
+            self._expected_window = active
+            return
+        # If the expected window was closed (e.g. dialog finished and focus
+        # returned to a re-created window), follow the current focus rather
+        # than hammering a dead X11 id.
+        try:
+            visible = {str(w) for w in self._visible_window_ids()}
+        except Exception:
+            visible = set()
+        if visible and str(exp) not in visible:
+            self._expected_window = active
+            return
+        activated = self._activate_window(exp)
+        if activated is False:
+            try:
+                active_after = self._active_window_id()
+            except Exception:
+                active_after = None
+            if active_after is not None and str(active_after) != str(exp):
+                raise BackendUnavailable(
+                    f"could not focus window {exp} (active is {active_after})")
 
     def _track_focus(self) -> None:
         try:
@@ -1203,17 +1295,31 @@ class X11InputBackend:
         except Exception:
             return []
 
-    def _activate_window(self, win_id) -> None:
+    def _activate_window(self, win_id):
         # No --sync: xdotool can block up to 10s waiting for a compositor
-        # focus change that never reports back on busy desktops.
-        for argv in (["xdotool", "windowactivate", str(win_id)],
-                     ["xdotool", "windowraise", str(win_id)]):
-            try:
-                subprocess.run(argv, capture_output=True, text=True,
-                               timeout=2, stdin=subprocess.DEVNULL,
-                               check=True)
-            except Exception:
-                pass
+        # focus change that never reports back on busy desktops.  Poll
+        # briefly instead: activation completion is asynchronous and the
+        # next keystroke must not race ahead into the previously active app.
+        target = str(win_id)
+        for _ in range(2):
+            for argv in (["xdotool", "windowactivate", target],
+                         ["xdotool", "windowraise", target]):
+                try:
+                    subprocess.run(argv, capture_output=True, text=True,
+                                   timeout=2, stdin=subprocess.DEVNULL,
+                                   check=True)
+                except Exception:
+                    pass
+            deadline = time.monotonic() + 0.6
+            while time.monotonic() < deadline:
+                try:
+                    active = self._active_window_id()
+                except Exception:
+                    active = None
+                if active is not None and str(active) == target:
+                    return True
+                time.sleep(0.05)
+        return False
 
     def list_windows(self) -> list[dict]:
         """Visible windows as {"id", "title"} dicts (stable X11 ids,
@@ -1328,7 +1434,6 @@ class X11InputBackend:
             try:
                 self._activate_window(existing_now)
                 self._expected_window = existing_now
-                self._track_focus()
                 return
             except Exception:
                 pass
@@ -1349,21 +1454,18 @@ class X11InputBackend:
                 # Give a new window a brief look; if the app was already
                 # running (no new window appears) re-activate its existing
                 # window instead of failing focus after a 5s poll.
-                activated = False
+                target = None
                 try:
                     for _ in range(2 if existing else 10):
                         new = [w for w in self._visible_window_ids()
                                if w not in before]
                         if new:
-                            self._activate_window(new[-1])
-                            self._expected_window = new[-1]
-                            activated = True
+                            target = new[-1]
                             break
                         time.sleep(0.5)
                 except Exception:
                     pass
-                if not activated:
-                    target = None
+                if target is None:
                     try:
                         visible = set(self._visible_window_ids())
                     except Exception:
@@ -1375,17 +1477,19 @@ class X11InputBackend:
                             target = self._find_app_window(app)
                         except Exception:
                             target = None
-                    if target:
-                        try:
-                            self._activate_window(target)
-                            self._expected_window = target
-                            activated = True
-                        except Exception:
-                            pass
-                try:
-                    self._track_focus()
-                except Exception:
-                    pass  # focus is best-effort; launch already succeeded
+                if target:
+                    try:
+                        self._activate_window(target)
+                        self._expected_window = target
+                    except Exception:
+                        pass
+                else:
+                    # Focus is best-effort; don't keep a stale target from a
+                    # previous app when the launched window was not detected.
+                    try:
+                        self._track_focus()
+                    except Exception:
+                        pass
 
         _launch_app(app, on_phase)
 
