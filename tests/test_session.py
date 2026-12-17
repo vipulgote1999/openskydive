@@ -36,6 +36,79 @@ class StubProvider:
         return remaining[:1]
 
 
+class TestCompletionSettle(unittest.TestCase):
+    def test_navigation_actions_get_long_settle(self):
+        from openskydive.session import _completion_settle_seconds
+        for action in (
+                Action("open_url", {"url": "https://example.com"}),
+                Action("open_app", {"app": "Google Chrome"}),
+                Action("activate_window", {"title": "Chrome"})):
+            self.assertEqual(_completion_settle_seconds([action]), 3.5)
+
+    def test_typed_url_or_query_then_return_gets_long_settle(self):
+        from openskydive.session import _completion_settle_seconds
+        for keys in (["Return"], ["enter"], ["KP_Enter"]):
+            actions = [
+                Action("key", {"keys": ["ctrl", "l"]}),
+                Action("type", {"text": "https://en.wikipedia.org"}),
+                Action("key", {"keys": keys}),
+            ]
+            self.assertEqual(_completion_settle_seconds(actions), 3.5,
+                             keys)
+        search = [
+            Action("click", {"x": 560, "y": 184}),
+            Action("type", {"text": "Excalidraw"}),
+            Action("key", {"keys": ["Return"]}),
+        ]
+        self.assertEqual(_completion_settle_seconds(search), 3.5)
+
+    def test_non_navigation_completion_keeps_short_settle(self):
+        from openskydive.session import _completion_settle_seconds
+        self.assertEqual(_completion_settle_seconds([
+            Action("click", {"x": 10, "y": 10}),
+        ]), 0.35)
+        self.assertEqual(_completion_settle_seconds([
+            Action("type", {"text": "hello"}),
+            Action("key", {"keys": ["Tab"]}),
+        ]), 0.35)
+        self.assertEqual(_completion_settle_seconds([]), 0.35)
+
+    def test_session_uses_navigation_settle_before_verification(self):
+        from openskydive.session import _completion_settle_seconds
+        from openskydive.verify import VerificationResult
+
+        actions = [
+            Action("type", {"text": "https://en.wikipedia.org"}),
+            Action("key", {"keys": ["Return"]}),
+        ]
+
+        class Provider:
+            name = "stub"
+            def plan(self, instruction, frame, history):
+                left = [a for a in actions
+                        if a.describe() not in history]
+                return left[:1]
+
+        class Verifier:
+            name = "fake"
+            backend = "fake"
+            def verify(self, *a, **k):
+                return VerificationResult(verified=True, reason="ok",
+                                          confidence=0.99, backend="fake")
+
+        s, _backend = make_session(
+            provider=Provider(), verifier=Verifier(),
+            instant_commands=False)
+        seen = []
+        def fake_fresh(buffer, current, *, settle_s=0.35):
+            seen.append(settle_s)
+            return current
+        s._fresh_verification_frame = fake_fresh
+        result = s.run_instruction("search the web")
+        self.assertTrue(result.verified)
+        self.assertIn(_completion_settle_seconds(actions), seen)
+
+
 class TestSession(unittest.TestCase):
     def test_sync_provider_pointer_forwards_real_cursor_norm(self):
         # Dexter's obs state previously always saw (0.5, 0.5); the
