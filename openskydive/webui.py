@@ -2460,8 +2460,8 @@ def run_web_gui(session, listen_mode: str | None = None, *,
         }, level=logging.WARNING)
         server.stop()
         raise BackendUnavailable(
-            "web GUI requires DISPLAY (or WAYLAND_DISPLAY) to open a "
-            "browser window; Tk fallback needs tkinter + DISPLAY")
+            "web GUI requires DISPLAY (or WAYLAND_DISPLAY) to open the "
+            "Chrome/Chromium Flight Deck window")
     browser = browser or find_browser()
     if not browser:
         _log_webui("browser_error", {
@@ -2472,7 +2472,7 @@ def run_web_gui(session, listen_mode: str | None = None, *,
         server.stop()
         raise BackendUnavailable(
             "no Chrome/Chromium browser found to open the OpenSkydive web "
-            "UI (install google-chrome or chromium, or use --gui-backend tk)")
+            "UI (install google-chrome or chromium)")
 
     profile = tempfile.mkdtemp(prefix="openskydive-webui-")
     proc = None
