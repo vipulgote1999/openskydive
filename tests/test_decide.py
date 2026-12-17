@@ -1018,6 +1018,87 @@ class TestVoiceGate(unittest.TestCase):
         self.assertIn("[redacted]", r.error)
         self.assertEqual(cache, {})
 
+    def test_incomplete_partials_fail_closed_on_decider_errors(self):
+        from openskydive.decide import voice_gate
+        secret = "sk-supersecretvalue123456"
+        for text in ("I want you to", "can you", "open", "please"):
+            with self.subTest(text=text, case="exception"):
+                d = _GateFake(fail=RuntimeError(
+                    f"HTTPError 500 Authorization: Bearer {secret}"))
+                cache = {}
+                r = run(voice_gate(d, text, cache=cache))
+                self.assertFalse(r.verdict)
+                self.assertIn("fail-closed", r.reason)
+                self.assertIn("incomplete voice request", r.reason)
+                self.assertIsNotNone(r.error)
+                self.assertNotIn(secret, r.error)
+                self.assertNotIn(secret, r.reason)
+                self.assertIn("[redacted]", r.error)
+                self.assertFalse(r.cached)
+                self.assertEqual(cache, {})
+
+            malformed_cases = (
+                ("missing", dict(drop="intent_complete")),
+                ("duplicate", dict(duplicate="addressed_to_agent")),
+                ("out_of_range", dict(raw=[
+                    Answer("addressed_to_agent", "predicate",
+                           probability=1.1),
+                    Answer("intent_complete", "predicate", probability=0.9),
+                ])),
+            )
+            for label, kwargs in malformed_cases:
+                with self.subTest(text=text, case=label):
+                    d = _GateFake(**kwargs)
+                    cache = {}
+                    r = run(voice_gate(d, text, cache=cache))
+                    self.assertFalse(r.verdict)
+                    self.assertIn("fail-closed", r.reason)
+                    self.assertIsNotNone(r.error)
+                    self.assertFalse(r.cached)
+                    self.assertEqual(cache, {})
+
+    def test_actionable_request_still_fails_open_on_decider_errors(self):
+        from openskydive.decide import voice_gate
+        secret = "sk-supersecretvalue123456"
+        d = _GateFake(fail=RuntimeError(
+            f"HTTPError 500 Authorization: Bearer {secret}"))
+        cache = {}
+        r = run(voice_gate(d, "open editor", cache=cache))
+        self.assertTrue(r.verdict)
+        self.assertIn("fail-open", r.reason)
+        self.assertNotIn(secret, r.error)
+        self.assertEqual(cache, {})
+        bad = _GateFake(raw=[
+            Answer("addressed_to_agent", "predicate", probability=1.1),
+            Answer("intent_complete", "predicate", probability=0.9),
+        ])
+        self.assertTrue(run(voice_gate(bad, "open editor")).verdict)
+
+    def test_sync_loop_fallback_applies_incomplete_check(self):
+        from openskydive.decide import voice_gate_sync
+        secret = "sk-supersecretvalue123456"
+
+        async def call_sync(text):
+            with mock.patch(
+                "openskydive.decide.asyncio.run",
+                side_effect=RuntimeError(
+                    f"event loop failure Authorization: Bearer {secret}"),
+            ):
+                return voice_gate_sync(_GateFake(), text)
+
+        blocked = run(call_sync("I want you to"))
+        self.assertFalse(blocked.verdict)
+        self.assertIn("fail-closed", blocked.reason)
+        self.assertIn("incomplete voice request", blocked.reason)
+        self.assertNotIn(secret, blocked.error)
+        self.assertNotIn(secret, blocked.reason)
+        self.assertIn("[redacted]", blocked.error)
+        allowed = run(call_sync("open editor"))
+        self.assertTrue(allowed.verdict)
+        self.assertIn("fail-open", allowed.reason)
+        self.assertNotIn(secret, allowed.error)
+        self.assertIn("[redacted]", allowed.error)
+
     def test_per_decider_threshold_and_sync_wrapper(self):
         from openskydive.decide import VoiceGateResult, voice_gate_sync
 
