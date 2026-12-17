@@ -724,6 +724,52 @@ class TestGuiVoiceGating(unittest.TestCase):
                 self.assertEqual(status["backend"], "unavailable")
                 self.assertIn("unavailable", status["label"].lower())
 
+    def test_repeated_voice_status_does_not_spam_discovery_logs(self):
+        from unittest import mock
+        from openskydive import gui_voice, hex_stt, logging_utils as lu
+        from openskydive.gui_voice import voice_status
+
+        with tempfile.TemporaryDirectory() as d:
+            tmp = Path(d)
+            bin_dir = tmp / "bin"
+            bin_dir.mkdir()
+            _write_shim(bin_dir / "hex", "print('{}')\n")
+            _write_shim(bin_dir / "arecord", "pass\n")
+            models = tmp / "models"
+            models.mkdir()
+            (models / "parakeet-unified-en-0.6b-Q8_0.gguf").write_bytes(
+                b"gguf")
+            log_state = object()
+            with _patched_env(
+                    {"PATH": str(bin_dir), "HEX_MODELS_DIR": str(models)},
+                    ("HEX_BIN", "HEX_STT_MODEL", "OPENSKYDIVE_GUI_STT",
+                     "OPENSKYDIVE_RECORD_STREAM_CMD")), \
+                    mock.patch.object(lu, "get_logging_state",
+                                      return_value=log_state), \
+                    mock.patch.object(hex_stt, "_logging_active",
+                                      return_value=True), \
+                    mock.patch.object(gui_voice, "_logging_active",
+                                      return_value=True), \
+                    mock.patch.object(hex_stt, "_log_stt_event") as stt_log, \
+                    mock.patch.object(gui_voice, "_log_voice") as voice_log:
+                for _ in range(20):
+                    status = voice_status()
+                self.assertTrue(status["available"])
+                self.assertEqual(status["backend"], "hex")
+                names = [c.args[0] for c in stt_log.call_args_list]
+                self.assertEqual(names.count("availability"), 1)
+                self.assertEqual(names.count("hex_discovery"), 1)
+                self.assertEqual(names.count("model_discovery"), 1)
+                voice_names = [c.args[0] for c in voice_log.call_args_list]
+                self.assertEqual(voice_names.count("voice_status"), 1)
+
+                with mock.patch.dict(os.environ, {"PATH": ""}):
+                    changed = voice_status()
+                self.assertFalse(changed["available"])
+                self.assertEqual(changed["backend"], "unavailable")
+                voice_names = [c.args[0] for c in voice_log.call_args_list]
+                self.assertEqual(voice_names.count("voice_status"), 2)
+
 
 class TestListenShortcutStatus(unittest.TestCase):
     def test_unavailable_reports_reason_without_display(self):
