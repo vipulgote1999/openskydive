@@ -225,6 +225,62 @@ class TestEscalatingVerifier(unittest.TestCase):
         self.assertTrue(r2.verified)
         self.assertEqual(calls["fallback"], 1)
 
+    def test_quoted_literal_forces_llm_recheck_even_if_primary_approves(self):
+        from openskydive.verify import EscalatingVerifier, VerificationResult
+        calls = {"fallback": 0}
+
+        class Primary:
+            name = "ollaya"
+            backend = "ollaya:m"
+            def verify(self, *a, **k):
+                return VerificationResult(verified=True, reason="blank slide",
+                                          confidence=0.78, backend="ollaya:m")
+
+        class Fallback:
+            name = "openai-compatible"
+            backend = "openai-compatible:x"
+            def verify(self, *a, **k):
+                calls["fallback"] += 1
+                return VerificationResult(
+                    verified=False,
+                    reason="title placeholder is still 'Click to add Title'",
+                    confidence=0.98, backend="openai-compatible:x")
+
+        instruction = ("Open LibreOffice Impress, type 'OpenSkydive Title "
+                       "Test 48' into the slide title placeholder labeled "
+                       "'Click to add Title', and confirm that the title text "
+                       "is visible in that placeholder.")
+        v = EscalatingVerifier(Primary(), Fallback())
+        r = v.verify(instruction)
+        self.assertFalse(r.verified)
+        self.assertEqual(calls["fallback"], 1)
+        self.assertIn("Click to add Title", r.reason)
+
+    def test_named_placeholder_forces_llm_recheck_without_quoted_text(self):
+        from openskydive.verify import EscalatingVerifier, VerificationResult
+        calls = {"fallback": 0}
+
+        class Primary:
+            name = "ollaya"
+            backend = "ollaya:m"
+            def verify(self, *a, **k):
+                return VerificationResult(verified=True, reason="looks done",
+                                          confidence=0.9, backend="ollaya:m")
+
+        class Fallback:
+            name = "openai-compatible"
+            backend = "openai-compatible:x"
+            def verify(self, *a, **k):
+                calls["fallback"] += 1
+                return VerificationResult(verified=False, reason="blank",
+                                          confidence=0.95,
+                                          backend="openai-compatible:x")
+
+        v = EscalatingVerifier(Primary(), Fallback())
+        r = v.verify("Type hello into the title placeholder")
+        self.assertFalse(r.verified)
+        self.assertEqual(calls["fallback"], 1)
+
     def test_explicit_cell_strict_recheck_error_fails_closed(self):
         from openskydive.verify import EscalatingVerifier, VerificationResult
 
