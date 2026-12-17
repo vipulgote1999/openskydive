@@ -1180,6 +1180,26 @@ class TestPlannedHybridProvider(unittest.TestCase):
         self.assertEqual([(a.kind, a.args["url"]) for a in acts],
                          [("open_url", "http://127.0.0.1:18080/page2")])
 
+    def test_evince_pdf_fast_path_opens_file_via_chooser(self):
+        from openskydive.providers import (
+            _fast_browser_actions, _fast_evince_actions,
+        )
+        acts = _fast_browser_actions(
+            "Open Document Viewer (Evince), open the PDF "
+            "/tmp/opencode/e2e/real42.pdf, and confirm the text "
+            "'OpenSkydive PDF Test 42' is visible.")
+        self.assertIsNotNone(acts)
+        self.assertEqual(acts[0].kind, "open_app")
+        self.assertEqual(acts[0].args["app"], "Evince")
+        keys = [a.args["keys"] for a in acts if a.kind == "key"]
+        self.assertIn(["ctrl", "o"], keys)
+        self.assertIn(["ctrl", "l"], keys)
+        self.assertIn(["Return"], keys)
+        typed = [a.args["text"] for a in acts if a.kind == "type"]
+        self.assertEqual(typed, ["/tmp/opencode/e2e/real42.pdf"])
+        self.assertIsNone(_fast_evince_actions(
+            "Open Files (Nemo), rename notes.txt to new.txt"))
+
     def test_explicit_site_search_builds_results_url_not_homepage(self):
         from openskydive.providers import _fast_browser_actions
         acts = _fast_browser_actions(
