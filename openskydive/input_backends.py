@@ -777,7 +777,8 @@ class SyntheticInputBackend:
     def drag(self, x1, y1, x2, y2):
         self.mouse_down(1)
         try:
-            self._record(Action("drag", {"x": x2, "y": y2}, self.name))
+            self._record(Action("drag", {"x1": x1, "y1": y1,
+                                          "x": x2, "y": y2}, self.name))
         finally:
             self.mouse_up(1)
     def scroll(self, direction, amount=3, x=None, y=None):

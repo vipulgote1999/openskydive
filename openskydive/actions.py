@@ -234,6 +234,21 @@ class Action:
     def _validate_fields(self):
         if self.kind not in KINDS:
             raise ValueError(f"unknown action kind: {self.kind!r}")
+        if self.kind == "drag":
+            # Models commonly spell drag endpoints as x2/y2 (or from_/to_);
+            # normalize to the canonical x1,y1 -> x,y schema before
+            # validation/execution and strip aliases so executors never
+            # KeyError on a legal-looking drag.
+            _aliases = (
+                ("x2", "x"), ("y2", "y"), ("end_x", "x"), ("end_y", "y"),
+                ("from_x", "x1"), ("from_y", "y1"),
+                ("start_x", "x1"), ("start_y", "y1"),
+            )
+            for alias, target in _aliases:
+                if alias in self.args:
+                    value = self.args.pop(alias)
+                    if target not in self.args:
+                        self.args[target] = value
         for axis in ("x", "y", "x1", "y1"):
             if axis in self.args:
                 v = self.args[axis]
@@ -241,6 +256,11 @@ class Action:
                     raise TypeError(f"action {axis} must be an int, got {v!r}")
                 if v < 0:
                     raise ValueError(f"action {axis} must be >= 0")
+        if self.kind == "drag" and any(
+                k not in self.args for k in ("x1", "y1", "x", "y")):
+            raise ValueError(
+                "drag action needs start coordinates x1,y1 and end "
+                "coordinates x,y (or x2,y2)")
         if self.kind == "activate_window":
             title = self.args.get("title")
             if not isinstance(title, str):
