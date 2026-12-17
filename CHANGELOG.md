@@ -1,5 +1,23 @@
 # Changelog
 
+## [0.3.4]
+
+### Performance and correctness
+- X11 window enumeration now uses one `wmctrl -l` call (~3 ms vs ~63 ms via
+  xdotool per-window lookup) with xdotool fallback; launch/dialog readiness
+  polling runs every 100 ms without shortening timeout budgets.
+- Shortened deterministic fast paths with short post-launch settles and
+  bounded Save / Open Document / Excalidraw window-title + file-exists
+  conditions. Live action-path improvements: Writer 6.83→2.99 s,
+  Impress 6.17→3.50 s, xed 8.19→2.90 s, Nemo 5.92→2.90 s,
+  Evince 4.38→1.89 s, cold Calc 4.95→1.62 s, Calculator 3.06→1.29 s,
+  Excalidraw 13.73→8.65 s. End-to-end verified Writer/Calc CLI runs: 7 s
+  each, verified attempt 1.
+- Fixed app-window reuse matching: WM_CLASS now requires a whole component
+  match, preventing LibreOffice Calc from focusing GNOME Calculator via the
+  `calc` substring; title fallback uses word boundaries.
+- Full headless suite: **1533 tests OK (skipped=43)**.
+
 ## [0.3.3]
 
 ### Performance and responsiveness
