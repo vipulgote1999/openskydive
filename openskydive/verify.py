@@ -28,6 +28,7 @@ import json
 import math
 import os
 import re
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -73,6 +74,7 @@ def _safe_log_endpoint(url, secret: str = "") -> str:
 
 __all__ = [
     "HeuristicVerifier",
+    "OllayaVerifier",
     "OpenAICompatibleVerifier",
     "VerificationError",
     "VerificationResult",
@@ -837,6 +839,275 @@ class OpenAICompatibleVerifier:
                     pass
 
 
+class OllayaVerifier:
+    """Fast local visual verifier using Ollaya's vision decision models.
+
+    Defaults to ``d1:3b-vision`` on the user-level Ollaya 0.18 daemon
+    (``http://127.0.0.1:11436``); override with ``OPENSKYDIVE_OLLAYA_VISION_URL``
+    / ``OPENSKYDIVE_OLLAYA_URL``.  It sends the downscaled PNG frame plus a
+    compact task/action state and asks two typed questions (completion
+    probability + screen status); completion requires both high probability
+    and a ``completed`` choice, so low-confidence screens are not accepted.
+    """
+
+    name = "ollaya"
+
+    def __init__(
+        self,
+        model: str = "d1:3b-vision",
+        base_url: str | None = None,
+        timeout: float = 20.0,
+        threshold: float | None = None,
+        max_image_width: int = 960,
+        transport: Callable[[dict[str, Any]], Any] | None = None,
+    ) -> None:
+        self.model = str(model or "d1:3b-vision").strip() or "d1:3b-vision"
+        self.base_url = str(
+            base_url
+            or os.environ.get("OPENSKYDIVE_OLLAYA_VISION_URL")
+            or os.environ.get("OPENSKYDIVE_OLLAYA_URL")
+            or "http://127.0.0.1:11436"
+        ).strip().rstrip("/")
+        self.timeout = float(timeout or 20.0)
+        if threshold is None:
+            try:
+                threshold = float(os.environ.get(
+                    "OPENSKYDIVE_OLLAYA_VERIFIER_THRESHOLD", "0.72"))
+            except Exception:
+                threshold = 0.72
+        self.threshold = float(threshold)
+        self.max_image_width = int(max_image_width or 0)
+        self._transport = transport
+        self.api_key = os.environ.get("OLLAYA_API_KEY", "").strip()
+        self._lock = threading.Lock()
+
+    @property
+    def backend(self) -> str:
+        return f"ollaya:{self.model}"
+
+    def _image_data_url(self, frame: Any) -> str | None:
+        if frame is None:
+            return None
+        pixels = getattr(frame, "pixels", None)
+        encoded = getattr(frame, "encoded", None)
+        if not pixels and not encoded:
+            return None
+        try:
+            from PIL import Image
+            import io as _io
+            if pixels and getattr(frame, "width", 0) and getattr(frame, "height", 0):
+                w, h = int(frame.width), int(frame.height)
+                raw = bytes(pixels)
+                if len(raw) < w * h * 3:
+                    return None
+                im = Image.frombytes("RGB", (w, h), raw[:w * h * 3])
+            else:
+                im = Image.open(_io.BytesIO(bytes(encoded))).convert("RGB")
+            if self.max_image_width and im.width > self.max_image_width:
+                im = im.copy()
+                im.thumbnail((self.max_image_width, self.max_image_width),
+                             Image.LANCZOS)
+            buf = _io.BytesIO()
+            im.save(buf, "PNG")
+            return "data:image/png;base64," + base64.b64encode(
+                buf.getvalue()).decode("ascii")
+        except Exception:
+            return None
+
+    @staticmethod
+    def _state_text(instruction: str, history, result_events) -> str:
+        lines = [f"Task: {str(instruction or '')[:600]}"]
+        recent = [str(h) for h in list(history or [])[-20:]]
+        executed = [h for h in recent
+                    if not h.startswith(("FAILED:", "Verifier rejected"))]
+        if executed:
+            lines.append("Recent actions:")
+            lines.extend(f"- {h[:180]}" for h in executed[-12:])
+        failures = [h for h in recent if h.startswith("FAILED:")]
+        if failures:
+            lines.append("Failed attempts (not completion evidence):")
+            lines.extend(f"- {h[:180]}" for h in failures[-6:])
+        for ev in list(result_events or [])[-12:]:
+            kind = (ev.get("kind") if isinstance(ev, dict)
+                    else getattr(ev, "kind", ""))
+            text = (ev.get("text") if isinstance(ev, dict)
+                    else getattr(ev, "text", ""))
+            if str(kind) in ("dry-run", "blocked", "guide-refused",
+                             "verify-error", "action-failed", "unverified"):
+                lines.append(f"- {kind}: {str(text or '')[:160]}")
+        lines.append("Check the latest screenshot: is the requested final "
+                     "result actually achieved and visible? Merely opening an "
+                     "app, page or URL is not completion.")
+        return "\n".join(lines)[:2800]
+
+    def _build_payload(self, instruction, frame, history, result_events):
+        image_url = self._image_data_url(frame)
+        if image_url is None:
+            raise VerificationError(
+                "Ollaya vision verifier needs a screenshot frame (no image "
+                "available to send)")
+        questions = {
+            "completed": {
+                "type": "noul",
+                "instructions": (
+                    "The requested task is visibly completed on screen, not "
+                    "paused, halfway, or failed."),
+            },
+            "status": {
+                "type": "choice",
+                "instructions": "What is the state of the task on screen?",
+                "criteria": {
+                    "completed": "requested result achieved and visibly active",
+                    "in_progress": "partial progress, still loading or mid-task",
+                    "paused": "target opened but inactive/paused",
+                    "failed": "error or wrong screen",
+                },
+            },
+        }
+        payload = {
+            "model": self.model,
+            "state": self._state_text(instruction, history, result_events),
+            "images": [image_url],
+            "questions": questions,
+            "keep_alive": "5m",
+        }
+        return payload, questions
+
+    def _post(self, payload: dict[str, Any]) -> dict[str, Any]:
+        if self._transport is not None:
+            out = self._transport(payload)
+            if not isinstance(out, dict):
+                raise VerificationError("ollaya verifier returned non-object")
+            return out
+        req = urllib.request.Request(
+            self.base_url + "/api/decide",
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        if self.api_key:
+            req.add_header("Authorization", f"Bearer {self.api_key}")
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+                return json.loads(resp.read().decode("utf-8", "replace"))
+        except urllib.error.HTTPError as exc:
+            try:
+                raw = exc.read(2048)
+                if isinstance(raw, (bytes, bytearray)):
+                    raw = bytes(raw).decode("utf-8", "replace")
+                body = redact(str(raw), extra=(self.api_key,))[:240]
+            except Exception:
+                body = ""
+            raise VerificationError(
+                f"ollaya verifier HTTP {exc.code}"
+                + (f": {body}" if body else "")) from exc
+        except urllib.error.URLError as exc:
+            raise VerificationError(
+                "ollaya verifier request failed: "
+                + redact(str(getattr(exc, "reason", exc)),
+                         extra=(self.api_key,))) from exc
+        except Exception as exc:
+            raise VerificationError(
+                "ollaya verifier failed: "
+                + redact(f"{type(exc).__name__}: {exc}",
+                         extra=(self.api_key,))) from exc
+
+    def verify(
+        self,
+        instruction: str,
+        frame: Any = None,
+        history: list[str] | None = None,
+        result_events: list[Any] | None = None,
+        attempts: int = 1,
+    ) -> VerificationResult:
+        active = _logging_active()
+        start = time.perf_counter()
+        call_id = _logging_utils.new_call_id() if active else None
+        payload = response = None
+        error_for_log = None
+        result = None
+        try:
+            payload, questions = self._build_payload(
+                instruction, frame, history, result_events)
+            response = self._post(payload)
+            answers = response.get("answers") if isinstance(response, dict) else None
+            if not isinstance(answers, dict):
+                raise VerificationError(
+                    "ollaya verifier response missing answers object")
+            comp = answers.get("completed") or {}
+            noul = comp.get("noul") if isinstance(comp, dict) else None
+            if isinstance(noul, bool) or not isinstance(noul, (int, float)) \
+                    or not math.isfinite(float(noul)) \
+                    or not 0.0 <= float(noul) <= 1.0:
+                raise VerificationError(
+                    "ollaya verifier response has invalid completed probability")
+            noul = float(noul)
+            status = answers.get("status") or {}
+            choice = str(status.get("choice") or "") if isinstance(status, dict) else ""
+            conf = status.get("confidence") if isinstance(status, dict) else None
+            try:
+                conf = float(conf) if conf is not None and not isinstance(conf, bool) else None
+            except Exception:
+                conf = None
+            probs = status.get("probabilities") if isinstance(status, dict) else None
+            verified = bool(noul >= self.threshold and choice == "completed")
+            if verified:
+                reason = (
+                    f"Ollaya vision {self.model}: requested result visibly "
+                    f"achieved on screen (completed={noul:.2f}, status={choice}, "
+                    f"confidence={conf if conf is not None else 0:.2f})")
+            else:
+                reason = (
+                    f"Ollaya vision {self.model}: completion not confirmed — "
+                    f"status={choice or 'unknown'}"
+                    + (f" (confidence {conf:.2f})" if conf is not None else "")
+                    + f", completed probability {noul:.2f} "
+                    f"(threshold {self.threshold:.2f})")
+                if probs and isinstance(probs, dict):
+                    try:
+                        reason += " [" + ", ".join(
+                            f"{k}={float(v):.2f}" for k, v in probs.items()) + "]"
+                    except Exception:
+                        pass
+            result = VerificationResult(
+                verified=verified, reason=reason,
+                confidence=noul, backend=self.backend,
+                latency_ms=(time.perf_counter() - start) * 1000.0)
+            return result
+        except Exception as exc:
+            error_for_log = redact(
+                str(exc) if isinstance(exc, VerificationError)
+                else f"{type(exc).__name__}: {exc}",
+                extra=(self.api_key,))
+            if isinstance(exc, VerificationError):
+                raise
+            raise VerificationError(error_for_log) from exc
+        finally:
+            if active:
+                try:
+                    _logging_utils.log_model_call(
+                        "verifier.ollaya",
+                        model=self.model,
+                        backend="ollaya",
+                        endpoint=_safe_log_endpoint(
+                            self.base_url + "/api/decide", self.api_key),
+                        request=payload,
+                        response=response,
+                        duration_ms=(time.perf_counter() - start) * 1000.0,
+                        status="error" if error_for_log is not None else "ok",
+                        error=error_for_log,
+                        extra={
+                            "attempts": attempts,
+                            "threshold": self.threshold,
+                            "max_image_width": self.max_image_width,
+                            "vision": True,
+                        },
+                        call_id=call_id,
+                    )
+                except Exception:
+                    pass
+
+
 # ---------------------------------------------------------------------------
 # Configuration helper
 
@@ -867,6 +1138,19 @@ def resolve_verifier(
         return None
     if lowered in ("heuristic", "local"):
         return HeuristicVerifier()
+
+    if lowered == "ollaya" or lowered.startswith("ollaya:"):
+        model_override = (
+            cleaned[len("ollaya") + 1:].strip()
+            if lowered.startswith("ollaya:")
+            else ""
+        )
+        if lowered.startswith("ollaya:") and not model_override:
+            raise ValueError("verifier model after ':' must not be empty")
+        return OllayaVerifier(
+            model=model_override or "d1:3b-vision",
+            transport=transport,
+        )
 
     prefix = "openai-compatible"
     if lowered == prefix or lowered.startswith(prefix + ":"):

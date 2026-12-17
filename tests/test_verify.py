@@ -10,6 +10,7 @@ from unittest import mock
 from openskydive.frames import SyntheticFrameSource
 from openskydive.verify import (
     HeuristicVerifier,
+    OllayaVerifier,
     OpenAICompatibleVerifier,
     VerificationError,
     VerificationResult,
@@ -158,6 +159,87 @@ class TestHeuristicVerifier(unittest.TestCase):
         # Events, when supplied, take precedence over history.
         r = v.verify("task", history=["click 1 1"], result_events=[])
         self.assertFalse(r.verified)
+
+
+class TestOllayaVerifier(unittest.TestCase):
+    def _answers(self, noul, choice="completed", conf=0.6):
+        return {"answers": {
+            "completed": {"type": "noul", "noul": noul},
+            "status": {"type": "choice", "choice": choice,
+                       "confidence": conf,
+                       "probabilities": {choice: conf}},
+        }}
+
+    def test_resolve_default_model(self):
+        v = resolve_verifier("ollaya")
+        self.assertIsInstance(v, OllayaVerifier)
+        self.assertEqual(v.model, "d1:3b-vision")
+        v2 = resolve_verifier("ollaya:d1:3b-vision")
+        self.assertEqual(v2.model, "d1:3b-vision")
+        with self.assertRaises(ValueError):
+            resolve_verifier("ollaya:")
+
+    def test_approved_completion_needs_probability_and_status(self):
+        seen = []
+
+        def transport(payload):
+            seen.append(payload)
+            return self._answers(0.82, "completed", 0.63)
+
+        frame = SyntheticFrameSource(640, 400).grab(1)
+        v = OllayaVerifier("d1:3b-vision", transport=transport)
+        r = v.verify("play lofi video", frame=frame,
+                     history=["open_url url='https://youtube.com'"],
+                     result_events=[{"kind": "executed", "text": "click"}])
+        self.assertTrue(r.verified)
+        self.assertIn("completed=0.82", r.reason)
+        self.assertEqual(r.backend, "ollaya:d1:3b-vision")
+        payload = seen[0]
+        self.assertEqual(payload["model"], "d1:3b-vision")
+        self.assertEqual(len(payload["images"]), 1)
+        self.assertTrue(payload["images"][0].startswith("data:image/png;base64,"))
+        self.assertEqual(payload["questions"]["completed"]["type"], "noul")
+        self.assertEqual(payload["questions"]["status"]["type"], "choice")
+        self.assertIn("play lofi video", payload["state"])
+
+    def test_low_probability_or_paused_status_is_not_verified(self):
+        frame = SyntheticFrameSource(640, 400).grab(1)
+        for noul, choice in ((0.65, "completed"), (0.95, "paused"),
+                             (0.95, "failed")):
+            with self.subTest(noul=noul, choice=choice):
+                v = OllayaVerifier(
+                    transport=lambda p, n=noul, c=choice: self._answers(n, c))
+                r = v.verify("task", frame=frame)
+                self.assertFalse(r.verified)
+                self.assertIn("not confirmed", r.reason)
+
+    def test_image_downscaled_to_max_width(self):
+        import io
+        from PIL import Image
+        seen = []
+
+        def transport(payload):
+            seen.append(payload)
+            return self._answers(0.8, "completed")
+
+        w, h = 1920, 1080
+        frame = type("F", (), {"width": w, "height": h, "pixels": b"\x80" * (w * h * 3),
+                               "encoded": None})()
+        v = OllayaVerifier(transport=transport, max_image_width=960)
+        v.verify("task", frame=frame)
+        url = seen[0]["images"][0]
+        raw = base64.b64decode(url.split(",", 1)[1])
+        im = Image.open(io.BytesIO(raw))
+        self.assertLessEqual(im.width, 960)
+
+    def test_missing_frame_or_bad_response_raises_verification_error(self):
+        v = OllayaVerifier(transport=lambda p: self._answers(0.8))
+        with self.assertRaises(VerificationError):
+            v.verify("task", frame=None)
+        bad = OllayaVerifier(transport=lambda p: {"answers": {}})
+        frame = SyntheticFrameSource(320, 200).grab(1)
+        with self.assertRaises(VerificationError):
+            bad.verify("task", frame=frame)
 
 
 class TestOpenAICompatibleVerifier(unittest.TestCase):
