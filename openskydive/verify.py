@@ -272,9 +272,12 @@ class HeuristicVerifier:
             if planner_done:
                 return done(
                     VerificationResult(
-                        verified=True,
-                        reason="actions completed and planner reported done",
-                        confidence=0.6,
+                        verified=False,
+                        reason=(
+                            "planner reported done but completion is not visually "
+                            "confirmed; verify every requested outcome is visible"
+                        ),
+                        confidence=0.25,
                         backend=self.name,
                     )
                 )

@@ -78,16 +78,17 @@ class TestHeuristicVerifier(unittest.TestCase):
         self.assertFalse(r.verified)
         self.assertIn("boom", r.reason)
 
-    def test_planner_done_success(self):
+    def test_planner_done_not_visually_confirmed(self):
         v = HeuristicVerifier()
         events = [
             SimpleNamespace(kind="executed", text="risk=1"),
             SimpleNamespace(kind="planner-done", text="planner returned no further actions"),
         ]
         r = v.verify("task", result_events=events)
-        self.assertTrue(r.verified)
-        self.assertEqual(r.reason, "actions completed and planner reported done")
-        self.assertAlmostEqual(r.confidence, 0.6)
+        self.assertFalse(r.verified)
+        self.assertIn("planner reported done", r.reason)
+        self.assertIn("not visually confirmed", r.reason)
+        self.assertAlmostEqual(r.confidence, 0.25)
         self.assertEqual(r.backend, "heuristic")
 
     def test_actions_without_planner_done_is_false(self):
@@ -98,13 +99,15 @@ class TestHeuristicVerifier(unittest.TestCase):
 
     def test_dict_events_and_dry_run_preview_is_not_completion_evidence(self):
         v = HeuristicVerifier()
-        # Dict events with a real executed action + planner-done still pass.
+        # Dict events with a real executed action + planner-done are still
+        # not visually confirmed by the heuristic verifier.
         events = [
             {"kind": "executed", "text": "click"},
             {"kind": "planner-done", "text": "done"},
         ]
         r = v.verify("task", result_events=events)
-        self.assertTrue(r.verified)
+        self.assertFalse(r.verified)
+        self.assertIn("not visually confirmed", r.reason)
 
         # A dry-run preview never counts as completion evidence, even with
         # executed overlay/speak actions and a planner-done claim.

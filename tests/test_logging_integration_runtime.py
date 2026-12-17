@@ -734,7 +734,7 @@ class LoggingIntegrationRuntimeTests(unittest.TestCase):
             ],
             attempts=1,
         )
-        self.assertTrue(verdict.verified)
+        self.assertFalse(verdict.verified)
         decisions = [
             r for r in self.lines()
             if r["type"] == "decision"
@@ -744,14 +744,13 @@ class LoggingIntegrationRuntimeTests(unittest.TestCase):
         dec = decisions[-1]
         d = dec["data"]
         self.assertEqual(d["backend"], "heuristic")
-        self.assertEqual(d["reason"],
-                         "actions completed and planner reported done")
-        self.assertAlmostEqual(d["probability"], 0.6)
+        self.assertIn("not visually confirmed", d["reason"])
+        self.assertAlmostEqual(d["probability"], 0.25)
         self.assertGreaterEqual(d["duration_ms"], 0.0)
         self.assertIn("questions", d)
         self.assertIn("state", d)
         self.assertIn("answers", d)
-        self.assertEqual(d["answers"]["verified"], True)
+        self.assertEqual(d["answers"]["verified"], False)
         self.assertIn("event_kinds", d["state"])
 
     # -- Actions / input backends ---------------------------------------

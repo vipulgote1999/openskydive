@@ -462,7 +462,7 @@ class TestSessionVerification(unittest.TestCase):
         self.assertIn("Mode context: dry-run preview", text)
         self.assertIn("Planner reported done", text)
 
-    def test_overlay_and_speak_emit_executed_and_heuristic_verifies(self):
+    def test_overlay_and_speak_emit_executed_but_heuristic_needs_visual_confirmation(self):
         actions = [
             Action("speak", {"text": "hello"}, "p"),
             Action("annotate", {
@@ -477,16 +477,16 @@ class TestSessionVerification(unittest.TestCase):
                 provider = ScriptedProvider([[action], []])
                 s, backend = make_session(
                     provider=provider, verifier=verifier,
-                    instant_commands=False)
+                    instant_commands=False, max_re_verifications=0)
                 r = s.run_instruction(f"do {action.kind}")
                 self.assertEqual(backend.executed, [])
                 executed = [e for e in r.events if e.kind == "executed"]
                 self.assertEqual(len(executed), 1)
                 self.assertEqual(executed[0].action, action.describe())
                 self.assertTrue(executed[0].text.startswith("risk="))
-                self.assertTrue(r.verified)
-                self.assertIsNone(r.stopped_by)
-                self.assertIn("planner-done", kinds(r))
+                self.assertFalse(r.verified)
+                self.assertEqual(r.stopped_by, "unverified")
+                self.assertIn("not visually confirmed", (r.verification_reason or "").lower())
 
     def test_steer_pending_before_verify_applies_steer_instead(self):
         verdict = VerificationResult(
@@ -796,19 +796,20 @@ class TestAudioVerificationAndModes(unittest.TestCase):
         self.assertNotIn("planner-done", kinds(r2))
         self.assertIn("dry-run", r2.verification_reason.lower())
 
-    def test_audio_executed_event_and_heuristic_verifies(self):
+    def test_audio_executed_event_but_heuristic_needs_visual_confirmation(self):
         action = Action("speak", {"text": "hello"}, "a")
         provider = AudioProvider([action])
         s, backend = make_session(
-            provider=provider, verifier=HeuristicVerifier())
+            provider=provider, verifier=HeuristicVerifier(),
+            max_re_verifications=0)
         r = s.run_audio_instruction([b"\x01"])
         self.assertEqual(backend.executed, [])
         executed = [e for e in r.events if e.kind == "executed"]
         self.assertEqual(len(executed), 1)
         self.assertEqual(executed[0].action, action.describe())
-        self.assertTrue(r.verified)
-        self.assertIsNone(r.stopped_by)
-        self.assertIn("planner-done", kinds(r))
+        self.assertFalse(r.verified)
+        self.assertEqual(r.stopped_by, "unverified")
+        self.assertIn("not visually confirmed", (r.verification_reason or "").lower())
 
     def test_audio_pending_steer_defers_verification(self):
         class SteerAudioProvider:

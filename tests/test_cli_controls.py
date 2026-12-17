@@ -362,11 +362,12 @@ class TestCliControls(unittest.TestCase):
             code, out, err = run([
                 "--display-backend", "synthetic", "--backend", "mock",
                 "--verify", "heuristic",
+                "--max-re-verifications", "0",
                 "--instruction", "click at 42,77",
             ])
         self.assertEqual(code, 0, err)
         self.assertIn("(verifier: heuristic)", out)
-        self.assertIn("planner-done", out)
+        self.assertIn("not visually confirmed", out.lower())
 
 
 if __name__ == "__main__":
