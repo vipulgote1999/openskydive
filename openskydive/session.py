@@ -2465,6 +2465,12 @@ class AgentSession:
                                 # let the loop continue (model can recover).
                                 backend_failed = True
                                 fail_reason = str(exc)
+                            except Exception as exc:
+                                # Never crash the whole session on a bad
+                                # action/backend error: record action-failed
+                                # so the planner can recover on the next frame.
+                                backend_failed = True
+                                fail_reason = _safe_text_for_log(exc) or type(exc).__name__
                         if backend_failed:
                             fail_entry = (
                                 f"FAILED: {action.describe()} — {fail_reason}")
