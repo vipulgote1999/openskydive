@@ -94,12 +94,14 @@ class TestInputBackends(unittest.TestCase):
         backend = ib.X11InputBackend()
         tried = []
 
-        def fake_run(argv, stdin_text=None, **kw):
-            tried.append(argv[1])
+        def _gtk_launch_fake(app):
+            cands = ib._app_candidates(app)
+            tried.append(cands[0])
             if len(tried) == 1:
+                # first candidate failed; next candidate is still tried
                 raise ib.BackendUnavailable("gtk-launch failed (2): no such app")
 
-        with patch.object(ib, "_run", side_effect=fake_run):
+        with patch.object(ib, "_gtk_launch", side_effect=_gtk_launch_fake):
             backend.open_app("Google Chrome")
         self.assertEqual(tried[0], "google-chrome")
         self.assertGreaterEqual(len(tried), 1)
@@ -140,19 +142,26 @@ class TestInputBackends(unittest.TestCase):
         with _p("openskydive.input_backends.time.sleep", lambda s: None):
             self.assertFalse(backend._focus_new_window(set()))
 
-    def test_gtk_launch_timeout_counts_as_started(self):
-        # Cold LibreOffice launch exceeds the tool timeout after the
-        # app process spawned; that is "started", not failure —
-        # focus polling then waits for its window.
+    def test_gtk_launch_slow_process_detaches_without_blocking(self):
+        # gtk-launch stayed alive ~30s on this desktop while apps
+        # started; after a short wait, detach and let focus polling
+        # find the window instead of stalling the action loop.
+        import time as _time
         from unittest.mock import patch
         import openskydive.input_backends as ib
 
-        def fake_run(argv, stdin_text=None, timeout=10):
-            raise ib.BackendUnavailable("gtk-launch timed out after 30s")
+        class FakeProc:
+            def wait(self, timeout=None):
+                if timeout is not None:
+                    raise ib.subprocess.TimeoutExpired(["gtk-launch"], timeout)
+                _time.sleep(0.01)
+                return 0
 
-        with patch.object(ib, "_run", side_effect=fake_run), \
+        t0 = _time.monotonic()
+        with patch.object(ib.subprocess, "Popen", return_value=FakeProc()), \
              patch.object(ib.shutil, "which", return_value="/usr/bin/gtk-launch"):
-            ib._gtk_launch("LibreOffice Calc")  # must not raise
+            ib._gtk_launch("LibreOffice Calc")  # must not raise or block
+        self.assertLess(_time.monotonic() - t0, 1.0)
 
     def test_press_key_normalizes_key_names(self):
         # Live models emit uppercase keysym names ("TAB", "ENTER")

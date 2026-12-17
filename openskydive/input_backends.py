@@ -20,6 +20,7 @@ import os
 import shutil
 import re
 import subprocess
+import threading
 import time
 import webbrowser
 
@@ -475,26 +476,46 @@ def _launch_app(app, on_phase=None) -> str:
 
 
 def _gtk_launch(app) -> None:
-    """Launch via gtk-launch, trying each candidate desktop id."""
+    """Launch via gtk-launch, trying each candidate desktop id.
+
+    gtk-launch can stay alive for ~30s on this desktop while the app
+    starts (live: every Nemo/xed open_app stalled exactly 30s waiting
+    for the subprocess timeout).  Wait briefly for a fast error (invalid
+    desktop id), then detach and let the caller's focus poll find the
+    app's window.
+    """
     if not shutil.which("gtk-launch"):
         raise BackendUnavailable("gtk-launch not found; cannot launch apps.")
     candidates = _app_candidates(app)
     errors = []
     for cand in candidates:
         try:
-            # Cold starts (LibreOffice first launch) exceed the usual
-            # 10 s tool timeout; launching is allowed longer. A launch
-            # timeout means the app process spawned but is still
-            # starting (gtk-launch waits on it) — treat as started and
-            # let the caller's focus poll wait for its window.
-            _run(["gtk-launch", cand], timeout=30)
+            proc = subprocess.Popen(
+                ["gtk-launch", cand],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+        except FileNotFoundError:
+            raise BackendUnavailable("gtk-launch not found; cannot launch apps.")
+        except OSError as exc:
+            errors.append(f"gtk-launch failed to start: {exc}")
+            continue
+        try:
+            rc = proc.wait(timeout=2.0)
+        except subprocess.TimeoutExpired:
+            # App launch is in progress; reap the helper in the
+            # background instead of blocking ~30s in the action loop.
+            threading.Thread(target=proc.wait, daemon=True).start()
             return
-        except BackendUnavailable as exc:
-            if "timed out" in str(exc):
-                return
-            errors.append(str(exc))
+        if rc == 0:
+            return
+        errors.append(f"gtk-launch failed ({rc}) for {cand}")
+    detail = f" ({errors[-1]})" if errors else ""
     raise BackendUnavailable(
-        f"gtk-launch: no such application {app!r} (tried {candidates})")
+        f"gtk-launch: no such application {app!r} (tried {candidates})"
+        f"{detail}")
 
 
 _KEY_ALIASES = {
