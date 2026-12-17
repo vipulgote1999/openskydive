@@ -684,6 +684,12 @@ Transport = Callable[[dict[str, Any]], dict[str, Any]]
 _SYSTEM_PROMPT = (
     "Answer each question using only JSON of the form "
     '{"answers": {<question name>: value}}. '
+    "Instructions may come from noisy speech-to-text or fast typing and "
+    "contain typos, filler words, phonetic spellings, split/joined words or "
+    "harmless transcription noise. Judge what the user intends by meaning: "
+    "do not reject a clear actionable request solely because of such mistakes, "
+    "and treat nonsense/filler fragments as noise when an obvious intent is "
+    "present. "
     'For a predicate answer {"probability": number from 0 to 1}. '
     'For a choice answer {"choice": one of the options}. '
     'For a score answer {"score": number from 0 to levels-1}. '
