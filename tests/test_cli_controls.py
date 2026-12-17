@@ -260,6 +260,11 @@ class TestCliControls(unittest.TestCase):
         self.assertIsInstance(session.config.verifier, HeuristicVerifier)
         self.assertIn("verifier: heuristic", notices)
 
+    def test_max_steps_flag_overrides_default(self):
+        with clean_verify_env():
+            session, _ = build_from_args(verify="off", max_steps=42)
+        self.assertEqual(session.config.max_steps, 42)
+
     def test_max_re_verifications_explicit_zero(self):
         with clean_verify_env():
             session, _ = build_from_args(
