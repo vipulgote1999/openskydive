@@ -1,6 +1,12 @@
 import math
+import os
+import stat
 import struct
+import sys
+import tempfile
 import unittest
+from pathlib import Path
+from unittest import mock
 
 from openskydive.voice import (
     audio_utterances, chunk_level, is_stop_utterance, tapped_chunks,
@@ -89,6 +95,44 @@ class TestAudioUtteranceVAD(unittest.TestCase):
         self.assertEqual(len(utterances[0]), 1)
         self.assertGreaterEqual(len(utterances[0][0]), 3000 * 2)
         self.assertGreaterEqual(len(utterances[1][0]), 120 * 16 * 2 - 64)
+
+class TestSpeechOutputResolution(unittest.TestCase):
+    def test_resolution_tracks_path_and_logs_only_on_change(self):
+        from openskydive import voice
+
+        with tempfile.TemporaryDirectory() as d:
+            tmp = Path(d)
+            bin_dir = tmp / "bin"
+            bin_dir.mkdir()
+            espeak = bin_dir / "espeak"
+            espeak.write_text(f"#!{sys.executable}\npass\n")
+            espeak.chmod(espeak.stat().st_mode | stat.S_IXUSR)
+            empty_bin = tmp / "empty"
+            empty_bin.mkdir()
+            log_state = object()
+            with mock.patch.dict(os.environ, {"PATH": str(bin_dir)}), \
+                    mock.patch.object(voice, "_logging_active",
+                                      return_value=True), \
+                    mock.patch.object(voice._logging_utils,
+                                      "get_logging_state",
+                                      return_value=log_state), \
+                    mock.patch.object(voice, "_log_voice") as log:
+                for _ in range(15):
+                    out, notice = voice.resolve_speech_output()
+                    self.assertEqual(out.argv[0], "espeak")
+                    self.assertIn("espeak", notice)
+                self.assertEqual(log.call_count, 1)
+                self.assertEqual(log.call_args.args[0],
+                                 "speech_output_resolution")
+                self.assertTrue(log.call_args.args[1]["available"])
+
+                with mock.patch.dict(os.environ, {"PATH": str(empty_bin)}):
+                    out, notice = voice.resolve_speech_output()
+                self.assertIsInstance(out, voice.NullSpeechOutput)
+                self.assertIn("unavailable", notice)
+                self.assertEqual(log.call_count, 2)
+                self.assertFalse(log.call_args.args[1]["available"])
+
 
 if __name__ == "__main__":
     unittest.main()
