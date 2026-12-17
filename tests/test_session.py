@@ -481,6 +481,25 @@ class TestSession(unittest.TestCase):
         self.assertEqual(len(r.executed), 3)
         self.assertIn("repeat-limit", [e.kind for e in r.events])
 
+    def test_repeat_limit_counts_jittered_clicks_within_tolerance(self):
+        # Live Gmail failure: Dexter returned 1222,181 / 1222,182 / 1222,183
+        # for the same dead click; 1px jitter must not evade the repeat cap.
+        class JitterClick:
+            name = "jitter-click"
+
+            def __init__(self):
+                self.i = 0
+
+            def plan(self, instruction, frame, history):
+                self.i += 1
+                return [Action("click", {"x": 1222, "y": 180 + self.i},
+                               "jitter-click")]
+
+        s, _ = make_session(provider=JitterClick(), max_identical_repeats=3)
+        r = s.run_instruction("click compose")
+        self.assertEqual(r.stopped_by, "repeat-limit")
+        self.assertEqual(len(r.executed), 3)
+
     def test_two_identical_clicks_do_not_trip_repeat_limit(self):
         # Legitimate repetition under the cap completes normally.
         class ClickTwice:

@@ -41,6 +41,28 @@ _NON_DESKTOP_KINDS = frozenset(
 _REPEAT_EXEMPT_KINDS = frozenset({"move", "wait"})
 
 
+def _repeat_signature(action) -> str:
+    """Comparable key for repeat-loop detection.
+
+    Pointer clicks with coordinates within an 8px grid cell are treated as
+    the same action so grounding jitter (e.g. Dexter returning 1222,181 then
+    1222,182 for the same dead click) cannot evade the repeat backstop.
+    """
+    try:
+        if action.kind in ("click", "double_click", "right_click"):
+            a = action.args or {}
+            if "x" in a and "y" in a:
+                gx = int(round(float(a["x"]) / 8.0))
+                gy = int(round(float(a["y"]) / 8.0))
+                return f"{action.kind}@{gx},{gy}"
+    except Exception:
+        pass
+    try:
+        return action.describe()
+    except Exception:
+        return str(action.kind)
+
+
 @dataclass
 class Event:
     kind: str
@@ -2083,10 +2105,11 @@ class AgentSession:
                         result, "dry-run",
                         "would execute — dry-run mode sent no input", action)
                     if action.kind not in _REPEAT_EXEMPT_KINDS:
-                        if action.describe() == last_desc:
+                        sig = _repeat_signature(action)
+                        if sig == last_desc:
                             repeat_count += 1
                         else:
-                            last_desc = action.describe()
+                            last_desc = sig
                             repeat_count = 1
                         if (self.config.max_identical_repeats > 0
                                 and repeat_count >= self.config.max_identical_repeats):
@@ -2170,10 +2193,11 @@ class AgentSession:
                             # (a looping live model) stop deterministically
                             # instead of burning steps until max_steps/deadline.
                             if action.kind not in _REPEAT_EXEMPT_KINDS:
-                                if action.describe() == last_desc:
+                                sig = _repeat_signature(action)
+                                if sig == last_desc:
                                     repeat_count += 1
                                 else:
-                                    last_desc = action.describe()
+                                    last_desc = sig
                                     repeat_count = 1
                                 if (self.config.max_identical_repeats > 0
                                         and repeat_count >= self.config.max_identical_repeats):
@@ -2275,7 +2299,7 @@ class AgentSession:
                     result.stopped_by = "repeat-limit"
                     self._event(result, "repeat-limit",
                                 f"stopped after {repeat_count} identical "
-                                f"consecutive actions: {last_desc}")
+                                f"consecutive actions: {action.describe()}")
                     break
                 if steps >= self.config.max_steps:
                     self._event(result, "max-steps", f"stopped after {steps} steps")
