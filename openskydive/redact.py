@@ -99,19 +99,85 @@ _PATTERNS: list[tuple[re.Pattern[str], str]] = [
         ),
         MARK,
     ),
-    # Generic key/value assignments outside URLs: api_key=..., x-api-key: ...,
-    # password=..., client_secret=...
+    # AWS access key IDs (AKIA..., ASIA..., etc.).
+    (re.compile(r"\b(?:AKIA|ASIA|AIDA|AROA|AIPA|ANPA|ANVA|ASCA)"
+                r"[A-Z0-9]{16}\b"), MARK),
+    # Cookie / Set-Cookie header values (also JSON-quoted keys).  Values
+    # shorter than six characters are ordinary words, not credentials.
     (
         re.compile(
-            r"\b((?:x-api-key|x-goog-api-key|api[_-]?key|apikey"
-            r"|access[_-]?token|refresh[_-]?token|client[_-]?secret"
+            r"\b((?:set[_-]?)?cookie[\"']?\s*[:=]\s*)"
+            r"([\"']?)"
+            r"(?=\S[^\r\n\"']{5,})"
+            r"(?!(?:Bearer|Basic)\b)"
+            r"[^\r\n\"']+",
+            re.I,
+        ),
+        r"\1\2" + MARK,
+    ),
+    # Generic key/value assignments outside URLs: api_key=..., x-api-key: ...,
+    # password=..., client_secret=..., private_key=..., auth_token=...,
+    # session_token=..., AWS access/secret key labels, etc.  A label plus
+    # separator is required and the value must be at least 6 characters so
+    # prose such as "password is too short" stays intact.
+    (
+        re.compile(
+            r"\b((?:x-api-key|x-goog-api-key|x-auth-token|x-access-token"
+            r"|api[_-]?key|apikey"
+            r"|private[_-]?key|secret[_-]?key"
+            r"|(?:aws[_-]?)?secret[_-]?access[_-]?key"
+            r"|aws[_-]?access[_-]?key(?:[_-]?id)?"
+            r"|access[_-]?key(?:[_-]?id)?"
+            r"|access[_-]?token|refresh[_-]?token|auth[_-]?token"
+            r"|session[_-]?token|private[_-]?token"
+            r"|client[_-]?secret"
             r"|password|passwd)[\"']?\s*[:=]\s*[\"']?)"
-            r"(?!(?:Bearer|Basic)\b)[^\s\"';,&}]+",
+            r"(?!(?:Bearer|Basic)\b)"
+            r"(?=[^\s\"';,&}]{6,})"
+            r"[^\s\"';,&}]+",
             re.I,
         ),
         r"\1" + MARK,
     ),
 ]
+
+# Multi-line PEM private-key blocks (RSA, EC, OPENSSH, ENCRYPTED, PGP, ...).
+_PEM_BEGIN_RE = re.compile(
+    r"-----BEGIN [A-Z0-9 ]*?PRIVATE KEY(?: BLOCK)?-----",
+    re.I,
+)
+_PEM_END_RE = re.compile(
+    r"-----END [A-Z0-9 ]*?PRIVATE KEY(?: BLOCK)?-----",
+    re.I,
+)
+
+
+def _scrub_pem(text: str) -> str:
+    """Scrub PEM/OpenSSH/PGP private-key blocks in a single linear pass.
+
+    Both complete ``BEGIN ... END`` blocks and an unterminated trailing key
+    tail (for example a truncated provider error body) are replaced with
+    :data:`MARK`.  Public keys and certificates are left untouched.
+    """
+    upper = text.upper()
+    if "-----BEGIN " not in upper or "PRIVATE KEY" not in upper:
+        return text
+    out: list[str] = []
+    pos = 0
+    n = len(text)
+    while pos < n:
+        begin = _PEM_BEGIN_RE.search(text, pos)
+        if begin is None:
+            out.append(text[pos:])
+            break
+        out.append(text[pos:begin.start()])
+        end = _PEM_END_RE.search(text, begin.end())
+        out.append(MARK)
+        if end is None:
+            pos = n
+        else:
+            pos = end.end()
+    return "".join(out)
 
 
 def remember_env(name: str) -> None:
@@ -198,6 +264,7 @@ def redact(text: str, extra: Iterable[str] = ()) -> str:
             text = text.replace(value, MARK)
 
     text = _scrub_urls(text)
+    text = _scrub_pem(text)
     for pattern, replacement in _PATTERNS:
         text = pattern.sub(replacement, text)
     return text
