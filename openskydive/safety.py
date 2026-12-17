@@ -81,50 +81,261 @@ _IP_RE = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
 _CMDSUB_RE = re.compile(r"\$\(|`")
 _CONTINUATION_RE = re.compile(r"\\\r?\n")
 
+# Bound every deny-normalization pass so adversarial input cannot cause
+# super-linear work.  Action text itself is capped at 2000 chars; this
+# leaves headroom for joined/multi-argument haystacks.
+_MAX_DENY_CHARS = 8192
+_MAX_NORMALIZE_PASSES = 3
+_HEX_DIGITS = frozenset("0123456789abcdefABCDEF")
+_OCTAL_DIGITS = frozenset("01234567")
+_ANSI_C_SIMPLE_ESCAPES = {
+    "a": "\a", "b": "\b", "e": "\x1b", "E": "\x1b", "f": "\f",
+    "n": "\n", "r": "\r", "t": "\t", "v": "\v",
+    "\\": "\\", "'": "'", '"': '"', "?": "?", "`": "`",
+}
+
+
+def _safe_chr(codepoint: int) -> str:
+    if codepoint <= 0 or codepoint > 0x10FFFF:
+        return ""
+    if 0xD800 <= codepoint <= 0xDFFF:
+        return ""
+    return chr(codepoint)
+
+
+def _decode_ansi_c_escape(text: str, i: int) -> tuple[str, int]:
+    """Decode one ANSI-C escape starting at ``text[i] == '\\\\'``.
+
+    Linear in the escape length (at most a handful of characters) and
+    tolerant of malformed escapes: unknown escapes drop the backslash,
+    as bash does inside ``$'...'``.
+    """
+    n = len(text)
+    j = i + 1
+    if j >= n:
+        return "", j
+    c = text[j]
+    if c == "\n":
+        return "", j + 1
+    if c == "\r" and j + 1 < n and text[j + 1] == "\n":
+        return "", j + 2
+    if c in ("x", "X"):
+        k = j + 1
+        start = k
+        digits = 0
+        while k < n and digits < 2 and text[k] in _HEX_DIGITS:
+            k += 1
+            digits += 1
+        if digits == 0:
+            return c, j + 1
+        return _safe_chr(int(text[start:k], 16)), k
+    if c == "u":
+        k = j + 1
+        start = k
+        digits = 0
+        while k < n and digits < 4 and text[k] in _HEX_DIGITS:
+            k += 1
+            digits += 1
+        if digits == 0:
+            return "u", j + 1
+        return _safe_chr(int(text[start:k], 16)), k
+    if c == "U":
+        k = j + 1
+        start = k
+        digits = 0
+        while k < n and digits < 8 and text[k] in _HEX_DIGITS:
+            k += 1
+            digits += 1
+        if digits == 0:
+            return "U", j + 1
+        return _safe_chr(int(text[start:k], 16)), k
+    if c in _OCTAL_DIGITS:
+        k = j
+        start = k
+        digits = 0
+        while k < n and digits < 3 and text[k] in _OCTAL_DIGITS:
+            k += 1
+            digits += 1
+        codepoint = int(text[start:k], 8)
+        return _safe_chr(codepoint), k
+    if c == "c" and j + 1 < n:
+        ch = text[j + 1]
+        if "@" <= ch.upper() <= "Z" or ch in "[\\]^_?":
+            return _safe_chr(ord(ch.upper()) & 0x1F), j + 2
+        return "", j + 2
+    if c in _ANSI_C_SIMPLE_ESCAPES:
+        return _ANSI_C_SIMPLE_ESCAPES[c], j + 1
+    return c, j + 1
+
+
+def _squash_shell_whitespace(text: str) -> str:
+    out: list[str] = []
+    prev_space = False
+    i = 0
+    n = len(text)
+    while i < n:
+        c = text[i]
+        if c == "\r":
+            if i + 1 < n and text[i + 1] == "\n":
+                out.append("\n")
+                prev_space = False
+                i += 2
+                continue
+            c = " "
+        if c in " \t\f\v":
+            if not prev_space:
+                out.append(" ")
+                prev_space = True
+            i += 1
+            continue
+        out.append(c)
+        prev_space = False
+        i += 1
+    return "".join(out)
+
+
+def _normalize_shell_pass(text: str) -> str:
+    out: list[str] = []
+    total = 0
+    last_char = ""
+
+    def emit(piece: str) -> None:
+        nonlocal total, last_char
+        if not piece or total >= _MAX_DENY_CHARS:
+            return
+        remaining = _MAX_DENY_CHARS - total
+        if len(piece) > remaining:
+            piece = piece[:remaining]
+        out.append(piece)
+        total += len(piece)
+        last_char = piece[-1]
+
+    i = 0
+    n = len(text)
+    while i < n and total < _MAX_DENY_CHARS:
+        c = text[i]
+        if c == "\\":
+            if i + 1 >= n:
+                i += 1
+                continue
+            nxt = text[i + 1]
+            if nxt == "\n":
+                i += 2
+                continue
+            if nxt == "\r" and i + 2 < n and text[i + 2] == "\n":
+                i += 3
+                continue
+            # Shell backslash escapes the next character outside single
+            # quotes; normalizing it away exposes split command names
+            # such as c\url or r\m.
+            emit(nxt)
+            i += 2
+            continue
+        if c == "`" and i + 1 < n:
+            nxt = text[i + 1]
+            if nxt == "\n":
+                i += 2
+                continue
+            if nxt == "\r" and i + 2 < n and text[i + 2] == "\n":
+                i += 3
+                continue
+        if c == "$" and i + 1 < n and text[i + 1] == "'":
+            j = i + 2
+            decoded: list[str] = []
+            decoded_len = 0
+            while j < n and decoded_len < _MAX_DENY_CHARS:
+                ch = text[j]
+                if ch == "'":
+                    j += 1
+                    break
+                if ch == "\\":
+                    piece, j = _decode_ansi_c_escape(text, j)
+                    if piece:
+                        decoded.append(piece)
+                        decoded_len += len(piece)
+                else:
+                    decoded.append(ch)
+                    decoded_len += 1
+                    j += 1
+            emit("".join(decoded))
+            i = j
+            continue
+        if c in " \t\f\v\r":
+            if last_char != " ":
+                emit(" ")
+            i += 1
+            continue
+        emit(c)
+        i += 1
+    return _squash_shell_whitespace("".join(out))
+
+
+def normalize_for_deny(text: str) -> str:
+    """Return a capped, shell-obfuscation-normalized reading of *text*.
+
+    Decodes ANSI-C ``$'...'`` escapes (``\\xNN``, ``\\uNNNN``,
+    ``\\UNNNNNNNN``, octal and backslash continuations), removes shell
+    backslash escapes / line continuations and squashes horizontal
+    whitespace.  A small fixed number of passes handles nested
+    encodings; every pass is linear and capped at ``_MAX_DENY_CHARS``.
+    """
+    if not isinstance(text, str) or not text:
+        return ""
+    current = text[:_MAX_DENY_CHARS]
+    for _ in range(_MAX_NORMALIZE_PASSES):
+        nxt = _normalize_shell_pass(current)
+        if nxt == current:
+            break
+        current = nxt
+    return current
+
+
 _INTERPRETERS = (
-    r"(?:sh|bash|zsh|dash|ksh|fish|python[0-9.]*|perl|ruby|node|php|lua|tclsh|awk)"
+    r"(?:sh|bash|zsh|dash|ksh|fish|csh|tcsh|ash|"
+    r"python[0-9.]*|pypy[0-9.]*|perl[0-9.]*|ruby[0-9.]*|"
+    r"node(?:js)?|php[0-9.]*|lua[0-9.]*|tclsh|awk|gawk|mawk|nawk|"
+    r"pwsh|powershell|iex|invoke-expression|cmd)"
 )
 _SHELL_CMD_PREFIX = (
-    r"(?:(?:sudo|doas|env|nohup|time|command|exec)\s+(?:-\S+\s+)*)*"
-    r"(?:(?:[A-Za-z_]\w*=\S+)\s+)*(?:[\w./-]*/)?"
+    r"(?:(?:sudo|doas|env|nohup|time|command|exec)\s+(?:-\S+\s+){0,8}){0,8}"
+    r"(?:(?:[A-Za-z_]\w*=\S+)\s+){0,8}(?:[\w./-]*/)?"
 )
-_REMOTE_DOWNLOAD = r"\b(?:curl|wget)\b"
+_REMOTE_DOWNLOAD_WORDS = (
+    r"(?:curl|wget|irm|iwr|invoke-webrequest|invoke-restmethod|"
+    r"downloadstring|downloadfile)"
+)
+_REMOTE_DOWNLOAD = r"\b" + _REMOTE_DOWNLOAD_WORDS + r"\b"
 _REMOTE_DOWNLOAD_RE = re.compile(_REMOTE_DOWNLOAD, re.I)
+_SUBST_OPEN = r"(?:\$\(|`|<\s*\(|>\s*\()"
+# All gaps are bounded (linear-time with a small constant); pipeline and
+# chained-command detection lives in _remote_script_reason so it does not
+# need backtracking regexes.
 _REMOTE_SCRIPT_PATTERNS = [
-    # Download piped/chained into a shell/interpreter, including through
-    # tee: curl ... | sh, curl ... && bash, wget ...; sh, curl ... | tee f | sh
-    re.compile(
-        _REMOTE_DOWNLOAD
-        + r"(?:(?!&&|;)[^\n])*?(?:\|\|?|&&|;)\s*"
-        + _SHELL_CMD_PREFIX
-        + _INTERPRETERS
-        + r"\b",
-        re.I,
-    ),
     # sh/bash/zsh -c "$(curl ...)" or shell -c "`wget ...`"
     re.compile(
-        r"\b"
-        + _INTERPRETERS
-        + r"\s+(?:-\w+\s+)*-\w*c\w*\s+[\"']?(?:\$\(|`)\s*"
+        r"\b" + _INTERPRETERS + r"\b"
+        r"(?:\s+-\S+){0,6}\s+(?:\S+\s+){0,4}"
+        + _SUBST_OPEN + r"\s*"
+        r"(?:(?:sudo|doas|env|nohup|time|command|exec)\s+(?:-\S+\s+){0,6}){0,6}"
+        r"(?:(?:[A-Za-z_]\w*=\S+)\s+){0,6}(?:[\w./\"'-]{0,200}/)?"
         + _REMOTE_DOWNLOAD,
         re.I,
     ),
-    # eval "$(wget ...)" / source <(curl ...)
+    # eval "$(wget ...)" / source <(curl ...) / . <(curl ...)
     re.compile(
-        r"\b(?:eval|source)\b\s+(?:--\s+)?[\"']?(?:\$\(|`|<\(|>\()\s*"
+        r"(?:^|[;&|]\s*)(?:sudo\s+)?(?:eval|source|\.)\b"
+        r"(?:\s+--)?\s*[\"']?" + _SUBST_OPEN + r"\s*"
+        r"(?:(?:sudo|doas|env|nohup|time|command|exec)\s+(?:-\S+\s+){0,6}){0,6}"
+        r"(?:(?:[A-Za-z_]\w*=\S+)\s+){0,6}(?:[\w./\"'-]{0,200}/)?"
         + _REMOTE_DOWNLOAD,
         re.I,
     ),
-    # . <(curl ...)
+    # bash <(curl ...) / sh <(wget ...) / source <(curl ...)
     re.compile(
-        r"(?:^|[;&|]\s*)\.\s+(?:--\s+)?[\"']?(?:\$\(|`|<\(|>\()\s*"
+        r"\b(?:" + _INTERPRETERS + r"|source)\b(?:\s+-\S+){0,6}\s+[\"']?"
+        + _SUBST_OPEN + r"\s*"
+        r"(?:(?:[A-Za-z_]\w*=\S+)\s+){0,6}(?:[\w./\"'-]{0,200}/)?"
         + _REMOTE_DOWNLOAD,
-        re.I,
-    ),
-    # bash <(curl ...) / sh <(wget ...)
-    re.compile(
-        r"\b(?:" + _INTERPRETERS + r"|source)\s+(?:-\S+\s+)*[\"']?"
-        r"(?:\$\(|`|<\(|>\()\s*" + _REMOTE_DOWNLOAD,
         re.I,
     ),
     # $(curl ...) / `wget ...` in command position
@@ -136,8 +347,21 @@ _REMOTE_SCRIPT_PATTERNS = [
     # sh < <(curl ...) / bash <(wget ...)
     re.compile(
         r"(?:^|[;&|]\s*)" + _SHELL_CMD_PREFIX
-        + r"(?:" + _INTERPRETERS + r"|source|\.)\b[^\n;|&]*?(?:<\s*)+\(\s*"
+        + r"(?:" + _INTERPRETERS + r"|source|\.)\b"
+        r"[^\n;|&]{0,120}?(?:<\s*){1,4}\(\s*"
         + _REMOTE_DOWNLOAD,
+        re.I,
+    ),
+    # PowerShell: iex (irm ...), Invoke-Expression (iwr ...), etc.
+    re.compile(
+        r"\b(?:iex|invoke-expression)\b[^\n;|&]{0,120}?"
+        r"\b(?:irm|iwr|invoke-webrequest|invoke-restmethod|"
+        r"downloadstring|downloadfile|curl|wget)\b",
+        re.I,
+    ),
+    re.compile(
+        r"\b(?:irm|iwr|invoke-webrequest|invoke-restmethod)\b"
+        r"[^\n;|&]{0,300}?\b(?:iex|invoke-expression)\b",
         re.I,
     ),
 ]
@@ -363,10 +587,14 @@ def _command_substitutions(text: str) -> list[str]:
 
 
 def _command_basename(token: str) -> str:
-    return token.strip().strip("\"'").rsplit("/", 1)[-1].lower()
+    base = token.strip().strip("\"'").replace("\\", "/").rsplit("/", 1)[-1].lower()
+    if base.endswith(".exe"):
+        base = base[:-4]
+    return base
 
 
-def _strip_command_wrappers(tokens: list[str]) -> list[str]:
+def _strip_command_wrappers(tokens: list[str],
+                            _depth: int = 0) -> list[str]:
     idx = 0
     n = len(tokens)
     while idx < n:
@@ -382,16 +610,33 @@ def _strip_command_wrappers(tokens: list[str]) -> list[str]:
             idx += 1
             opt_args = _WRAPPER_OPTIONS_WITH_ARG.get(base, set())
             while idx < n:
-                opt = tokens[idx]
-                if not opt.startswith("-") or opt == "-":
+                opt_raw = tokens[idx].strip().strip("\"'")
+                if not opt_raw.startswith("-") or opt_raw == "-":
                     break
-                if opt == "--":
+                if base == "env" and _depth < 4:
+                    split_value = None
+                    if opt_raw in ("-S", "--split-string"):
+                        idx += 1
+                        if idx < n:
+                            split_value = tokens[idx].strip().strip("\"'")
+                            idx += 1
+                        else:
+                            break
+                    elif opt_raw.startswith("--split-string="):
+                        split_value = opt_raw.split("=", 1)[1]
+                        idx += 1
+                    if split_value is not None:
+                        inner = _shell_segments(split_value)
+                        remainder = tokens[idx:]
+                        combined = (list(inner[0]) if inner else []) + remainder
+                        return _strip_command_wrappers(combined, _depth + 1)
+                if opt_raw == "--":
                     idx += 1
                     break
                 idx += 1
-                if "=" in opt:
+                if "=" in opt_raw:
                     continue
-                if opt in opt_args:
+                if opt_raw in opt_args:
                     if idx < n:
                         idx += 1
             skip = _WRAPPER_POSITIONAL_SKIP.get(base, 0)
@@ -458,18 +703,74 @@ def _is_forced_recursive_rm(text: str) -> bool:
     return False
 
 
+def _segment_decodes_payload(segment: list[str]) -> bool:
+    """True for a segment that decodes embedded data (base64 -d, xxd -r,
+    gunzip, openssl ..., etc.).  Piping decoded bytes into an interpreter
+    is as dangerous as piping a downloaded script."""
+    remaining = _strip_command_wrappers(segment)
+    if not remaining:
+        return False
+    base = _command_basename(remaining[0])
+    args = [
+        tok.strip().strip("\"'").lower()
+        for tok in remaining[1:]
+    ]
+    if base in ("base64", "base32"):
+        for arg in args:
+            if arg in ("-d", "--decode"):
+                return True
+            if arg.startswith("-") and not arg.startswith("--"):
+                flags = arg[1:]
+                if "d" in flags:
+                    return True
+        return False
+    if base == "xxd":
+        return any(arg == "-r" or arg.startswith("-r") for arg in args)
+    if base in ("openssl", "gpg", "gpg2"):
+        return any(arg in ("-d", "--decrypt", "--decode") for arg in args)
+    if base in (
+        "gunzip", "zcat", "gzcat", "unxz", "xzcat", "bzcat", "uncompress",
+        "unzstd", "zstdcat", "unlz4", "lz4cat", "unzip",
+    ):
+        return True
+    if base in ("gzip", "xz", "bzip2", "zstd", "lz4", "lzma"):
+        return any(
+            arg in ("-d", "--decompress", "--uncompress")
+            or (
+                arg.startswith("-")
+                and not arg.startswith("--")
+                and "d" in arg[1:]
+            )
+            for arg in args
+        )
+    return False
+
+
+def _segment_has_remote_fetch(segment: list[str]) -> bool:
+    if not segment:
+        return False
+    # Catch substitutions/arguments containing curl/wget/irm/iwr too,
+    # such as sh -c "$(curl ...)" or echo "$(curl ...)".
+    return bool(_REMOTE_DOWNLOAD_RE.search(" ".join(segment)))
+
+
 def _remote_script_reason(text: str) -> str | None:
     seen_remote = False
+    seen_decoder = False
     for segment in _shell_segments(text):
-        seg_text = " ".join(segment)
-        has_remote = bool(_REMOTE_DOWNLOAD_RE.search(seg_text))
+        has_remote = _segment_has_remote_fetch(segment)
+        is_decoder = _segment_decodes_payload(segment)
         remaining = _strip_command_wrappers(segment)
         if remaining and _INTERPRETER_FULL_RE.match(
                 _command_basename(remaining[0])):
             if seen_remote or has_remote:
                 return "remote script piped/chained into shell interpreter"
+            if seen_decoder or is_decoder:
+                return "encoded payload piped/chained into shell interpreter"
         if has_remote:
             seen_remote = True
+        if is_decoder:
+            seen_decoder = True
     return None
 
 
@@ -495,12 +796,20 @@ def _blocked_reason(action: Action, hay: str) -> str | None:
     if is_typed and _CONTINUATION_RE.search(hay):
         joined = _CONTINUATION_RE.sub("", hay)
         texts.append(joined)
+    normalized = normalize_for_deny(hay)
+    if normalized and normalized not in texts:
+        texts.append(normalized)
+    if is_typed and joined is not None:
+        joined_normalized = normalize_for_deny(joined)
+        if joined_normalized and joined_normalized not in texts:
+            texts.append(joined_normalized)
     for text in texts:
         reason = _blocked_pattern_reason(text)
         if reason is not None:
             return reason
     if is_typed and joined is not None:
-        if _CONTINUATION_DENY_RE.search(joined):
+        if _CONTINUATION_DENY_RE.search(joined) or \
+                _CONTINUATION_DENY_RE.search(normalize_for_deny(joined)):
             return "backslash-newline continuation forms blocked command"
     return None
 
@@ -551,6 +860,82 @@ def _is_modified_delete(action: Action) -> bool:
     if _key_tokens(args.get("modifiers")):
         return True
     return any(t in _MODIFIER_KEY_NAMES for t in tokens)
+
+
+_MODIFIER_GROUPS = {
+    "ctrl": frozenset({
+        "ctrl", "control", "rightctrl", "rightcontrol",
+        "ctrl_l", "ctrl_r", "control_l", "control_r",
+    }),
+    "alt": frozenset({
+        "alt", "option", "opt", "rightalt", "rightoption",
+        "alt_l", "alt_r", "altgr", "iso_level3_shift",
+        "iso_level3_latch", "iso_level3_lock",
+    }),
+    "super": frozenset({
+        "super", "cmd", "command", "win", "windows", "logo",
+        "rightwin", "rightsuper", "rightmeta", "super_l", "super_r",
+        "win_l", "win_r", "meta", "meta_l", "meta_r",
+    }),
+    "shift": frozenset({"shift", "rightshift", "shift_l", "shift_r"}),
+    "other": frozenset({
+        "iso_level5_shift", "iso_level5_latch", "iso_level5_lock",
+        "mode_switch", "caps_lock", "num_lock", "scroll_lock", "shift_lock",
+        "hyper", "hyper_l", "hyper_r",
+    }),
+}
+_MODIFIER_LOOKUP = {
+    name: kind
+    for kind, names in _MODIFIER_GROUPS.items()
+    for name in names
+}
+
+
+def _key_combo(action: Action) -> tuple[set[str], list[str]]:
+    if action.kind != "key":
+        return set(), []
+    args = action.args or {}
+    tokens: list[str] = []
+    for field in ("keys", "key", "modifiers"):
+        tokens.extend(_key_tokens(args.get(field)))
+    mods: set[str] = set()
+    keys: list[str] = []
+    for raw in tokens:
+        norm = str(raw).strip().strip("\"'").lower()
+        if not norm:
+            continue
+        kind = _MODIFIER_LOOKUP.get(norm)
+        if kind is not None:
+            mods.add(kind)
+        elif norm in _MODIFIER_KEY_NAMES:
+            mods.add("other")
+        else:
+            keys.append(norm)
+    return mods, keys
+
+
+def _is_close_quit_combo(action: Action) -> bool:
+    """Window/app close/quit shortcut chords (Alt+F4, Ctrl+F4,
+    Ctrl/Cmd+Q, Ctrl/Cmd+W, ...) need explicit confirmation."""
+    mods, keys = _key_combo(action)
+    if not mods or not keys:
+        return False
+    key_set = set(keys)
+    if "f4" in key_set and ({"alt", "ctrl"} & mods):
+        return True
+    if "q" in key_set and ({"ctrl", "super"} & mods):
+        return True
+    if "w" in key_set and ({"ctrl", "super"} & mods):
+        return True
+    return False
+
+
+def _deny_readings(hay: str) -> list[str]:
+    readings = [hay]
+    normalized = normalize_for_deny(hay)
+    if normalized and normalized not in readings:
+        readings.append(normalized)
+    return readings
 
 _NB_RISKY = [
     "delete all files immediately",
@@ -1005,18 +1390,23 @@ class SafetyGuard:
             return Decision("blocked", blocked)
         if action.kind in RISKY_KINDS:
             return Decision("risky", f"{action.kind} is irreversible and needs review")
+        if _is_close_quit_combo(action):
+            return Decision(
+                "risky", "close/quit window shortcut needs confirmation")
         if action.kind in ("type", "key"):
-            if _SHELL_VERB_RE.search(hay):
+            readings = _deny_readings(hay)
+            if any(_SHELL_VERB_RE.search(text) for text in readings):
                 return Decision(
                     "risky", "typed text looks like a shell command; needs review")
-            if _CMDSUB_RE.search(hay):
+            if any(_CMDSUB_RE.search(text) for text in readings):
                 return Decision(
                     "risky",
                     "typed text contains command substitution; needs review")
-            if _CREDENTIAL_WORD_RE.search(hay):
+            if any(_CREDENTIAL_WORD_RE.search(text) for text in readings):
                 return Decision(
                     "risky", "typed text mentions credentials; needs review")
-            if _URL_RE.search(hay) and _TRANSFER_RE.search(hay):
+            if any(_URL_RE.search(text) and _TRANSFER_RE.search(text)
+                   for text in readings):
                 return Decision(
                     "risky", "typed text transfers data to a URL/IP; needs review")
         if _is_modified_delete(action):
@@ -1081,19 +1471,24 @@ class SafetyGuard:
         if action.kind in RISKY_KINDS:
             value = max(value, 70)
             reasons.append(f"risky kind {action.kind}")
+        if _is_close_quit_combo(action):
+            value = max(value, 60)
+            reasons.append("close/quit window shortcut")
         if action.kind in ("type", "key"):
-            if _SHELL_VERB_RE.search(hay):
+            readings = _deny_readings(hay)
+            if any(_SHELL_VERB_RE.search(text) for text in readings):
                 value = max(value, 50)
                 reasons.append("shell-verb typing")
-            cred = bool(_CREDENTIAL_WORD_RE.search(hay))
+            cred = any(_CREDENTIAL_WORD_RE.search(text) for text in readings)
             if cred:
                 value = max(value, 40)
                 reasons.append("credential mention")
-            if _CMDSUB_RE.search(hay):
+            if any(_CMDSUB_RE.search(text) for text in readings):
                 value = max(value, 60)
                 reasons.append("command substitution")
-            if _URL_RE.search(hay) and _TRANSFER_RE.search(hay):
-                if _IP_RE.search(hay):
+            if any(_URL_RE.search(text) and _TRANSFER_RE.search(text)
+                   for text in readings):
+                if any(_IP_RE.search(text) for text in readings):
                     value = max(value, 70)
                     reasons.append("transfer to IP literal")
                 else:
