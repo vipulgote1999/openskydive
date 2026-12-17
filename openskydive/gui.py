@@ -401,6 +401,23 @@ def _result_summary(result, *, demo_mock: bool = False) -> str:
             return (f"Demo/mock planner — not verified · "
                     f"{prefix} ({' · '.join(parts)})")
         return f"{prefix} ({' · '.join(parts)})"
+    if stopped:
+        # Any other stop (user stop, takeover/pause, deadline, max-steps,
+        # repeat-limit, provider timeout...) is not a completed task.
+        if not executed and not denied and not blocked:
+            err = _error_detail(result)
+            if err and err not in parts:
+                parts.append(err)
+        if stopped == "takeover":
+            prefix = "Paused"
+        elif stopped == "stop":
+            prefix = "Stopped"
+        else:
+            prefix = "Not completed"
+        if demo_mock:
+            return (f"Demo/mock planner — not verified · "
+                    f"{prefix} ({' · '.join(parts)})")
+        return f"{prefix} ({' · '.join(parts)})"
     if demo_mock:
         return (f"Demo/mock planner — not verified · "
                 f"Simulated ({' · '.join(parts)})")

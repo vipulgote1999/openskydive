@@ -30,7 +30,7 @@ class TestResultSummary(unittest.TestCase):
             "Done (1 executed · 1 denied · 1 blocked)")
         self.assertEqual(
             _result_summary(_result(executed=[], stopped_by="stop")),
-            "Done (0 executed · stopped: stop)")
+            "Stopped (0 executed · stopped: stop)")
         self.assertEqual(_result_summary("error: boom"), "error: boom")
 
     def test_verified_true_with_and_without_reason(self):

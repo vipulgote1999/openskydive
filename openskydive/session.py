@@ -2340,7 +2340,9 @@ class AgentSession:
                                 f"consecutive actions: {action.describe()}")
                     break
                 if steps >= self.config.max_steps:
-                    self._event(result, "max-steps", f"stopped after {steps} steps")
+                    result.stopped_by = "max-steps"
+                    self._event(result, "max-steps",
+                                f"stopped after {steps} steps (completion not verified)")
                     break
                 if pending:
                     # Chunk still executing: frames keep streaming in
