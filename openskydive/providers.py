@@ -51,6 +51,7 @@ import urllib.request
 from urllib.parse import parse_qsl, quote_plus, urlparse, urlsplit
 import uuid
 
+from . import __version__
 from . import logging_utils as _logging_utils
 from .actions import Action
 from .netpolicy import (
@@ -2955,7 +2956,7 @@ class DexterProvider:
             raise ProviderError("dexter provider is closed")
         self._vla_send(ws, msgpack, {
             "type": "config", "protocol_version": DEXTER_PROTOCOL_VERSION,
-            "package_version": "openskydive-0.2.0", "platform": "linux",
+            "package_version": f"openskydive-{__version__}", "platform": "linux",
             "features": []})
         cfg = self._vla_recv(ws, msgpack)
         if cfg.get("type") != "server_config":
@@ -4418,7 +4419,7 @@ def _probe_dexter_ws(url: str, timeout: float = 5.0) -> str:
                                    open_timeout=timeout)
         ws.send(msgpack.packb({
             "type": "config", "protocol_version": DEXTER_PROTOCOL_VERSION,
-            "package_version": "openskydive-0.2.0", "platform": "linux",
+            "package_version": f"openskydive-{__version__}", "platform": "linux",
             "features": []}))
         data = ws.recv(timeout=timeout)
     except Exception as exc:
