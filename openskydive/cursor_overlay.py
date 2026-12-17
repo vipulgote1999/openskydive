@@ -1,7 +1,13 @@
 """Stateful, system-wide cursor overlay (Freefall-style companion cursor).
 
-Standalone module: pure state machine + headless renderer + optional
-X11/Tk overlay.  Stdlib-only at runtime.
+Pure state machine + headless renderer + optional X11/Tk overlay.  The
+overlay cursor is OpenSkydive's own independent cursor by default: the OS
+pointer is sampled once at startup only to place it initially, then it
+moves only when actions carry target coordinates (``track_pointer=True`` or
+``OPENSKYDIVE_CURSOR_TRACK_POINTER=1`` opts into legacy follow-pointer mode).
+Pillow renders the anti-aliased RGBA bitmap (coral droplet, rings, glyphs,
+capsule) and X11 either composites it in a 32-bit ARGB window or clips it
+with a tight alpha-derived 1-bit XShape mask.
 
 Visual/flight constants and the state vocabulary are ported from the
 MIT-licensed Freefall project (Copyright (c) 2026 Freefall contributors;
@@ -9,11 +15,11 @@ https://github.com/walidboulanouar/freefall), reimplemented for
 OpenSkydive's stdlib-only X11 stack.  No Freefall assets are copied.
 
 Platform notes:
-- X11 (``DISPLAY``): borderless override-redirect topmost Tk window that
-  follows the pointer at ~30 fps.  Click-through is enforced with the X11
-  Shape extension (empty ``ShapeInput`` region).  If click-through cannot
-  be installed the overlay refuses to show itself and the factory falls
-  back to headless, so it can never block desktop clicks.
+- X11 (``DISPLAY``): borderless override-redirect topmost X11 window pushed
+  from the Pillow RGBA bitmap.  Click-through is enforced with the X11 Shape
+  extension (empty ``ShapeInput`` region).  If click-through cannot be
+  installed the overlay refuses to show itself and the factory falls back
+  to headless, so it can never block desktop clicks.
 - Wayland (``WAYLAND_DISPLAY``): a process cannot position a global
   overlay; auto-selection degrades to the headless renderer (state events
   are still recorded for in-app/Web UI consumption).
@@ -22,14 +28,25 @@ Platform notes:
 """
 from __future__ import annotations
 
+import base64
+import io
 import math
 import os
 import re
 import threading
 import time
+import unicodedata
 from dataclasses import dataclass, field
 from enum import Enum
+from functools import lru_cache
 from typing import Any
+
+try:  # Pillow renders the anti-aliased RGBA cursor bitmap.
+    from PIL import Image, ImageDraw, ImageFont
+    _PIL_AVAILABLE = True
+except Exception:  # pragma: no cover - only used without Pillow
+    Image = ImageDraw = ImageFont = None
+    _PIL_AVAILABLE = False
 
 try:  # pragma: no cover - import always succeeds in package context
     from .frames import BackendUnavailable
@@ -72,7 +89,7 @@ STATE_STYLES: dict[CursorState, dict[str, str]] = {
         "icon": "drop", "label": "Idle",
     },
     CursorState.LISTENING: {
-        "color": "#FF8F61", "hi": "#FFC08F", "deep": "#FF6233",
+        "color": "#FF6233", "hi": "#FF8F61", "deep": "#E34A1C",
         "icon": "mic", "label": "Listening",
     },
     CursorState.THINKING: {
@@ -115,7 +132,34 @@ ERROR_TIMEOUT_S = 2.0
 WORKING_TIMEOUT_S = 4.0
 DEFAULT_FPS = 30
 
-_HOTSPOT = (16.0, 16.0)  # cursor tip inside the overlay window
+# Layout: a 96x96 base window holds the drop + listening/burst rings;
+# a message capsule expands the window to the right/bottom while the drop
+# tip stays pinned to the machine's own cursor coordinates.
+_BASE_WIN_W = 96
+_BASE_WIN_H = 96
+_BODY_R = 12.5
+_BODY_OFFSET = _BODY_R * math.sqrt(2.0)  # tip -> body-center offset (45 deg)
+_BODY_CENTER_Y = 48.0
+_HOTSPOT = (_BASE_WIN_W / 2.0 - _BODY_OFFSET,
+            _BODY_CENTER_Y - _BODY_OFFSET)
+_PILL_H = 28
+_PILL_MAX_W = 260
+_PILL_MIN_W = 84
+_PILL_GAP = 22.0
+_PILL_BOTTOM_PAD = 10
+_PILL_FONT_SIZE = 12
+_PILL_DOT_R = 3.5
+_PILL_TEXT_X = 22.0
+_PILL_TEXT_RIGHT_PAD = 12.0
+_PILL_TEXT_MAX_W = _PILL_MAX_W - _PILL_TEXT_X - _PILL_TEXT_RIGHT_PAD
+# Alpha cutoff for the 1-bit XShape fallback (ARGB compositors keep full AA).
+MASK_ALPHA_THRESHOLD = 40
+_DEFAULT_SUPERSAMPLE = 3
+
+_WHITE = (255, 255, 255)
+_RIM_WHITE = (255, 248, 242)
+_PILL_INK = (243, 244, 247)
+_PILL_BG = (21, 23, 28)
 
 
 def palette_for(state: CursorState) -> tuple[str, str, str]:
@@ -289,6 +333,596 @@ def flight_pose(plan: dict[str, Any], u: float) -> tuple[float, float, float, fl
     tilt = max(-40.0, min(40.0, angle * w))
     scale = 1.0 + 0.12 * w
     return (x, y, tilt, scale)
+
+
+# ---------------------------------------------------------------------------
+# Pointer policy + ASCII text fitting + RGBA Pillow renderer / XShape mask
+# ---------------------------------------------------------------------------
+
+def _env_track_pointer(env=None) -> bool:
+    """Opt-in legacy pointer-following via env (default: independent cursor)."""
+    env = os.environ if env is None else env
+    try:
+        v = str(env.get("OPENSKYDIVE_CURSOR_TRACK_POINTER", "")).strip().lower()
+    except Exception:
+        return False
+    return v in ("1", "true", "yes", "on", "enable", "enabled")
+
+
+def should_poll_pointer(track_pointer: bool, queried_once: bool,
+                        pointer_known: bool) -> bool:
+    """Whether a renderer should query the OS pointer on this frame.
+
+    Independent mode (default) queries the X pointer exactly once at
+    startup only when the machine does not yet know an own-cursor position;
+    afterwards the machine's own position is authoritative and moves only on
+    actions.  ``track_pointer=True`` restores legacy follow-pointer mode.
+    """
+    if track_pointer:
+        return True
+    return (not queried_once) and (not pointer_known)
+
+
+_TEXT_REPLACEMENTS = {
+    "\u2026": "...",  # …
+    "\u2013": "-", "\u2014": "-", "\u2212": "-",
+    "\u2018": "'", "\u2019": "'", "\u201c": '"', "\u201d": '"',
+    "\u2192": "->", "\u2190": "<-", "\u2194": "<->",
+    "\u2022": "*", "\u00b7": "*", "\u00a0": " ",
+    "\u00d7": "x", "\u00b0": "deg", "\u20ac": "EUR", "\u00a3": "GBP",
+}
+
+
+def ascii_fallback(text) -> str:
+    """Map display text to printable ASCII without ever emitting '?'.
+
+    Common punctuation is replaced ("…" -> "...", "—" -> "-"), accented
+    letters are decomposed to their base ASCII letter, and glyphs with no
+    ASCII equivalent (emoji, CJK, ...) are dropped rather than turned into
+    replacement question marks.
+    """
+    s = "" if text is None else str(text)
+    out: list[str] = []
+    for ch in s:
+        rep = _TEXT_REPLACEMENTS.get(ch)
+        if rep is not None:
+            out.append(rep)
+            continue
+        o = ord(ch)
+        if 32 <= o <= 126:
+            out.append(ch)
+            continue
+        if ch in ("\n", "\r", "\t", "\v", "\f"):
+            out.append(" ")
+            continue
+        if o < 32 or o == 127:
+            continue
+        decomp = unicodedata.normalize("NFKD", ch)
+        kept = "".join(c for c in decomp if 32 <= ord(c) <= 126)
+        if kept:
+            out.append(kept)
+        # No ASCII equivalent: drop (never substitute '?').
+    res = re.sub(r"\s+", " ", "".join(out)).strip()
+    return res
+
+
+def _truncate_chars_wordwise(s: str, max_chars: int) -> str:
+    if max_chars <= 0:
+        return ""
+    if len(s) <= max_chars:
+        return s
+    if max_chars <= 3:
+        return s[:max_chars]
+    limit = max_chars - 3
+    head = s[:limit]
+    space = s.rfind(" ", 0, limit + 1)
+    if space > 0:
+        head = s[:space]
+    return head.rstrip() + "..."
+
+
+def fit_message_text(text, max_px: float, measure=None,
+                     max_chars: int = MAX_MESSAGE_LEN) -> str:
+    """ASCII-safe, word-aware, pixel-measured message truncation.
+
+    The result never contains '?' substitutions from non-ASCII input and
+    always ends with an ASCII ``...`` marker when truncated.
+    """
+    measure = measure or _default_measure
+    s = ascii_fallback(text)
+    if not s:
+        return ""
+    max_px = float(max_px)
+    if max_px <= 0:
+        return ""
+    s = _truncate_chars_wordwise(s, int(max_chars))
+    try:
+        if measure(s) <= max_px:
+            return s
+    except Exception:
+        pass
+    ell = "..."
+    try:
+        if measure(ell) > max_px:
+            return ""
+    except Exception:
+        pass
+    base = s
+    while base:
+        b = base.rstrip()
+        if not b:
+            break
+        idx = b.rfind(" ")
+        if idx > 0:
+            cand = b[:idx].rstrip()
+        else:
+            cand = b[:-1].rstrip()
+        trial = (cand + ell) if cand else ell
+        try:
+            if measure(trial) <= max_px:
+                return trial
+        except Exception:
+            if len(trial) <= max(1, int(max_px // 7)):
+                return trial
+        base = cand
+    return ell
+
+
+@lru_cache(maxsize=32)
+def _load_pill_font(size: int = _PILL_FONT_SIZE):
+    if not _PIL_AVAILABLE:
+        return None
+    px = int(max(6, round(size)))
+    for path in (
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+            "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"):
+        try:
+            return ImageFont.truetype(path, px)
+        except Exception:
+            continue
+    try:
+        return ImageFont.load_default(size=px)
+    except Exception:
+        try:
+            return ImageFont.load_default()
+        except Exception:
+            return None
+
+
+def _measure_with_font(font, text: str) -> float:
+    if font is None:
+        return float(len(text)) * 7.0
+    try:
+        return float(font.getlength(text))
+    except Exception:
+        try:
+            return float(font.getsize(text)[0])
+        except Exception:
+            return float(len(text)) * 7.0
+
+
+def _default_measure(text: str) -> float:
+    return _measure_with_font(_load_pill_font(_PILL_FONT_SIZE), text)
+
+
+def _parse_hex(color) -> tuple[int, int, int]:
+    try:
+        h = str(color).strip().lstrip("#")
+        if len(h) == 3:
+            h = "".join(c * 2 for c in h)
+        if len(h) != 6:
+            raise ValueError
+        return (int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16))
+    except Exception:
+        return (255, 98, 51)
+
+
+def _mix_rgb(a, b, t: float) -> tuple[int, int, int]:
+    t = min(1.0, max(0.0, float(t)))
+    return (int(round(a[0] + (b[0] - a[0]) * t)),
+            int(round(a[1] + (b[1] - a[1]) * t)),
+            int(round(a[2] + (b[2] - a[2]) * t)))
+
+
+def _rgba(rgb, alpha: float = 255) -> tuple[int, int, int, int]:
+    a = max(0, min(255, int(round(alpha))))
+    return (int(rgb[0]), int(rgb[1]), int(rgb[2]), a)
+
+
+def layout_cursor_frame(frame: CursorFrame, measure=None,
+                        hotspot_y: float | None = None) -> dict[str, Any]:
+    """Pure window/pill layout for one frame.
+
+    Returns width/height, the local tip/hotspot, body center, and optional
+    capsule layout with word/width-fitted ASCII text.
+    """
+    measure = measure or _default_measure
+    tip_y = float(_HOTSPOT[1] if hotspot_y is None else hotspot_y)
+    body_cy = tip_y + _BODY_OFFSET
+    raw = frame.message or ""
+    text = fit_message_text(raw, _PILL_TEXT_MAX_W, measure) if raw.strip() else ""
+    if raw.strip() and not text:
+        text = "..."
+    pill = None
+    if text:
+        text_w = float(measure(text))
+        pill_w = int(math.ceil(min(
+            _PILL_MAX_W,
+            max(_PILL_MIN_W, _PILL_TEXT_X + text_w + _PILL_TEXT_RIGHT_PAD))))
+        avail = pill_w - _PILL_TEXT_X - _PILL_TEXT_RIGHT_PAD
+        if text_w > avail:
+            text = fit_message_text(text, avail, measure)
+            text_w = float(measure(text))
+        width = max(_BASE_WIN_W, pill_w + 16)
+        pill_y = int(round(body_cy + _PILL_GAP))
+        height = max(_BASE_WIN_H, pill_y + _PILL_H + _PILL_BOTTOM_PAD)
+        pill_x = int(round((width - pill_w) / 2.0))
+        pill = {
+            "x": pill_x, "y": pill_y, "w": pill_w, "h": _PILL_H,
+            "radius": _PILL_H / 2.0,
+            "dot_x": pill_x + 14.0, "dot_y": pill_y + _PILL_H / 2.0,
+            "dot_r": _PILL_DOT_R,
+            "text_x": pill_x + _PILL_TEXT_X,
+            "text_y": pill_y + _PILL_H / 2.0,
+            "text": text, "text_w": text_w,
+        }
+    else:
+        width, height = _BASE_WIN_W, _BASE_WIN_H
+    body_cx = width / 2.0
+    tip_x = body_cx - _BODY_OFFSET
+    return {
+        "width": int(width), "height": int(height),
+        "tip_x": float(tip_x), "tip_y": float(tip_y),
+        "body_cx": float(body_cx), "body_cy": float(body_cy),
+        "message": text, "pill": pill,
+    }
+
+
+def _drop_points(cx: float, cy: float, r: float, tilt_deg: float = 0.0,
+                 n_arc: int = 28) -> list[tuple[float, float]]:
+    """Teardrop silhouette: tangent tip up-left + rounded body (Freefall)."""
+    ang = math.radians(float(tilt_deg))
+    ca, sa = math.cos(ang), math.sin(ang)
+
+    def tf(x, y):
+        return (cx + x * ca - y * sa, cy + x * sa + y * ca)
+
+    pts = [tf(-math.sqrt(2.0) * r, -math.sqrt(2.0) * r)]
+    a0, a1 = math.radians(-75.0), math.radians(165.0)
+    for i in range(n_arc + 1):
+        a = a0 + (a1 - a0) * i / n_arc
+        pts.append(tf(r * math.cos(a), r * math.sin(a)))
+    return pts
+
+
+def _ellipse_points(cx: float, cy: float, rx: float, ry: float,
+                    rotation_deg: float = 0.0,
+                    n: int = 24) -> list[tuple[float, float]]:
+    ang = math.radians(float(rotation_deg))
+    ca, sa = math.cos(ang), math.sin(ang)
+    pts = []
+    for i in range(n):
+        a = 2.0 * math.pi * i / n
+        x, y = rx * math.cos(a), ry * math.sin(a)
+        pts.append((cx + x * ca - y * sa, cy + x * sa + y * ca))
+    return pts
+
+
+def render_cursor_image(frame: CursorFrame, layout: dict[str, Any],
+                        origin_x: float = 0.0, origin_y: float = 0.0,
+                        root_x: float | None = None,
+                        root_y: float | None = None,
+                        supersample: int = _DEFAULT_SUPERSAMPLE):
+    """Render one anti-aliased RGBA frame with Pillow (transparent corners).
+
+    Only the painted drop, effects, glyphs and optional capsule have alpha;
+    every other pixel is (0, 0, 0, 0) -- there is no opaque backdrop.
+    """
+    if not _PIL_AVAILABLE:
+        raise RuntimeError("Pillow (PIL) is required for cursor rendering")
+    ss = max(1, int(supersample or 1))
+    width = int(layout["width"])
+    height = int(layout["height"])
+    W, H = width * ss, height * ss
+    img = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(img)
+
+    def S(v):
+        return float(v) * ss
+
+    def box(cx, cy, r):
+        return [S(cx - r), S(cy - r), S(cx + r), S(cy + r)]
+
+    def ellipse_ring(cx, cy, r, color, alpha, line_w):
+        if r <= 0.2 or alpha <= 2:
+            return
+        draw.ellipse(box(cx, cy, r), outline=_rgba(color, alpha),
+                     width=max(1, int(round(line_w * ss))))
+
+    def fill_circle(cx, cy, r, color, alpha=255):
+        if r <= 0.05 or alpha <= 0:
+            return
+        draw.ellipse(box(cx, cy, r), fill=_rgba(color, alpha))
+
+    def poly(points, fill, alpha=255):
+        draw.polygon([(S(x), S(y)) for (x, y) in points],
+                     fill=_rgba(fill, alpha))
+
+    def round_line(points, color, width, alpha=255):
+        if not points:
+            return
+        w = max(1, int(round(width * ss)))
+        pts = [(S(x), S(y)) for (x, y) in points]
+        draw.line(pts, fill=_rgba(color, alpha), width=w, joint="curve")
+        rr = w / 2.0
+        for px, py in pts:
+            draw.ellipse([px - rr, py - rr, px + rr, py + rr],
+                         fill=_rgba(color, alpha))
+
+    state = frame.state
+    base_color = _parse_hex(frame.color)
+    try:
+        _pal_hi = frame.palette[1]
+        _pal_deep = frame.palette[2]
+    except Exception:
+        _pal_hi, _pal_deep = frame.color_hi, frame.color_deep
+    hi = _parse_hex(_pal_hi)
+    deep = _parse_hex(_pal_deep)
+    time_s = float(frame.phase.time)
+    level = min(1.0, max(0.0, float(frame.level)))
+    if state == CursorState.LISTENING:
+        # Keep Freefall's coral body; rings communicate listening.
+        base_color = _parse_hex("#FF6233") if frame.color == "#FF6233" else base_color
+        hi = _parse_hex(_pal_hi)
+    if state == CursorState.THINKING:
+        pulse = min(0.22, max(0.0, (1.0 - float(frame.phase.alpha)) * 1.1))
+        base_color = _mix_rgb(base_color, hi, pulse)
+
+    # Root-coordinate tip -> window-local tip (+ horizontal error shake).
+    fx = float(frame.x if root_x is None else root_x)
+    fy = float(frame.y if root_y is None else root_y)
+    lx = fx - float(origin_x) + float(frame.phase.shake_x)
+    ly = fy - float(origin_y) + float(frame.phase.shake_y)
+    sc = float(frame.scale) if float(frame.scale) > 0.1 else 1.0
+    r_eff = _BODY_R * sc
+    cx = lx + _BODY_OFFSET * sc
+    cy = ly + _BODY_OFFSET * sc
+    tilt = float(frame.phase.tilt)
+
+    # --- Background effects (under the drop) --------------------------
+    # Soft state glow: low alpha is excluded by the 1-bit mask fallback.
+    fill_circle(cx, cy, r_eff + 5.0, base_color, 34)
+
+    if state == CursorState.LISTENING:
+        for i in range(3):
+            p = ((time_s / 1.6) + i / 3.0) % 1.0
+            rad = min(33.0, (13.0 + 17.0 * p) * (0.85 + 0.22 * level))
+            # Stay opaque while expanding/thinning so the 1-bit XShape
+            # fallback stays continuous; rings fade out over the last ~8%.
+            alpha = int(255.0 * (1.0 - p ** 3)
+                        * (0.92 + 0.08 * (1.0 - i / 2.0)))
+            if alpha > 6:
+                col = hi if i == 0 else base_color
+                lw = ((2.8 - 0.45 * i) * (0.88 + 0.22 * level)
+                      * (1.0 - 0.32 * p))
+                ellipse_ring(cx, cy, rad, col, alpha, lw)
+
+    if state == CursorState.PAUSED:
+        ellipse_ring(cx, cy, 20.0 * sc, hi, 170.0, 2.2 * sc)
+        ellipse_ring(cx, cy, 20.0 * sc + 1.8, base_color, 90.0, 1.4)
+
+    if state == CursorState.ERROR:
+        rs = float(frame.phase.ring_scale)
+        prog = min(1.0, max(0.0, float(frame.phase.progress)))
+        rr = 15.0 + 4.6 * max(0.0, min(1.0, (rs - 1.0) / 0.18))
+        ellipse_ring(cx, cy, rr * min(1.15, max(0.6, sc)) + 1.8,
+                     hi, int(190.0 * ((1.0 - prog) ** 0.7)), 2.0)
+        ellipse_ring(cx, cy, rr * min(1.15, max(0.6, sc)), hi,
+                     int(220.0 * ((1.0 - prog) ** 0.5)), 2.4)
+
+    if state == CursorState.DONE:
+        age = max(0.0, float(frame.age))
+        k = min(1.0, age / 0.55)
+        if k < 1.0:
+            rr = min(30.0, 13.0 * float(frame.ring_scale) + 14.0 * k)
+            ellipse_ring(cx, cy, rr, hi, int(235.0 * ((1.0 - k) ** 1.05)),
+                         2.6)
+            if age > 0.05:
+                k2 = min(1.0, (age - 0.05) / 0.55)
+                if k2 < 1.0:
+                    ellipse_ring(cx, cy, 11.0 + 13.0 * k2, base_color,
+                                 int(180.0 * (1.0 - k2)), 1.6)
+
+    if state == CursorState.WORKING:
+        # Flight trail dots behind the drop (alpha fades toward the tail).
+        for (tx, ty, diam, alpha) in frame.trail:
+            txl, tyl = float(tx) - float(origin_x), float(ty) - float(origin_y)
+            if txl < -8 or txl > width + 8 or tyl < -8 or tyl > height + 8:
+                continue
+            rr = max(0.55, float(diam) / 2.0)
+            a = int(255.0 * min(1.0, max(0.0, float(alpha)) * 1.75))
+            col = _mix_rgb(deep, base_color, min(1.0, float(alpha) / 0.45))
+            fill_circle(txl, tyl, rr, col, max(0, a))
+        # Target reticle (visible once target enters the overlay window).
+        if frame.target is not None:
+            rxl = float(frame.target[0]) - float(origin_x)
+            ryl = float(frame.target[1]) - float(origin_y)
+            if (-18 <= rxl <= width + 18) and (-18 <= ryl <= height + 18):
+                ellipse_ring(rxl, ryl, 13.0, hi, 215.0, 2.0)
+                ellipse_ring(rxl, ryl, 15.0, base_color, 110.0, 1.2)
+        # Landing / click ripple expands from the body center on arrival.
+        pulse = min(1.0, max(0.0, float(frame.click_pulse)))
+        if pulse > 0.0:
+            rr = min(31.0, 12.0 + 19.0 * (1.0 - pulse))
+            ellipse_ring(cx, cy, rr, hi,
+                         int(235.0 * (0.30 + 0.70 * pulse)),
+                         2.2 + 1.1 * pulse)
+            if pulse > 0.55:
+                ellipse_ring(cx, cy, rr * 0.62, _WHITE,
+                             int(190.0 * (pulse - 0.55) / 0.45), 1.6)
+
+    # --- Drop body: white/deep rim, coral gradient, highlight ----------
+    tilt_shift = math.radians(tilt)
+
+    def _shift(dx, dy):
+        ca, sa = math.cos(tilt_shift), math.sin(tilt_shift)
+        return (dx * ca - dy * sa, dx * sa + dy * ca)
+
+    poly(_drop_points(cx, cy, r_eff + 2.1, tilt), deep, 255)
+    poly(_drop_points(cx, cy, r_eff + 1.35, tilt), _RIM_WHITE, 255)
+    poly(_drop_points(cx, cy, r_eff, tilt), deep, 255)
+    dx0, dy0 = _shift(-0.55, -0.55)
+    poly(_drop_points(cx + dx0, cy + dy0, r_eff - 1.0, tilt),
+         base_color, 255)
+    g1x, g1y = _shift(-1.1, -1.1)
+    poly(_drop_points(cx + g1x, cy + g1y, r_eff * 0.82, tilt),
+         _mix_rgb(base_color, hi, 0.30), 255)
+    g2x, g2y = _shift(-1.7, -1.7)
+    poly(_drop_points(cx + g2x, cy + g2y, r_eff * 0.63, tilt),
+         _mix_rgb(base_color, hi, 0.58), 255)
+    g3x, g3y = _shift(-2.3, -2.3)
+    poly(_drop_points(cx + g3x, cy + g3y, r_eff * 0.42, tilt),
+         _mix_rgb(base_color, hi, 0.84), 255)
+    # Glossy highlight streak (Freefall 9x6 ellipse, top-left).
+    glx, gly = _shift(-5.1, -5.2)
+    draw.polygon([(S(x), S(y)) for (x, y) in _ellipse_points(
+        cx + glx, cy + gly, 3.5 * sc, 2.0 * sc, tilt + 45.0)],
+        fill=_rgba(_WHITE, 236))
+    gdx, gdy = _shift(-6.3, -6.5)
+    fill_circle(cx + gdx, cy + gdy, 1.15 * sc, _WHITE, 245)
+
+    # --- Centered state glyphs (on top of body) -----------------------
+    def gp(dx, dy):
+        return (cx + dx * sc, cy + dy * sc)
+
+    if state == CursorState.DONE:
+        round_line([gp(-5.2, 0.3), gp(-1.5, 4.0), gp(5.6, -4.0)],
+                   _WHITE, 3.0 * sc)
+    elif state == CursorState.ERROR:
+        round_line([gp(0.0, -6.3), gp(0.0, 0.4)], _WHITE, 3.2 * sc)
+        fill_circle(*gp(0.0, 5.0), 2.0 * sc, _WHITE, 255)
+    elif state == CursorState.PAUSED:
+        for sign in (-1.0, 1.0):
+            x0 = cx + sign * 4.4 * sc - 2.3 * sc
+            x1 = cx + sign * 4.4 * sc + 2.3 * sc
+            draw.rounded_rectangle(
+                [S(x0), S(cy - 7.2 * sc), S(x1), S(cy + 7.2 * sc)],
+                radius=S(1.8 * sc), fill=_rgba(_WHITE, 255))
+    elif state == CursorState.THINKING:
+        age = max(0.0, float(frame.age))
+        for i, off in enumerate((-7.0, 0.0, 7.0)):
+            wave = 0.5 + 0.5 * math.sin(
+                2.0 * math.pi * 1.6 * age - i * 1.15)
+            rr = (1.65 + 1.15 * wave) * sc
+            fill_circle(*gp(off, 0.0), rr, _WHITE, 240)
+
+    # --- Message capsule (rounded, padded, measured ASCII text) -------
+    pill = layout.get("pill")
+    if pill:
+        px, py, pw, ph = pill["x"], pill["y"], pill["w"], pill["h"]
+        rad = ph / 2.0
+        draw.rounded_rectangle(
+            [S(px), S(py), S(px + pw), S(py + ph)], radius=S(rad),
+            fill=_rgba(base_color, 255))
+        inset = 2.0
+        draw.rounded_rectangle(
+            [S(px + inset), S(py + inset), S(px + pw - inset),
+             S(py + ph - inset)], radius=S(rad - inset),
+            fill=_rgba(_PILL_BG, 246))
+        dot_alpha = 255.0
+        if state == CursorState.LISTENING:
+            dot_alpha = 175.0 + 80.0 * (0.5 + 0.5 * math.cos(
+                2.0 * math.pi * time_s / 1.2))
+        fill_circle(pill["dot_x"], pill["dot_y"], pill["dot_r"], hi,
+                    dot_alpha)
+        text = pill.get("text") or ""
+        if text:
+            font = _load_pill_font(_PILL_FONT_SIZE * ss)
+            tx, ty = S(pill["text_x"]), S(pill["text_y"])
+            try:
+                draw.text((tx, ty), text, font=font,
+                          fill=_rgba(_PILL_INK, 255), anchor="lm")
+            except Exception:
+                try:
+                    bbox = draw.textbbox((0, 0), text, font=font)
+                    th = bbox[3] - bbox[1]
+                    draw.text((tx, ty - th / 2.0 - bbox[1]), text,
+                              font=font, fill=_rgba(_PILL_INK, 255))
+                except Exception:
+                    pass
+
+    if ss > 1:
+        img = img.resize((width, height), Image.LANCZOS)
+    return img
+
+
+def image_mask_rects(img, alpha_threshold: int = MASK_ALPHA_THRESHOLD
+                     ) -> list[tuple[int, int, int, int]]:
+    """Row-run rects for pixels with alpha > threshold (1-bit XShape)."""
+    if img.mode != "RGBA":
+        img = img.convert("RGBA")
+    w, h = img.size
+    alpha = img.getchannel("A").tobytes()
+    rects: list[tuple[int, int, int, int]] = []
+    thr = int(alpha_threshold)
+    for y in range(h):
+        row = alpha[y * w:(y + 1) * w]
+        x = 0
+        while x < w:
+            while x < w and row[x] <= thr:
+                x += 1
+            if x >= w:
+                break
+            start = x
+            while x < w and row[x] > thr:
+                x += 1
+            rects.append((start, y, x - start, 1))
+    return rects
+
+
+def mask_rects_bbox(rects):
+    if not rects:
+        return None
+    x0 = min(r[0] for r in rects)
+    y0 = min(r[1] for r in rects)
+    x1 = max(r[0] + r[2] for r in rects)
+    y1 = max(r[1] + r[3] for r in rects)
+    return (x0, y0, x1 - x0, y1 - y0)
+
+
+def mask_rects_area(rects) -> int:
+    return sum(int(r[2]) * int(r[3]) for r in rects)
+
+
+def mask_rects_contains(rects, x: int, y: int) -> bool:
+    for (rx, ry, rw, rh) in rects:
+        if rx <= x < rx + rw and ry <= y < ry + rh:
+            return True
+    return False
+
+
+def image_to_argb_bytes(img) -> bytes:
+    """Premultiplied ARGB pixels in X11 little-endian byte order (BGRA)."""
+    if img.mode != "RGBA":
+        img = img.convert("RGBA")
+    prem = img.convert("RGBa")
+    merged = Image.merge("RGBA", prem.split())
+    return merged.tobytes("raw", "BGRA")
+
+
+def image_to_rgb24_bytes(img) -> bytes:
+    """Depth-24 ZPixmap bytes (B, G, R, 0 per pixel on little-endian)."""
+    if img.mode != "RGBA":
+        img = img.convert("RGBA")
+    bgr = img.convert("RGB").tobytes("raw", "BGR")
+    n = len(bgr) // 3
+    out = bytearray(n * 4)
+    out[0::4] = bgr[0::3]
+    out[1::4] = bgr[1::3]
+    out[2::4] = bgr[2::3]
+    # Alpha/X byte already zero.
+    return bytes(out)
 
 
 # ---------------------------------------------------------------------------
@@ -478,6 +1112,11 @@ class CursorStateMachine:
     def pointer(self) -> tuple[float, float]:
         with self._lock:
             return self._pointer
+
+    @property
+    def pointer_known(self) -> bool:
+        with self._lock:
+            return bool(self._pointer_known)
 
     def snapshot(self) -> CursorFrame:
         with self._lock:
@@ -735,11 +1374,26 @@ class CursorStateMachine:
         )
         if target is not None:
             tx, ty = float(target[0]), float(target[1])
-            start = self._pointer if self._pointer_known else (tx, ty)
+            if not self._pointer_known:
+                # No known own-cursor position yet: the action target is the
+                # own cursor's landing position from the start.
+                self._pointer = (tx, ty)
+                self._pointer_known = True
+            start = self._pointer
             self._flight = flight_plan(start, (tx, ty), now)
             self._flight_started = now
         else:
             self._flight = None
+
+    def _settle_flight_locked(self, now: float) -> None:
+        """Land the own cursor on the flight target once the flight ends."""
+        plan = self._flight
+        if plan is None:
+            return
+        if now >= self._flight_started + float(plan["duration"]):
+            tx, ty = plan["target"]
+            self._pointer = (float(tx), float(ty))
+            self._pointer_known = True
 
     def _enter_error_locked(self, message: str, now: float):
         self._paused = False
@@ -777,6 +1431,9 @@ class CursorStateMachine:
             now = time.monotonic()
         now = float(now)
         self._last_now = now
+        # Land any completed flight so the own cursor stays at the target
+        # through follow-up non-flight states.
+        self._settle_flight_locked(now)
         # Auto timeouts.
         if self._error and now >= self._error_until:
             self._error = False
@@ -868,22 +1525,31 @@ class CursorStateMachine:
                 # Trail samples behind the drop (ported trail shape).
                 if fprot < 1.0:
                     samples = []
-                    for i in range(1, 5):
-                        tt = (now - i * 0.022 - self._flight_started)
+                    n_trail = 12
+                    for i in range(1, n_trail + 1):
+                        tt = (now - i * 0.018 - self._flight_started)
                         u0 = tt / max(0.001, plan["duration"])
                         if u0 <= 0.0:
                             break
-                        tx_, ty_, _, _ = flight_pose(plan, u0)
-                        k = (i - 1) / 3.0
-                        samples.append((tx_, ty_, 7.0 - 4.0 * k, 0.40 * (1.0 - k)))
+                        tx_, ty_, _, _ = flight_pose(plan, min(1.0, u0))
+                        k = (i - 1) / float(n_trail - 1)
+                        samples.append((tx_, ty_, 7.0 - 6.0 * k,
+                                        0.45 * (1.0 - k)))
                     trail = tuple(samples)
                 if now >= self._flight_started + plan["duration"]:
                     x, y = plan["target"]
+                    self._pointer = (float(x), float(y))
+                    self._pointer_known = True
             else:
                 progress = min(1.0, age / max(0.05, self.working_timeout))
             pulse = 0.0
             if self._click_time is not None:
-                dt = now - self._click_time
+                pulse_start = self._click_time
+                if self._flight is not None:
+                    land_at = self._flight_started + self._flight["duration"]
+                    if pulse_start < land_at:
+                        pulse_start = land_at
+                dt = now - pulse_start
                 if 0.0 <= dt < 0.35:
                     pulse = 1.0 - (dt / 0.35)
             phase = CursorPhase(time=now, scale=scale,
@@ -896,10 +1562,11 @@ class CursorStateMachine:
         elif state == CursorState.ERROR:
             elapsed = max(0.0, now - self._error_started)
             sx = sy = 0.0
-            if elapsed < self.error_shake:
+            if self.error_shake > 0 and elapsed < self.error_shake:
                 decay = 1.0 - elapsed / self.error_shake
-                sx = math.sin(elapsed * 2 * math.pi * 22.0) * 7.0 * decay
-                sy = math.sin(elapsed * 2 * math.pi * 15.0) * 2.5 * decay
+                # Freefall: three horizontal cycles with decay; no vertical jitter.
+                sx = math.sin(elapsed * 2 * math.pi * 3.0
+                               / self.error_shake) * 6.0 * decay
             phase = CursorPhase(
                 time=now, scale=1.0, ring_scale=1.0 + 0.18 * max(
                     0.0, 1.0 - elapsed / max(0.05, self.error_shake)),
@@ -907,12 +1574,12 @@ class CursorStateMachine:
                 progress=min(1.0, elapsed / max(0.05, self.error_shake)))
             msg = self._error_message
             duration = self.error_timeout
-        else:  # DONE
+        elif state == CursorState.DONE:
             ring = 1.0 + 0.35 * (1.0 - math.exp(-age * 8.0))
             bounce = 1.0 + 0.14 * math.sin(
                 min(1.0, age / 0.35) * math.pi)
             phase = CursorPhase(time=now, scale=bounce, ring_scale=ring,
-                                alpha=1.0, progress=min(1.0, age / 0.35))
+                                alpha=1.0, progress=min(1.0, age / 0.55))
             msg = self._done_message
             duration = self.done_timeout
 
@@ -1387,30 +2054,114 @@ def x11_toplevel_id(win_id: int, *, ctypes_mod=None, x11=None,
 # Tk renderer (X11 system-wide overlay, daemon thread)
 # ---------------------------------------------------------------------------
 
+class _X11Shaper:
+    """Small persistent-Display XShape updater (Tk shape sync)."""
+
+    def __init__(self, display_name=None, ctypes_mod=None, x11=None,
+                 xext=None, dpy=None):
+        import ctypes
+        ct = ctypes_mod or ctypes
+        self._ct = ct
+
+        def _load(names):
+            last = None
+            for n in names:
+                try:
+                    return ct.CDLL(n)
+                except OSError as exc:
+                    last = exc
+            raise last or OSError("library unavailable")
+
+        self._x11 = x11 or _load(("libX11.so.6", "libX11.so"))
+        self._xext = xext or _load(("libXext.so.6", "libXext.so"))
+        vp, ul, ci = ct.c_void_p, ct.c_ulong, ct.c_int
+        self._vp, self._ul, self._ci = vp, ul, ci
+        self._x11.XOpenDisplay.restype = vp
+        self._x11.XOpenDisplay.argtypes = [ct.c_char_p]
+        self._x11.XCloseDisplay.argtypes = [vp]
+        self._x11.XFlush.argtypes = [vp]
+        self._rect_t = _xrectangle_type(ct)
+        self._xext.XShapeCombineRectangles.argtypes = [
+            vp, ul, ci, ci, ci, ct.POINTER(self._rect_t), ci, ci, ci]
+        self._xext.XShapeCombineRectangles.restype = None
+        self._opened = False
+        if dpy is None:
+            name = display_name
+            if name is None:
+                name = os.environ.get("DISPLAY")
+            dpy = self._x11.XOpenDisplay(
+                name.encode() if isinstance(name, str) else name)
+            if not dpy:
+                raise RuntimeError("XOpenDisplay failed")
+            self._opened = True
+        self._dpy = dpy
+
+    def apply(self, win_id: int, rects, *, input_empty: bool = True) -> None:
+        ct = self._ct
+        arr = None
+        n = 0
+        if rects:
+            arr = (self._rect_t * len(rects))(*[
+                self._rect_t(int(round(x)), int(round(y)),
+                             max(0, int(round(w))), max(0, int(round(h))))
+                for (x, y, w, h) in rects])
+            n = len(rects)
+        # 0 = ShapeBounding, 2 = ShapeInput, op 0 = ShapeSet.
+        self._xext.XShapeCombineRectangles(
+            self._dpy, int(win_id), 0, 0, 0, arr, n, 0, 0)
+        if input_empty:
+            self._xext.XShapeCombineRectangles(
+                self._dpy, int(win_id), 2, 0, 0, None, 0, 0, 0)
+        self._x11.XFlush(self._dpy)
+
+    def close(self) -> None:
+        try:
+            if self._opened and self._dpy:
+                self._x11.XCloseDisplay(self._dpy)
+        finally:
+            self._opened = False
+            self._dpy = None
+
+
 class TkCursorOverlay(CursorOverlay):
     """X11 overlay drawn by Tk in a daemon thread.
 
-    Tk lives entirely in one worker thread (Tcl apartment rule); producer
-    threads call the thread-safe state/update methods.  Click-through is
-    installed before mapping the window; if it fails the overlay refuses
-    to show and ``start()`` raises BackendUnavailable.
+    Uses the shared Pillow RGBA renderer so the Tk and ctypes X11 renderers
+    show the same Freefall-style droplet, effects and capsule with
+    transparent corners.  The window's XShape bounding region is derived
+    from the bitmap's alpha mask and ShapeInput stays empty (click-through),
+    so no opaque window box/backdrop is ever visible.
+
+    Own cursor is independent of the real pointer by default
+    (``track_pointer=False``); the pointer is queried once at startup only
+    when the machine does not know its own position.  ``track_pointer=True``
+    (or ``OPENSKYDIVE_CURSOR_TRACK_POINTER=1``) restores legacy follow mode.
+    Tk lives entirely in one worker thread; producer threads call the
+    thread-safe state/update methods.  Click-through is installed before
+    mapping; if it fails the overlay refuses to show and ``start()`` raises
+    BackendUnavailable.
     """
     name = "tk"
 
     def __init__(self, state_machine: CursorStateMachine | None = None,
                  fps: int = DEFAULT_FPS, *,
                  hotspot: tuple[float, float] = _HOTSPOT,
-                 require_click_through: bool = True):
+                 require_click_through: bool = True,
+                 track_pointer: bool = False):
         super().__init__(state_machine=state_machine, fps=fps)
         if not os.environ.get("DISPLAY"):
             raise BackendUnavailable(
                 "Tk cursor overlay requires DISPLAY (X11).")
+        if not _PIL_AVAILABLE:
+            raise BackendUnavailable(
+                "Pillow (PIL) is required for Tk cursor overlay.")
         try:
             import tkinter as tk  # noqa: F401
         except Exception as exc:
             raise BackendUnavailable(f"tkinter unavailable: {exc}") from exc
         self._tk = None
         self.hotspot = (float(hotspot[0]), float(hotspot[1]))
+        self.track_pointer = bool(track_pointer) or _env_track_pointer()
         self.require_click_through = bool(require_click_through)
         self._thread: threading.Thread | None = None
         self._stop_evt = threading.Event()
@@ -1421,6 +2172,7 @@ class TkCursorOverlay(CursorOverlay):
         self._wake_pending = False
         self._visible = True
         self._shape_ok = False
+        self._photo = None
         self._renderer = "tk"
         self.note = ""
 
@@ -1461,7 +2213,7 @@ class TkCursorOverlay(CursorOverlay):
             with self._lock:
                 self._started = False
             raise BackendUnavailable(self._error)
-        self.note = "X11 Tk cursor overlay (click-through via XShape)"
+        self.note = "X11 Tk cursor overlay (RGBA bitmap, XShape click-through)"
         return True
 
     def _stop_thread(self):
@@ -1500,18 +2252,77 @@ class TkCursorOverlay(CursorOverlay):
         d = super().status()
         d["shape_ok"] = self._shape_ok
         d["error"] = self._error or ""
+        d["track_pointer"] = self.track_pointer
         return d
+
+    # -- helpers -------------------------------------------------------
+    @staticmethod
+    def _make_photo(tk, img):
+        buf = io.BytesIO()
+        img.save(buf, format="PNG")
+        data = base64.b64encode(buf.getvalue()).decode("ascii")
+        return tk.PhotoImage(data=data, format="png")
+
+    @staticmethod
+    def _shape_window_ids(root) -> list[int]:
+        wins: list[int] = []
+        try:
+            wid = int(root.winfo_id())
+            wins.append(wid)
+            top = x11_toplevel_id(wid)
+            if top and top not in wins:
+                wins.append(top)
+        except Exception:
+            pass
+        return wins
+
+    def _install_click_through(self, root, rects=None) -> dict:
+        wins = self._shape_window_ids(root)
+        if not wins:
+            return {"ok": False, "error": "no winfo_id"}
+        if rects is None:
+            frame = CursorFrame()
+            layout = layout_cursor_frame(
+                frame, hotspot_y=self.hotspot[1])
+            img = render_cursor_image(
+                frame, layout, 0.0, 0.0,
+                layout["tip_x"], layout["tip_y"])
+            rects = image_mask_rects(img)
+        last = {"ok": False, "error": "no windows shaped"}
+        for w in wins:
+            last = apply_click_through(w, rects)
+            if not last.get("ok"):
+                return last
+        return last
+
+    @staticmethod
+    def _bounding_shape_rects(width: int, height: int,
+                              has_message: bool = False) -> list[tuple]:
+        """Legacy helper: tight alpha-derived mask (never a dark disc)."""
+        frame = CursorFrame(message="Done" if has_message else "")
+        layout = layout_cursor_frame(frame)
+        img = render_cursor_image(
+            frame, layout, 0.0, 0.0, layout["tip_x"], layout["tip_y"])
+        return image_mask_rects(img)
 
     # -- worker thread ------------------------------------------------
     def _run(self):
         root = canvas = None
         tk = None
+        shaper = None
+        item = None
+        photo = None
         try:
             import tkinter as tk_mod
             tk = tk_mod
+            if not _PIL_AVAILABLE:
+                raise RuntimeError("Pillow (PIL) required for cursor renderer")
             root = tk.Tk()
             root.withdraw()
-            root.title("OpenSkydive Cursor")
+            try:
+                root.title("")  # no WM_NAME app title for window listers
+            except Exception:
+                pass
             try:
                 root.overrideredirect(True)
             except Exception:
@@ -1521,29 +2332,64 @@ class TkCursorOverlay(CursorOverlay):
             except Exception:
                 pass
             try:
-                root.configure(bg="#010203")
-            except Exception:
-                pass
-            try:
-                root.attributes("-alpha", 1.0)
+                root.configure(bg="#000000")
             except Exception:
                 pass
             screen_w = root.winfo_screenwidth()
             screen_h = root.winfo_screenheight()
-            canvas = tk.Canvas(root, width=72, height=72, bg="#010203",
+            measure = _default_measure
+            pointer_queried = False
+            if should_poll_pointer(self.track_pointer, pointer_queried,
+                                   self.machine.pointer_known):
+                try:
+                    px, py = root.winfo_pointerxy()
+                    if px is not None and py is not None \
+                            and int(px) >= 0 and int(py) >= 0:
+                        self.machine.set_pointer(px, py)
+                except Exception:
+                    pass
+                pointer_queried = True
+            frame = self.machine.tick()
+            layout = layout_cursor_frame(
+                frame, measure, hotspot_y=self.hotspot[1])
+            width, height = int(layout["width"]), int(layout["height"])
+            fx = max(0.0, min(float(screen_w - 1), float(frame.x)))
+            fy = max(0.0, min(float(screen_h - 1), float(frame.y)))
+            ox = max(0, min(max(0, screen_w - width),
+                            int(round(fx - layout["tip_x"]))))
+            oy = max(0, min(max(0, screen_h - height),
+                            int(round(fy - layout["tip_y"]))))
+            canvas = tk.Canvas(root, width=width, height=height, bg="#000000",
                                highlightthickness=0, bd=0)
             canvas.pack()
+            root.geometry(f"{width}x{height}+{ox}+{oy}")
             root.update_idletasks()
-            # Install click-through BEFORE mapping the window.
-            shape_result = self._install_click_through(root, canvas)
+            img = render_cursor_image(frame, layout, ox, oy, fx, fy)
+            rects = image_mask_rects(img)
+            shape_result = self._install_click_through(root, rects)
             self._shape_ok = bool(shape_result.get("ok"))
             if self.require_click_through and not self._shape_ok:
                 err = shape_result.get("error") or "unknown shape failure"
                 raise RuntimeError(f"click-through unavailable: {err}")
+            shaper = _X11Shaper()
+            photo = self._make_photo(tk, img)
+            self._photo = photo
+            item = canvas.create_image(0, 0, anchor="nw", image=photo)
             root.deiconify()
             root.update_idletasks()
+            win_ids = self._shape_window_ids(root)
+            for wid in win_ids:
+                try:
+                    shaper.apply(wid, rects, input_empty=True)
+                except Exception:
+                    pass
         except Exception as exc:
             self._error = str(exc) or type(exc).__name__
+            try:
+                if shaper is not None:
+                    shaper.close()
+            except Exception:
+                pass
             try:
                 if root is not None:
                     root.destroy()
@@ -1558,16 +2404,22 @@ class TkCursorOverlay(CursorOverlay):
         self._ready.set()
         interval = 1.0 / self.fps
         shown = True
+        last_geom = (ox, oy, width, height)
+        last_size = (width, height)
+        last_rects = rects
         try:
             while not self._stop_evt.is_set():
                 t0 = time.monotonic()
-                try:
-                    px, py = root.winfo_pointerxy()
-                    self.machine.set_pointer(px, py)
-                except Exception:
-                    pass
-                # Always tick so animations/transitions progress even when no
-                # new producer update arrives (fixes frozen overlay).
+                if should_poll_pointer(self.track_pointer, pointer_queried,
+                                       self.machine.pointer_known):
+                    try:
+                        px, py = root.winfo_pointerxy()
+                        if px is not None and py is not None \
+                                and int(px) >= 0 and int(py) >= 0:
+                            self.machine.set_pointer(px, py)
+                    except Exception:
+                        pass
+                    pointer_queried = True
                 frame = self.machine.tick(t0)
                 with self._lock:
                     self._last_frame = frame
@@ -1580,11 +2432,45 @@ class TkCursorOverlay(CursorOverlay):
                     elif not hidden and not shown:
                         root.deiconify()
                         shown = True
-                    self._draw(root, canvas, frame, screen_w, screen_h)
-                    root.update()
+                    if not hidden:
+                        layout = layout_cursor_frame(
+                            frame, measure, hotspot_y=self.hotspot[1])
+                        width = int(layout["width"])
+                        height = int(layout["height"])
+                        fx = max(0.0, min(float(screen_w - 1),
+                                          float(frame.x)))
+                        fy = max(0.0, min(float(screen_h - 1),
+                                          float(frame.y)))
+                        ox = max(0, min(max(0, screen_w - width),
+                                        int(round(fx - layout["tip_x"]))))
+                        oy = max(0, min(max(0, screen_h - height),
+                                        int(round(fy - layout["tip_y"]))))
+                        geom = (ox, oy, width, height)
+                        size = (width, height)
+                        if size != last_size:
+                            canvas.configure(width=width, height=height)
+                            last_size = size
+                        if geom != last_geom:
+                            root.geometry(
+                                f"{width}x{height}+{ox}+{oy}")
+                        img = render_cursor_image(frame, layout, ox, oy,
+                                                  fx, fy)
+                        rects = image_mask_rects(img)
+                        photo = self._make_photo(tk, img)
+                        self._photo = photo
+                        canvas.itemconfigure(item, image=photo)
+                        root.update()
+                        if rects != last_rects or geom != last_geom:
+                            for wid in win_ids:
+                                try:
+                                    shaper.apply(wid, rects,
+                                                 input_empty=True)
+                                except Exception:
+                                    pass
+                            last_rects = rects
+                        last_geom = geom
                 except Exception:
-                    # Never let a paint error kill the overlay loop.
-                    pass
+                    pass  # never let a paint error kill the overlay loop
                 self._wake.clear()
                 remaining = interval - (time.monotonic() - t0)
                 if remaining > 0:
@@ -1592,6 +2478,18 @@ class TkCursorOverlay(CursorOverlay):
         except Exception as exc:
             self._error = str(exc) or type(exc).__name__
         finally:
+            try:
+                if item is not None and canvas is not None:
+                    canvas.delete(item)
+                self._photo = None
+                photo = None
+            except Exception:
+                pass
+            try:
+                if shaper is not None:
+                    shaper.close()
+            except Exception:
+                pass
             try:
                 if root is not None:
                     root.destroy()
@@ -1602,227 +2500,57 @@ class TkCursorOverlay(CursorOverlay):
                 self._started = False
             self._ready.set()
 
-    def _install_click_through(self, root, canvas) -> dict:
-        # Shape the X window(s) that are actually composited.  Tk's
-        # winfo_id() may be a child of the real top-level wrapper.
-        rects = self._bounding_shape_rects(72, 72, has_message=False)
-        wins = []
-        try:
-            wid = int(root.winfo_id())
-            wins.append(wid)
-        except Exception:
-            return {"ok": False, "error": "no winfo_id"}
-        top = x11_toplevel_id(wins[0])
-        if top and top not in wins:
-            wins.append(top)
-        last = {"ok": False, "error": "no windows shaped"}
-        for w in wins:
-            last = apply_click_through(w, rects)
-            if not last.get("ok"):
-                return last
-        return last
-
-    @staticmethod
-    def _bounding_shape_rects(width: int, height: int,
-                              has_message: bool = False) -> list[tuple]:
-        """Row-scan rounded blob around the drop + optional message pill.
-
-        The radius is kept tight so the shaped window doesn't show as a big
-        opaque black disc behind the drop (only drawn pixels inside shape are
-        visible on screen).
-        """
-        rects: list[tuple[int, int, int, int]] = []
-        cx, cy, r = 30.0, 36.0, 24.0
-        for yy in range(8, min(height, 66), 2):
-            dy = yy + 1 - cy
-            if abs(dy) <= r:
-                dx = math.sqrt(max(0.0, r * r - dy * dy))
-                x0 = int(max(0, cx - dx))
-                x1 = int(min(width, cx + dx))
-                if x1 > x0:
-                    rects.append((x0, yy, x1 - x0, 2))
-        if has_message and width > 74:
-            # cover full pill border (drawn at x=50..width-4, y=14..58)
-            rects.append((48, 12, max(1, width - 52), 50))
-        return rects
-
-    def _shape_for_width(self, root, width: int, has_message: bool):
-        """Resize-time shape update (click-through input region stays empty)."""
-        try:
-            rects = self._bounding_shape_rects(width, 72, has_message)
-            for wid in {int(root.winfo_id()), x11_toplevel_id(
-                    int(root.winfo_id())) or 0}:
-                if wid:
-                    apply_click_through(wid, rects)
-        except Exception:
-            pass
-
-    def _draw(self, root, canvas, frame: CursorFrame,
-              screen_w: int, screen_h: int):
-        state = frame.state
-        style = STATE_STYLES[state]
-        color, hi, deep = style["color"], style["hi"], style["deep"]
-        raw_msg = frame.message or ""
-        if raw_msg:
-            # X core fonts are not UTF-8 safe; keep display text ASCII-safe.
-            raw_msg = raw_msg.encode("latin-1", "replace").decode("latin-1")
-        if len(raw_msg) > 30:
-            msg = raw_msg[:29] + "…".encode("latin-1","replace").decode("latin-1")
-        else:
-            msg = raw_msg
-        msg = msg[:31]
-        width = 72
-        if msg:
-            width = max(120, min(260, 76 + len(msg) * 7))
-        height = 72
-        if getattr(self, "_canvas_w", None) != width:
-            canvas.configure(width=width, height=height)
-            self._canvas_w = width
-            self._shape_for_width(root, width, bool(msg))
-
-        hx, hy = self.hotspot
-        shake_x, shake_y = frame.shake
-        # Clamp animated position into the visible screen.
-        fx = max(0.0, min(float(screen_w - 1), float(frame.x)))
-        fy = max(0.0, min(float(screen_h - 1), float(frame.y)))
-        ox = int(round(fx - hx))
-        oy = int(round(fy - hy))
-        ox = max(0, min(max(0, screen_w - width), ox))
-        oy = max(0, min(max(0, screen_h - height), oy))
-        root.geometry(f"{width}x{height}+{ox}+{oy}")
-        canvas.delete("all")
-        lx = fx - ox + shake_x
-        ly = fy - oy + shake_y
-
-        # Trail behind the drop while flying.
-        for (tx, ty, diam, alpha) in frame.trail:
-            tx_l = tx - ox
-            ty_l = ty - oy
-            if -20 <= tx_l <= width + 20 and -20 <= ty_l <= height + 20:
-                rr = max(1.0, diam / 2.0)
-                canvas.create_oval(
-                    tx_l - rr, ty_l - rr, tx_l + rr, ty_l + rr,
-                    fill=deep, outline="", stipple="gray50" if alpha < 0.3
-                    else "")
-
-        # Listening rings scaled by voice level.
-        if state == CursorState.LISTENING:
-            rs = frame.ring_scale
-            for i, mul in enumerate((1.0, 1.45, 1.9)):
-                rr = 17.0 * rs * mul
-                canvas.create_oval(
-                    lx + 18 - rr, ly + 20 - rr, lx + 18 + rr, ly + 20 + rr,
-                    outline=hi if i == 0 else color,
-                    width=2 if i == 0 else 1)
-
-        # Thinking shimmer dots orbiting the drop.
-        if state == CursorState.THINKING:
-            for i in range(3):
-                ang = frame.phase.time * 3.2 + i * (2 * math.pi / 3)
-                px = lx + 18 + math.cos(ang) * 23
-                py = ly + 24 + math.sin(ang) * 23
-                rr = 2.2 + 1.0 * math.sin(
-                    frame.phase.time * 5.0 + i * 1.7)
-                fill = hi if i % 2 == 0 else color
-                canvas.create_oval(px - rr, py - rr, px + rr, py + rr,
-                                   fill=fill, outline="")
-
-        # Teardrop body (tip at hotspot pointing up-left, body down-right).
-        sc = frame.scale
-        cx, cy = lx + 15.0, ly + 20.0
-        pts = [
-            (lx, ly),
-            (lx + 7, ly + 4), (lx + 15, ly + 7), (lx + 23, ly + 11),
-            (lx + 29, ly + 19), (lx + 30, ly + 29), (lx + 25, ly + 38),
-            (lx + 17, ly + 43), (lx + 8, ly + 40), (lx + 2, ly + 32),
-            (lx + 1, ly + 22),
-        ]
-        pts = [(cx + (x - cx) * sc, cy + (y - cy) * sc) for (x, y) in pts]
-        flat = [v for p in pts for v in p]
-        canvas.create_polygon(flat, fill=color, outline=hi, width=2,
-                              smooth=True)
-        # Small highlight glint.
-        canvas.create_oval(lx + 10 * sc, ly + 18 * sc, lx + 17 * sc,
-                           ly + 26 * sc, fill=hi, outline="")
-
-        # Done: landing ring + check mark.
-        if state == CursorState.DONE:
-            rr = 26.0 * frame.ring_scale
-            canvas.create_oval(lx + 16 - rr, ly + 20 - rr,
-                               lx + 16 + rr, ly + 20 + rr,
-                               outline=hi, width=3)
-            canvas.create_line(lx + 8, ly + 20, lx + 14, ly + 27,
-                               lx + 25, ly + 12, fill="#F3F4F7", width=3,
-                               capstyle="round", joinstyle="round")
-
-        # Working: target ring and click pulse at arrival.
-        if state == CursorState.WORKING and frame.target is not None:
-            rx = frame.target[0] - ox
-            ry = frame.target[1] - oy
-            if 0 <= rx <= width and 0 <= ry <= height:
-                canvas.create_oval(rx - 14, ry - 14, rx + 14, ry + 14,
-                                   outline=hi, width=2)
-                if frame.click_pulse > 0:
-                    pr = 8.0 + 20.0 * (1.0 - frame.click_pulse)
-                    canvas.create_oval(rx - pr, ry - pr, rx + pr, ry + pr,
-                                       outline=hi, width=2)
-
-        # Paused: two hold bars; Error: alert mark.
-        if state == CursorState.PAUSED:
-            canvas.create_rectangle(lx + 12, ly + 14, lx + 16, ly + 28,
-                                    fill="#15171C", outline="")
-            canvas.create_rectangle(lx + 20, ly + 14, lx + 24, ly + 28,
-                                    fill="#15171C", outline="")
-        elif state == CursorState.ERROR:
-            canvas.create_line(lx + 16, ly + 12, lx + 16, ly + 23,
-                               fill="#F3F4F7", width=3, capstyle="round")
-            canvas.create_oval(lx + 14, ly + 26, lx + 18, ly + 30,
-                               fill="#F3F4F7", outline="")
-
-        # Message pill (bounded width).
-        if msg:
-            canvas.create_rectangle(50, 14, width - 4, 58, fill="#15171C",
-                                    outline=color, width=2)
-            canvas.create_text(56, 36, anchor="w", fill="#F3F4F7",
-                               text=msg, width=max(30, width - 68),
-                               font=("TkDefaultFont", 9))
-
 
 # ---------------------------------------------------------------------------
-# Pure-ctypes X11/Xext renderer (no Tk dependency; works without compositor)
+# Pure-ctypes X11 renderer pushing Pillow RGBA bitmaps to X11
 # ---------------------------------------------------------------------------
 
 class SystemCursorOverlay(CursorOverlay):
-    """System-wide X11 cursor overlay implemented directly with Xlib/Xext.
+    """System-wide X11 cursor overlay (Pillow RGBA -> X11 bitmap).
 
-    Borderless override-redirect always-on-top window, pointer followed via
-    XQueryPointer, click-through enforced with XShape (empty ShapeInput),
-    bounding shape limited to the drawn blob + message pill.  No focus, no
-    grabs, never warps or hides the real pointer.  Runs in a daemon thread;
-    all producer methods are thread-safe.  Requires DISPLAY + libX11/libXext;
-    ``start()`` raises BackendUnavailable (factory falls back to headless)
-    when unavailable or if XShape click-through cannot be installed.
+    Preferred mode: when a compositor owns ``_NET_WM_CM_Sn`` and a 32-bit
+    TrueColor visual exists, an override-redirect 32-bit ARGB window is used
+    with per-pixel alpha (smooth anti-aliased edges, transparent background)
+    and empty ShapeInput for click-through.
+
+    Fallback: on non-composited displays the same RGBA frame is thresholded
+    (alpha > ~40-64) into a tight 1-bit XShape bounding region and pushed as
+    a depth-24 bitmap; unpainted pixels are clipped away entirely (never an
+    opaque dark disc/square backdrop).  ShapeInput remains empty so clicks
+    always pass through.
+
+    Own cursor is independent of the real pointer by default
+    (``track_pointer=False``): the X pointer is queried once at startup only
+    when the machine does not know its own position, and the machine's own
+    position then moves only by action flights.  ``track_pointer=True`` (or
+    ``OPENSKYDIVE_CURSOR_TRACK_POINTER=1``) restores legacy follow mode.
+    No focus, no grabs, never warps or hides the real pointer.
     """
     name = "x11"
 
     # Xlib constants
     _CW_BACK_PIXEL = 1 << 1
+    _CW_BORDER_PIXEL = 1 << 3
     _CW_OVERRIDE_REDIRECT = 1 << 9
+    _CW_COLORMAP = 1 << 13
     _SHAPE_BOUNDING = 0
     _SHAPE_INPUT = 2
     _SHAPE_SET = 0
-    _SHAPE_UNSORTED = 0
-    _COORD_MODE_ORIGIN = 0
 
     def __init__(self, state_machine: CursorStateMachine | None = None,
                  fps: int = DEFAULT_FPS,
                  hotspot: tuple[float, float] = _HOTSPOT,
-                 require_click_through: bool = True):
+                 require_click_through: bool = True,
+                 track_pointer: bool = False):
         super().__init__(state_machine=state_machine, fps=fps)
         if not os.environ.get("DISPLAY"):
             raise BackendUnavailable(
                 "System cursor overlay requires DISPLAY (X11).")
+        if not _PIL_AVAILABLE:
+            raise BackendUnavailable(
+                "Pillow (PIL) is required for cursor rendering.")
         self.hotspot = (float(hotspot[0]), float(hotspot[1]))
+        self.track_pointer = bool(track_pointer) or _env_track_pointer()
         self.require_click_through = bool(require_click_through)
         self._thread: threading.Thread | None = None
         self._stop_evt = threading.Event()
@@ -1832,6 +2560,7 @@ class SystemCursorOverlay(CursorOverlay):
         self._latest_frame: CursorFrame | None = None
         self._shape_ok = False
         self._visible = True
+        self._render_mode = ""
         self.note = ""
 
     def update(self, frame: CursorFrame | None = None):
@@ -1870,7 +2599,9 @@ class SystemCursorOverlay(CursorOverlay):
             with self._lock:
                 self._started = False
             raise BackendUnavailable(self._error)
-        self.note = "X11 system cursor overlay (click-through via XShape)"
+        mode = self._render_mode or "mask"
+        self.note = (f"X11 system cursor overlay ({mode}, "
+                     "click-through via XShape)")
         return True
 
     def _stop_thread(self):
@@ -1909,6 +2640,8 @@ class SystemCursorOverlay(CursorOverlay):
         d = super().status()
         d["shape_ok"] = self._shape_ok
         d["error"] = self._error or ""
+        d["render_mode"] = self._render_mode
+        d["track_pointer"] = self.track_pointer
         return d
 
     # -- worker thread ------------------------------------------------
@@ -1917,6 +2650,8 @@ class SystemCursorOverlay(CursorOverlay):
         ct = ctypes
         x11 = xext = dpy = win = gc = None
         root = 0
+        cmap = 0
+        image_cache: dict[tuple, list] = {}
         try:
             def _load(names):
                 last = None
@@ -1927,37 +2662,55 @@ class SystemCursorOverlay(CursorOverlay):
                         last = exc
                 raise last or OSError("library unavailable")
 
+            if not _PIL_AVAILABLE:
+                raise RuntimeError("Pillow (PIL) required for cursor renderer")
             x11 = _load(("libX11.so.6", "libX11.so"))
             xext = _load(("libXext.so.6", "libXext.so"))
+            vp, ul, ci = ct.c_void_p, ct.c_ulong, ct.c_int
 
             class XSetWindowAttributes(ct.Structure):
                 _fields_ = [
-                    ("background_pixmap", ct.c_ulong),
-                    ("background_pixel", ct.c_ulong),
-                    ("border_pixmap", ct.c_ulong),
-                    ("border_pixel", ct.c_ulong),
-                    ("bit_gravity", ct.c_int),
-                    ("win_gravity", ct.c_int),
-                    ("backing_store", ct.c_int),
-                    ("backing_planes", ct.c_ulong),
-                    ("backing_pixel", ct.c_ulong),
-                    ("save_under", ct.c_int),
+                    ("background_pixmap", ul),
+                    ("background_pixel", ul),
+                    ("border_pixmap", ul),
+                    ("border_pixel", ul),
+                    ("bit_gravity", ci),
+                    ("win_gravity", ci),
+                    ("backing_store", ci),
+                    ("backing_planes", ul),
+                    ("backing_pixel", ul),
+                    ("save_under", ci),
                     ("event_mask", ct.c_long),
                     ("do_not_propagate_mask", ct.c_long),
-                    ("override_redirect", ct.c_int),
-                    ("colormap", ct.c_ulong),
-                    ("cursor", ct.c_ulong),
+                    ("override_redirect", ci),
+                    ("colormap", ul),
+                    ("cursor", ul),
                 ]
 
-            class XColor(ct.Structure):
-                _fields_ = [("pixel", ct.c_ulong), ("red", ct.c_ushort),
-                            ("green", ct.c_ushort), ("blue", ct.c_ushort),
-                            ("flags", ct.c_ubyte), ("pad", ct.c_ubyte)]
+            class XVisualInfo(ct.Structure):
+                _fields_ = [
+                    ("visual", vp),
+                    ("visualid", ul),
+                    ("screen", ci),
+                    ("depth", ci),
+                    ("c_class", ci),
+                    ("red_mask", ul),
+                    ("green_mask", ul),
+                    ("blue_mask", ul),
+                    ("colormap_size", ci),
+                    ("bits_per_rgb", ci),
+                ]
 
-            class XPoint(ct.Structure):
-                _fields_ = [("x", ct.c_short), ("y", ct.c_short)]
+            class XImageHdr(ct.Structure):
+                _fields_ = [
+                    ("width", ci), ("height", ci), ("xoffset", ci),
+                    ("format", ci), ("data", vp),
+                    ("byte_order", ci), ("bitmap_unit", ci),
+                    ("bitmap_bit_order", ci), ("bitmap_pad", ci),
+                    ("depth", ci), ("bytes_per_line", ci),
+                    ("bits_per_pixel", ci),
+                ]
 
-            vp, ul, ci = ct.c_void_p, ct.c_ulong, ct.c_int
             x11.XOpenDisplay.restype = vp
             x11.XOpenDisplay.argtypes = [ct.c_char_p]
             x11.XCloseDisplay.argtypes = [vp]
@@ -1965,14 +2718,20 @@ class SystemCursorOverlay(CursorOverlay):
             x11.XDefaultScreen.argtypes = [vp]
             x11.XRootWindow.restype = ul
             x11.XRootWindow.argtypes = [vp, ci]
-            x11.XDefaultColormap.restype = ul
-            x11.XDefaultColormap.argtypes = [vp, ci]
-            x11.XAllocColor.restype = ci
-            x11.XAllocColor.argtypes = [vp, ul, ct.POINTER(XColor)]
+            x11.XDefaultVisual.restype = vp
+            x11.XDefaultVisual.argtypes = [vp, ci]
+            x11.XDefaultDepth.restype = ci
+            x11.XDefaultDepth.argtypes = [vp, ci]
             x11.XCreateSimpleWindow.restype = ul
-            x11.XCreateSimpleWindow.argtypes = [vp, ul, ci, ci,
-                                                ct.c_uint, ct.c_uint,
-                                                ct.c_uint, ul, ul]
+            x11.XCreateSimpleWindow.argtypes = [
+                vp, ul, ci, ci, ct.c_uint, ct.c_uint, ct.c_uint, ul, ul]
+            x11.XCreateWindow.restype = ul
+            x11.XCreateWindow.argtypes = [
+                vp, ul, ci, ci, ct.c_uint, ct.c_uint, ct.c_uint, ci,
+                ct.c_uint, vp, ul, vp]
+            x11.XCreateColormap.restype = ul
+            x11.XCreateColormap.argtypes = [vp, ul, vp, ci]
+            x11.XFreeColormap.argtypes = [vp, ul]
             x11.XChangeWindowAttributes.argtypes = [
                 vp, ul, ul, ct.POINTER(XSetWindowAttributes)]
             x11.XStoreName.argtypes = [vp, ul, ct.c_char_p]
@@ -1980,14 +2739,12 @@ class SystemCursorOverlay(CursorOverlay):
             x11.XMapRaised.argtypes = [vp, ul]
             x11.XUnmapWindow.argtypes = [vp, ul]
             x11.XRaiseWindow.argtypes = [vp, ul]
-            x11.XMoveResizeWindow.argtypes = [vp, ul, ci, ci,
-                                              ct.c_uint, ct.c_uint]
+            x11.XMoveResizeWindow.argtypes = [
+                vp, ul, ci, ci, ct.c_uint, ct.c_uint]
             x11.XDestroyWindow.argtypes = [vp, ul]
             x11.XCreateGC.restype = vp
             x11.XCreateGC.argtypes = [vp, ul, ul, vp]
             x11.XFreeGC.argtypes = [vp, vp]
-            x11.XSetForeground.argtypes = [vp, vp, ul]
-            x11.XSetLineAttributes.argtypes = [vp, vp, ct.c_uint, ci, ci, ci]
             x11.XFlush.argtypes = [vp]
             x11.XSync.argtypes = [vp, ci]
             x11.XDisplayWidth.restype = ci
@@ -1999,99 +2756,273 @@ class SystemCursorOverlay(CursorOverlay):
                 vp, ul, ct.POINTER(ul), ct.POINTER(ul),
                 ct.POINTER(ci), ct.POINTER(ci),
                 ct.POINTER(ci), ct.POINTER(ci), ct.POINTER(ct.c_uint)]
-            x11.XFillPolygon.argtypes = [vp, ul, vp,
-                                         ct.POINTER(XPoint), ci, ci, ci]
-            x11.XDrawLines.argtypes = [vp, ul, vp,
-                                       ct.POINTER(XPoint), ci, ci]
-            x11.XDrawArc.argtypes = [vp, ul, vp, ci, ci,
-                                     ct.c_uint, ct.c_uint, ci, ci]
-            x11.XFillArc.argtypes = [vp, ul, vp, ci, ci,
-                                     ct.c_uint, ct.c_uint, ci, ci]
-            x11.XFillRectangle.argtypes = [vp, ul, vp, ci, ci,
-                                           ct.c_uint, ct.c_uint]
-            x11.XDrawRectangle.argtypes = [vp, ul, vp, ci, ci,
-                                           ct.c_uint, ct.c_uint]
-            x11.XDrawString.argtypes = [vp, ul, vp, ci, ci,
-                                        ct.c_char_p, ci]
+            x11.XInternAtom.restype = ul
+            x11.XInternAtom.argtypes = [vp, ct.c_char_p, ci]
+            x11.XGetSelectionOwner.restype = ul
+            x11.XGetSelectionOwner.argtypes = [vp, ul]
+            x11.XMatchVisualInfo.restype = ci
+            x11.XMatchVisualInfo.argtypes = [vp, ci, ci, ci, vp]
+            x11.XChangeProperty.argtypes = [
+                vp, ul, ul, ul, ci, ci, vp, ci]
+            x11.XCreateImage.restype = vp
+            x11.XCreateImage.argtypes = [
+                vp, vp, ct.c_uint, ci, ci, vp, ct.c_uint, ct.c_uint, ci, ci]
+            x11.XPutImage.argtypes = [
+                vp, ul, vp, vp, ci, ci, ci, ci, ct.c_uint, ct.c_uint]
+            x11.XDestroyImage.argtypes = [vp]
 
-            # XShape must exist (required for click-through).
+            rect_t = _xrectangle_type(ct)
             xext.XShapeQueryExtension.restype = ci
             xext.XShapeQueryExtension.argtypes = [
                 vp, ct.POINTER(ci), ct.POINTER(ci),
                 ct.POINTER(ci), ct.POINTER(ci)]
             xext.XShapeCombineRectangles.argtypes = [
-                vp, ul, ci, ci, ci, vp, ci, ci, ci]
+                vp, ul, ci, ci, ci, ct.POINTER(rect_t), ci, ci, ci]
+            xext.XShapeCombineRectangles.restype = None
 
             dpy = x11.XOpenDisplay(None)
             if not dpy:
                 raise RuntimeError("XOpenDisplay failed")
-
             screen = x11.XDefaultScreen(dpy)
             root = x11.XRootWindow(dpy, screen)
-            win = x11.XCreateSimpleWindow(dpy, root, 0, 0, 72, 72, 0, 0, 0)
-            if not win:
-                raise RuntimeError("XCreateSimpleWindow failed")
-            attr = XSetWindowAttributes()
-            attr.override_redirect = 1
-            attr.background_pixel = 0x010203
-            x11.XChangeWindowAttributes(
-                dpy, win,
-                self._CW_OVERRIDE_REDIRECT | self._CW_BACK_PIXEL,
-                ct.byref(attr))
-            x11.XStoreName(dpy, win, b"OpenSkydive Cursor")
-            x11.XSelectInput(dpy, win, 0)  # never receive input events
-            gc = x11.XCreateGC(dpy, win, 0, None)
-            if not gc:
-                raise RuntimeError("XCreateGC failed")
+            sw = max(1, int(x11.XDisplayWidth(dpy, screen)))
+            sh = max(1, int(x11.XDisplayHeight(dpy, screen)))
 
-            # Probe XShape extension.
+            # Probe XShape extension (required for click-through).
             a, b, c, d = ci(), ci(), ci(), ci()
             if not xext.XShapeQueryExtension(
                     dpy, ct.byref(a), ct.byref(b), ct.byref(c), ct.byref(d)):
                 raise RuntimeError("XShape extension unavailable")
 
-            colormap = x11.XDefaultColormap(dpy, screen)
+            # Choose ARGB (composited) vs 1-bit XShape mask fallback.
+            has_comp = False
+            try:
+                cm_atom = x11.XInternAtom(
+                    dpy, f"_NET_WM_CM_S{screen}".encode(), 0)
+                owner = x11.XGetSelectionOwner(dpy, cm_atom) if cm_atom else 0
+                has_comp = bool(owner)
+            except Exception:
+                has_comp = False
+            vi = XVisualInfo()
+            has_argb_visual = False
+            try:
+                has_argb_visual = bool(x11.XMatchVisualInfo(
+                    dpy, screen, 32, 4, ct.byref(vi)))  # TrueColor = 4
+            except Exception:
+                has_argb_visual = False
+            use_argb = bool(has_comp and has_argb_visual)
+            force_argb = os.environ.get(
+                "OPENSKYDIVE_CURSOR_ARGB", "").strip().lower()
+            if force_argb in ("0", "false", "off", "no"):
+                use_argb = False
+            elif force_argb in ("1", "true", "on", "yes") and has_argb_visual:
+                use_argb = True
+            default_depth = int(x11.XDefaultDepth(dpy, screen))
+            default_visual = x11.XDefaultVisual(dpy, screen)
+            if not use_argb and default_depth not in (24, 32):
+                raise RuntimeError(
+                    f"unsupported X11 default depth {default_depth}")
 
-            def alloc(hex_color: str) -> int:
-                h = hex_color.lstrip("#")
-                if len(h) != 6:
-                    h = "FF6233"
-                rc = XColor()
-                rc.red = int(h[0:2], 16) * 257
-                rc.green = int(h[2:4], 16) * 257
-                rc.blue = int(h[4:6], 16) * 257
-                if x11.XAllocColor(dpy, colormap, ct.byref(rc)):
-                    return int(rc.pixel)
-                return 0xFFFFFF
+            attr = XSetWindowAttributes()
+            if use_argb:
+                cmap = int(x11.XCreateColormap(
+                    dpy, root, ct.c_void_p(vi.visual), 0))
+                attr.background_pixel = 0
+                attr.border_pixel = 0
+                attr.override_redirect = 1
+                attr.colormap = cmap
+                mask = (self._CW_BACK_PIXEL | self._CW_BORDER_PIXEL
+                        | self._CW_OVERRIDE_REDIRECT | self._CW_COLORMAP)
+                win = x11.XCreateWindow(
+                    dpy, root, 0, 0, _BASE_WIN_W, _BASE_WIN_H, 0, 32, 1,
+                    ct.c_void_p(vi.visual), mask, ct.byref(attr))
+            else:
+                win = x11.XCreateSimpleWindow(
+                    dpy, root, 0, 0, _BASE_WIN_W, _BASE_WIN_H, 0, 0, 0)
+                if win:
+                    attr.background_pixel = 0
+                    attr.override_redirect = 1
+                    x11.XChangeWindowAttributes(
+                        dpy, win,
+                        self._CW_BACK_PIXEL | self._CW_OVERRIDE_REDIRECT,
+                        ct.byref(attr))
+            if not win:
+                raise RuntimeError("X window creation failed")
 
-            colors: dict[str, int] = {}
+            # Overlay hygiene: no WM_NAME app title, skip taskbar/pager,
+            # non-focusable override-redirect notification window.
+            try:
+                def atom(name: str) -> int:
+                    return int(x11.XInternAtom(dpy, name.encode(), 0))
 
-            def pixel(name: str) -> int:
-                if name not in colors:
-                    colors[name] = alloc(name)
-                return colors[name]
+                def change_prop(name: str, prop_type: int, values) -> None:
+                    arr = (ul * len(values))(*[int(v) for v in values])
+                    x11.XChangeProperty(
+                        dpy, win, atom(name), int(prop_type), 32, 0,
+                        ct.cast(arr, vp), len(values))
 
-            # Install click-through + bounding shape BEFORE mapping.
-            rects = TkCursorOverlay._bounding_shape_rects(72, 72, False)
-            shape_res = apply_click_through(win, rects, ctypes_mod=ct,
-                                            x11=x11, xext=xext, dpy=dpy,
-                                            close=False)
+                net_state = [atom("_NET_WM_STATE_SKIP_TASKBAR"),
+                             atom("_NET_WM_STATE_SKIP_PAGER"),
+                             atom("_NET_WM_STATE_ABOVE"),
+                             atom("_NET_WM_STATE_STICKY")]
+                change_prop("_NET_WM_STATE", 4, net_state)  # XA_ATOM
+                change_prop("_NET_WM_WINDOW_TYPE", 4,
+                            [atom("_NET_WM_WINDOW_TYPE_NOTIFICATION")])
+                # WM_HINTS: flags=InputHint(1), input=False -> no focus.
+                change_prop("WM_HINTS", atom("WM_HINTS"),
+                            [1, 0, 0, 0, 0, 0, 0, 0, 0])
+                x11.XStoreName(dpy, win, b"")
+            except Exception:
+                pass
+            x11.XSelectInput(dpy, win, 0)  # never receive input events
+            gc = x11.XCreateGC(dpy, win, 0, None)
+            if not gc:
+                raise RuntimeError("XCreateGC failed")
+
+            # XImage cache (reuse per geometry / mode).
+            def _destroy_images():
+                for ent in list(image_cache.values()):
+                    try:
+                        hdr = ct.cast(ent[0], ct.POINTER(XImageHdr))
+                        hdr.contents.data = None
+                        x11.XDestroyImage(ent[0])
+                    except Exception:
+                        pass
+                image_cache.clear()
+
+            def _get_image(key: str, w: int, h: int):
+                k = (key, int(w), int(h))
+                ent = image_cache.get(k)
+                if ent is not None:
+                    return ent
+                if len(image_cache) > 6:
+                    _destroy_images()
+                nbytes = int(w) * int(h) * 4
+                buf = (ct.c_char * nbytes)()
+                depth = 32 if key == "argb" else int(default_depth)
+                visual = (ct.c_void_p(vi.visual) if key == "argb"
+                          else ct.c_void_p(default_visual))
+                ptr = x11.XCreateImage(
+                    dpy, visual, depth, 2, 0, ct.cast(buf, vp),
+                    int(w), int(h), 32, int(w) * 4)
+                if not ptr:
+                    raise RuntimeError("XCreateImage failed")
+                try:
+                    hdr = ct.cast(ptr, ct.POINTER(XImageHdr)).contents
+                    if int(hdr.bits_per_pixel) != 32:
+                        raise RuntimeError(
+                            f"unsupported bits_per_pixel {hdr.bits_per_pixel}")
+                except Exception:
+                    try:
+                        hdr = ct.cast(ptr, ct.POINTER(XImageHdr))
+                        hdr.contents.data = None
+                        x11.XDestroyImage(ptr)
+                    except Exception:
+                        pass
+                    raise
+                ent = [ptr, buf, nbytes]
+                image_cache[k] = ent
+                return ent
+
+            def _put_bitmap(key: str, data: bytes, w: int, h: int) -> None:
+                ent = _get_image(key, w, h)
+                if len(data) != ent[2]:
+                    raise ValueError("pixel buffer size mismatch")
+                ct.memmove(ct.addressof(ent[1]), data, len(data))
+                x11.XPutImage(dpy, win, gc, ent[0], 0, 0, 0, 0,
+                              int(w), int(h))
+
+            def _combine_shape(kind: int, rects) -> None:
+                arr = None
+                n = 0
+                if rects:
+                    arr = (rect_t * len(rects))(*[
+                        rect_t(int(round(x)), int(round(y)),
+                               max(0, int(round(w))),
+                               max(0, int(round(h))))
+                        for (x, y, w, h) in rects])
+                    n = len(rects)
+                xext.XShapeCombineRectangles(
+                    dpy, win, kind, 0, 0, arr, n, 0, 0)
+
+            # Install click-through (+ tight bounding shape in mask mode)
+            # BEFORE mapping the window.
+            measure = _default_measure
+            pointer_queried = False
+
+            def _query_pointer():
+                nonlocal pointer_queried
+                if not should_poll_pointer(
+                        self.track_pointer, pointer_queried,
+                        self.machine.pointer_known):
+                    return
+                try:
+                    rr, rc, rx, ry, wx, wy = (
+                        ul(), ul(), ci(), ci(), ci(), ci())
+                    maskq = ct.c_uint()
+                    if x11.XQueryPointer(
+                            dpy, root, ct.byref(rr), ct.byref(rc),
+                            ct.byref(rx), ct.byref(ry), ct.byref(wx),
+                            ct.byref(wy), ct.byref(maskq)):
+                        self.machine.set_pointer(rx.value, ry.value)
+                except Exception:
+                    pass
+                pointer_queried = True
+
+            def _geometry(frame: CursorFrame, layout: dict):
+                width, height = int(layout["width"]), int(layout["height"])
+                fx = max(0.0, min(float(sw - 1), float(frame.x)))
+                fy = max(0.0, min(float(sh - 1), float(frame.y)))
+                ox = int(round(fx - layout["tip_x"]))
+                oy = int(round(fy - layout["tip_y"]))
+                ox = max(0, min(max(0, sw - width), ox))
+                oy = max(0, min(max(0, sh - height), oy))
+                return width, height, fx, fy, ox, oy
+
+            _query_pointer()
+            frame = self.machine.tick()
+            layout = layout_cursor_frame(
+                frame, measure, hotspot_y=self.hotspot[1])
+            width, height, fx, fy, ox, oy = _geometry(frame, layout)
+            img = render_cursor_image(frame, layout, ox, oy, fx, fy)
+            rects = image_mask_rects(img)
+            shape_res = apply_click_through(
+                win, rects if not use_argb else None,
+                ctypes_mod=ct, x11=x11, xext=xext, dpy=dpy, close=False)
             self._shape_ok = bool(shape_res.get("ok"))
-            if self.require_click_through and not self._shape_ok:
-                raise RuntimeError(
-                    f"click-through unavailable: {shape_res.get('error')}")
             if not self._shape_ok:
-                raise RuntimeError(
-                    f"XShape click-through unavailable: {shape_res.get('error')}")
+                err = shape_res.get("error") or "unknown shape failure"
+                raise RuntimeError(f"click-through unavailable: {err}")
+            # apply_click_through installed argtypes for its own XRectangle
+            # class; re-bind for our direct bounding-shape updates.
+            xext.XShapeCombineRectangles.argtypes = [
+                vp, ul, ci, ci, ci, ct.POINTER(rect_t), ci, ci, ci]
+            x11.XMoveResizeWindow(dpy, win, ox, oy, width, height)
+            if use_argb:
+                data = image_to_argb_bytes(img)
+                _put_bitmap("argb", data, width, height)
+            else:
+                data = image_to_rgb24_bytes(img)
+                _put_bitmap("rgb", data, width, height)
+            self._render_mode = "argb" if use_argb else "mask"
             x11.XMapRaised(dpy, win)
             x11.XSync(dpy, 0)
         except Exception as exc:
             self._error = str(exc) or type(exc).__name__
             try:
+                for ent in list(image_cache.values()):
+                    try:
+                        ct.cast(ent[0], ct.POINTER(XImageHdr)).contents.data = None
+                        x11.XDestroyImage(ent[0])
+                    except Exception:
+                        pass
+                image_cache.clear()
                 if gc and dpy:
                     x11.XFreeGC(dpy, gc)
                 if win and dpy:
                     x11.XDestroyWindow(dpy, win)
+                if cmap and dpy:
+                    x11.XFreeColormap(dpy, cmap)
                 if dpy and x11:
                     x11.XCloseDisplay(dpy)
             except Exception:
@@ -2104,24 +3035,14 @@ class SystemCursorOverlay(CursorOverlay):
         self._ready.set()
         interval = 1.0 / self.fps
         shown = True
-        last_raise = 0.0
-        canvas_w = 72
+        last_geom = (ox, oy, width, height)
+        last_data = data
+        last_rects = rects
+        last_raise = time.monotonic()
         try:
             while not self._stop_evt.is_set():
                 t0 = time.monotonic()
-                # Live pointer via XQueryPointer (never warps real pointer).
-                try:
-                    rr, rc, rx, ry, wx, wy = ul(), ul(), ci(), ci(), ci(), ci()
-                    mask = ct.c_uint()
-                    if x11.XQueryPointer(dpy, root, ct.byref(rr), ct.byref(rc),
-                                         ct.byref(rx), ct.byref(ry),
-                                         ct.byref(wx), ct.byref(wy),
-                                         ct.byref(mask)):
-                        self.machine.set_pointer(rx.value, ry.value)
-                except Exception:
-                    pass
-                # Always tick so animations/transitions progress even when no
-                # new producer update arrives (fixes frozen overlay).
+                _query_pointer()
                 frame = self.machine.tick(t0)
                 with self._lock:
                     self._last_frame = frame
@@ -2132,36 +3053,45 @@ class SystemCursorOverlay(CursorOverlay):
                         x11.XUnmapWindow(dpy, win)
                         x11.XFlush(dpy)
                         shown = False
+                        last_data = None
                     elif not hidden and not shown:
                         x11.XMapRaised(dpy, win)
                         x11.XFlush(dpy)
                         shown = True
+                        last_data = None
                     if not hidden:
-                        try:
-                            sw = int(x11.XDisplayWidth(dpy, screen))
-                            sh = int(x11.XDisplayHeight(dpy, screen))
-                        except Exception:
-                            sw, sh = 1920, 1080
-                        if sw <= 0:
-                            sw = 1920
-                        if sh <= 0:
-                            sh = 1080
-                        new_w = self._render_frame(
-                            x11, ct, dpy, win, root, gc, screen,
-                            int(sw), int(sh), frame, pixel, XPoint, ci, ul)
-                        if new_w != canvas_w:
-                            canvas_w = new_w
-                            rects = TkCursorOverlay._bounding_shape_rects(
-                                new_w, 72, bool(frame.message))
-                            apply_click_through(
-                                win, rects, ctypes_mod=ct, x11=x11,
-                                xext=xext, dpy=dpy, close=False)
+                        layout = layout_cursor_frame(
+                            frame, measure, hotspot_y=self.hotspot[1])
+                        width, height, fx, fy, ox, oy = _geometry(
+                            frame, layout)
+                        geom = (ox, oy, width, height)
+                        geom_changed = geom != last_geom
+                        if geom_changed:
+                            x11.XMoveResizeWindow(
+                                dpy, win, ox, oy, width, height)
+                            last_geom = geom
+                        img = render_cursor_image(
+                            frame, layout, ox, oy, fx, fy)
+                        if use_argb:
+                            data = image_to_argb_bytes(img)
+                            if data != last_data:
+                                _put_bitmap("argb", data, width, height)
+                                last_data = data
+                        else:
+                            data = image_to_rgb24_bytes(img)
+                            rects = image_mask_rects(img)
+                            if rects != last_rects or geom_changed:
+                                _combine_shape(self._SHAPE_BOUNDING, rects)
+                                last_rects = rects
+                            if data != last_data:
+                                _put_bitmap("rgb", data, width, height)
+                                last_data = data
                         x11.XFlush(dpy)
                         if t0 - last_raise > 0.5:
                             x11.XRaiseWindow(dpy, win)
                             last_raise = t0
                 except Exception:
-                    pass
+                    pass  # never let a paint error kill the overlay loop
                 self._wake.clear()
                 remaining = interval - (time.monotonic() - t0)
                 if remaining > 0:
@@ -2170,10 +3100,22 @@ class SystemCursorOverlay(CursorOverlay):
             self._error = str(exc) or type(exc).__name__
         finally:
             try:
+                for ent in list(image_cache.values()):
+                    try:
+                        ct.cast(ent[0], ct.POINTER(XImageHdr)).contents.data = None
+                        x11.XDestroyImage(ent[0])
+                    except Exception:
+                        pass
+                image_cache.clear()
+            except Exception:
+                pass
+            try:
                 if gc and dpy:
                     x11.XFreeGC(dpy, gc)
                 if win and dpy:
                     x11.XDestroyWindow(dpy, win)
+                if cmap and dpy:
+                    x11.XFreeColormap(dpy, cmap)
                 if dpy and x11:
                     x11.XCloseDisplay(dpy)
             except Exception:
@@ -2181,156 +3123,6 @@ class SystemCursorOverlay(CursorOverlay):
             with self._lock:
                 self._started = False
             self._ready.set()
-
-    def _render_frame(self, x11, ct, dpy, win, root, gc, screen,
-                      screen_w, screen_h, frame: CursorFrame,
-                      pixel, XPoint, ci, ul) -> int:
-        state = frame.state
-        style = STATE_STYLES[state]
-        color, hi, deep = style["color"], style["hi"], style["deep"]
-        raw_msg = frame.message or ""
-        if raw_msg:
-            # X core fonts are not UTF-8 safe; keep display text ASCII-safe.
-            raw_msg = raw_msg.encode("latin-1", "replace").decode("latin-1")
-        if len(raw_msg) > 30:
-            msg = raw_msg[:29] + "…".encode("latin-1","replace").decode("latin-1")
-        else:
-            msg = raw_msg
-        msg = msg[:31]
-        width = 72
-        if msg:
-            width = max(120, min(260, 76 + len(msg) * 7))
-        height = 72
-        hx, hy = self.hotspot
-        shake_x, shake_y = frame.shake
-        fx = max(0.0, min(float(screen_w - 1), float(frame.x)))
-        fy = max(0.0, min(float(screen_h - 1), float(frame.y)))
-        ox = int(round(fx - hx))
-        oy = int(round(fy - hy))
-        ox = max(0, min(max(0, screen_w - width), ox))
-        oy = max(0, min(max(0, screen_h - height), oy))
-        x11.XMoveResizeWindow(dpy, win, ox, oy, width, height)
-
-        def set_fg(hexv):
-            x11.XSetForeground(dpy, gc, pixel(hexv))
-
-        def set_lw(w):
-            x11.XSetLineAttributes(dpy, gc, int(w), 0, 0, 0)
-
-        def fill_arc(cx, cy, r, hexv):
-            set_fg(hexv)
-            x11.XFillArc(dpy, win, gc, int(cx - r), int(cy - r),
-                         int(2 * r), int(2 * r), 0, 360 * 64)
-
-        def draw_arc(cx, cy, r, hexv, lw=1):
-            set_fg(hexv)
-            set_lw(lw)
-            x11.XDrawArc(dpy, win, gc, int(cx - r), int(cy - r),
-                         int(2 * r), int(2 * r), 0, 360 * 64)
-
-        def line(x0, y0, x1, y1, hexv, lw=2):
-            set_fg(hexv)
-            set_lw(lw)
-            pts = (XPoint * 2)(XPoint(int(x0), int(y0)),
-                               XPoint(int(x1), int(y1)))
-            x11.XDrawLines(dpy, win, gc, pts, 2, 0)
-
-        def rect(x, y, w, h, hexv, filled=True, lw=1):
-            set_fg(hexv)
-            if filled:
-                x11.XFillRectangle(dpy, win, gc, int(x), int(y),
-                                   max(1, int(w)), max(1, int(h)))
-            else:
-                set_lw(lw)
-                x11.XDrawRectangle(dpy, win, gc, int(x), int(y),
-                                   max(1, int(w)), max(1, int(h)))
-
-        lx = fx - ox + shake_x
-        ly = fy - oy + shake_y
-        # Clear background.
-        set_fg("#010203")
-        x11.XFillRectangle(dpy, win, gc, 0, 0, width, height)
-
-        for (tx, ty, diam, alpha) in frame.trail:
-            txl, tyl = tx - ox, ty - oy
-            if -20 <= txl <= width + 20 and -20 <= tyl <= height + 20:
-                fill_arc(txl, tyl, max(1.0, diam / 2.0), deep)
-
-        if state == CursorState.LISTENING:
-            rs = frame.ring_scale
-            # Inner / outer rings per Freefall listening design.
-            draw_arc(lx + 18, ly + 20, 17.0 * (1.0 + 0.90 * frame.level),
-                     hi, 2)
-            draw_arc(lx + 18, ly + 20,
-                     17.0 * (1.3 + 1.3 * frame.level), color, 1)
-
-        if state == CursorState.THINKING:
-            for i in range(3):
-                ang = frame.phase.time * 3.2 + i * (2 * math.pi / 3)
-                px = lx + 18 + math.cos(ang) * 23
-                py = ly + 24 + math.sin(ang) * 23
-                rr = 2.2 + 1.0 * math.sin(frame.phase.time * 5.0 + i * 1.7)
-                fill_arc(px, py, max(0.8, rr), hi if i % 2 == 0 else color)
-
-        # Teardrop body (tip at pointer; body down-right).
-        sc = frame.scale
-        cxw, cyw = lx + 15.0, ly + 20.0
-        raw_pts = [
-            (lx, ly), (lx + 7, ly + 4), (lx + 15, ly + 7),
-            (lx + 23, ly + 11), (lx + 29, ly + 19), (lx + 30, ly + 29),
-            (lx + 25, ly + 38), (lx + 17, ly + 43), (lx + 8, ly + 40),
-            (lx + 2, ly + 32), (lx + 1, ly + 22), (lx, ly),
-        ]
-        pts = (XPoint * len(raw_pts))(*[
-            XPoint(int(cxw + (x - cxw) * sc), int(cyw + (y - cyw) * sc))
-            for (x, y) in raw_pts])
-        set_fg(color)
-        x11.XFillPolygon(dpy, win, gc, pts, len(raw_pts), 0, 0)
-        set_fg(hi)
-        set_lw(2)
-        x11.XDrawLines(dpy, win, gc, pts, len(raw_pts), 0)
-        fill_arc(lx + 13.5 * sc, ly + 22 * sc, 4.0 * sc, hi)
-
-        def poly_line(points, hexv, lw=2):
-            set_fg(hexv)
-            set_lw(lw)
-            arr = (XPoint * len(points))(
-                *[XPoint(int(x), int(y)) for x, y in points])
-            x11.XDrawLines(dpy, win, gc, arr, len(points), 0)
-
-        if state == CursorState.DONE:
-            rr = 26.0 * frame.ring_scale
-            draw_arc(lx + 16, ly + 20, rr, hi, 3)
-            poly_line([(lx + 8, ly + 20), (lx + 14, ly + 27),
-                       (lx + 25, ly + 12)], "#F3F4F7", 3)
-
-        if state == CursorState.WORKING and frame.target is not None:
-            rx = frame.target[0] - ox
-            ry = frame.target[1] - oy
-            if 0 <= rx <= width and 0 <= ry <= height:
-                draw_arc(rx, ry, 14, hi, 2)
-                if frame.click_pulse > 0:
-                    pr = 8.0 + 20.0 * (1.0 - frame.click_pulse)
-                    draw_arc(rx, ry, pr, hi, 2)
-
-        if state == CursorState.PAUSED:
-            rect(lx + 12, ly + 14, 4, 14, "#15171C")
-            rect(lx + 20, ly + 14, 4, 14, "#15171C")
-        elif state == CursorState.ERROR:
-            line(lx + 16, ly + 12, lx + 16, ly + 23, "#F3F4F7", 3)
-            fill_arc(lx + 16, ly + 28, 2.0, "#F3F4F7")
-
-        if msg:
-            rect(50, 14, width - 56, 44, "#15171C", filled=True)
-            rect(50, 14, width - 54, 44, color, filled=False, lw=2)
-            try:
-                set_fg("#F3F4F7")
-                x11.XDrawString(dpy, win, gc, 56, 40,
-                                msg.encode("utf-8", "replace"), len(msg))
-            except Exception:
-                pass
-        return width
-
 
 _x11_available_cache: dict[str, bool] = {}
 
@@ -2494,14 +3286,18 @@ def create_cursor_overlay(enabled=True,
         if injected and st["display"]:
             os.environ["DISPLAY"] = st["display"]
         require_ct = kwargs.pop("require_click_through", True)
+        track_pointer = (bool(kwargs.pop("track_pointer", False))
+                         or _env_track_pointer(env_map))
         if st["renderer"] == "tk":
             overlay = TkCursorOverlay(
                 state_machine=machine, fps=fps,
-                require_click_through=require_ct)
+                require_click_through=require_ct,
+                track_pointer=track_pointer)
         else:
             overlay = SystemCursorOverlay(
                 state_machine=machine, fps=fps,
-                require_click_through=require_ct)
+                require_click_through=require_ct,
+                track_pointer=track_pointer)
         overlay.start()
         return overlay
     except Exception as exc:
