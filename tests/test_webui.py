@@ -1801,6 +1801,30 @@ class TestRunWebGui(unittest.TestCase):
             finally:
                 srv.stop()
 
+    def test_listen_mode_starts_global_shortcut_watcher(self):
+        with tempfile.TemporaryDirectory() as d:
+            static = Path(d)
+            (static / "index.html").write_text("ok")
+            session = FakeSession()
+            watcher = mock.Mock()
+            with mock.patch("openskydive.webui.start_listen_shortcut",
+                            return_value=(watcher, "active", None)) as start:
+                srv = run_web_gui(session, listen_mode="ptt",
+                                  open_browser=False, static_dir=static,
+                                  port=0)
+                try:
+                    start.assert_called_once_with(session, mode="ptt")
+                    self.assertEqual(srv.controller.listen_mode, "ptt")
+                    self.assertEqual(srv.controller.global_shortcut, "active")
+                    self.assertIs(srv.listen_watcher, watcher)
+                    state = srv.controller.snapshot()["state"]
+                    self.assertEqual(state["globalShortcut"], "active")
+                    self.assertTrue(state["globalShortcutAvailable"])
+                    self.assertEqual(state["listenMode"], "ptt")
+                finally:
+                    srv.stop()
+            watcher.stop_watching.assert_called_once_with()
+
 
 if __name__ == "__main__":
     unittest.main()
