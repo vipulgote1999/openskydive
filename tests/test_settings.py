@@ -365,6 +365,44 @@ class TestSettingsStore(unittest.TestCase):
                          "https://api.example.com/v1")
         self.assertEqual(built["decider"].model, "planner-model")
 
+    def test_ollaya_verifier_model_selects_local_model_and_planner_escalation(self):
+        from openskydive.settings import build_verifier
+        from openskydive.verify import (
+            EscalatingVerifier, OllayaVerifier, OpenAICompatibleVerifier,
+        )
+        settings = dict(
+            DEFAULT_SETTINGS,
+            api_key="sk-key-1234567890",
+            model="planner-model",
+            verifier="ollaya",
+            verifier_model="d1:custom-vision",
+        )
+        with isolated_env(self.path):
+            v = build_verifier(settings)
+        self.assertIsInstance(v, EscalatingVerifier)
+        self.assertIsInstance(v.primary, OllayaVerifier)
+        self.assertEqual(v.primary.model, "d1:custom-vision")
+        self.assertEqual(v.backend, "ollaya:d1:custom-vision")
+        self.assertIsInstance(v.fallback, OpenAICompatibleVerifier)
+        self.assertEqual(v.fallback.model, "planner-model")
+
+    def test_ollaya_verifier_blank_model_defaults_to_d1_3b_vision(self):
+        from openskydive.settings import build_verifier
+        from openskydive.verify import EscalatingVerifier, OllayaVerifier
+        settings = dict(
+            DEFAULT_SETTINGS,
+            api_key="sk-key-1234567890",
+            model="planner-model",
+            verifier="ollaya",
+            verifier_model="",
+        )
+        with isolated_env(self.path):
+            v = build_verifier(settings)
+        self.assertIsInstance(v, EscalatingVerifier)
+        self.assertIsInstance(v.primary, OllayaVerifier)
+        self.assertEqual(v.primary.model, "d1:3b-vision")
+        self.assertEqual(v.fallback.model, "planner-model")
+
     def test_fetch_models_parses_ids_sends_auth_and_redacts_errors(self):
         captured = {}
 
