@@ -282,12 +282,21 @@ def ease_in_out_cubic(u: float) -> float:
     return 1.0 - ((-2.0 * u + 2.0) ** 3) / 2.0
 
 
+FLIGHT_MIN_DURATION_S = 0.06
+FLIGHT_MAX_DURATION_S = 0.22
+
+
 def flight_duration(distance: float) -> float:
-    d = max(0.0, float(distance))
-    # Freefall's calm, eye-trackable glide: d/900 clamped [0.55, 1.2]
-    # seconds.  Actions wait for this flight before firing the click so the
-    # OpenSkydive cursor visibly lands on target first.
-    return min(max(d / 900.0, 0.55), 1.20)
+    d = float(distance)
+    if math.isnan(d):
+        d = 0.0
+    d = max(0.0, d)
+    # Snappy, still-visible glide: d/2000 clamped [0.06, 0.22] seconds.
+    # Pointer actions block on wait_for_flight before firing, so keeping the
+    # clamp far below the old [0.55, 1.2] envelope removes ~0.5s of latency
+    # per pointer move while preserving an eased, arcing animation on screen.
+    return min(max(d / 2000.0, FLIGHT_MIN_DURATION_S),
+               FLIGHT_MAX_DURATION_S)
 
 
 def flight_plan(start: tuple[float, float], target: tuple[float, float],
@@ -1537,8 +1546,12 @@ class CursorStateMachine:
                 if fprot < 1.0:
                     samples = []
                     n_trail = 12
+                    # Scale trail spacing with the (now short) flight so the
+                    # trail still spans the glide instead of collapsing.
+                    trail_step = max(
+                        0.002, min(0.018, plan["duration"] / n_trail))
                     for i in range(1, n_trail + 1):
-                        tt = (now - i * 0.018 - self._flight_started)
+                        tt = (now - i * trail_step - self._flight_started)
                         u0 = tt / max(0.001, plan["duration"])
                         if u0 <= 0.0:
                             break
