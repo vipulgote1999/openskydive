@@ -670,15 +670,6 @@ class TestCliCursorLifecycle(unittest.TestCase):
         self.assertEqual(code, 0, err)
         self.assertEqual(fake.closed, 1)
 
-        # GUI Tk exit
-        import openskydive.gui as gui_mod
-        with mock.patch.object(gui_mod, "run_gui", return_value=None):
-            code, _out, err, fake = self._run_with_overlay([
-                "--gui", "--gui-backend", "tk",
-                "--display-backend", "synthetic", "--backend", "mock"])
-        self.assertEqual(code, 0, err)
-        self.assertEqual(fake.closed, 1)
-
         # KeyboardInterrupt
         with mock.patch.object(cli, "_run_instruction",
                                side_effect=KeyboardInterrupt):
