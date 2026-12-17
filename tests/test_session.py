@@ -4,12 +4,13 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from openskydive.actions import Action
-from openskydive.frames import SyntheticFrameSource
+from openskydive.frames import Frame, SyntheticFrameSource
 from openskydive.input_backends import SyntheticInputBackend
 from openskydive.overlay import HeadlessOverlay
 from openskydive.providers import MockProvider
 from openskydive.safety import SafetyGuard, allowing_confirmer
 from openskydive.session import AgentSession, EscEscDetector, SessionConfig
+from openskydive.verify import VerificationResult
 
 
 def make_session(guard=None, provider=None, **cfg):
@@ -1415,6 +1416,187 @@ class TestTaskCompletionFixes(unittest.TestCase):
                                  instant_commands=False))
         s4.run_instruction("click")
         self.assertGreaterEqual(backend4.let_go_calls, 1)
+
+
+class TestVerificationNoProgressEarlyStop(unittest.TestCase):
+    class _StaticFrameSource:
+        name = "static-test"
+
+        def __init__(self):
+            self.width, self.height = 64, 40
+            self.pixels = bytes([10, 20, 30]) * (self.width * self.height)
+
+        def set_pixels(self, pixels):
+            self.pixels = pixels
+
+        def grab(self, seq):
+            return Frame(seq=seq, timestamp=time.monotonic(),
+                         width=self.width, height=self.height,
+                         source=self.name, pixels=self.pixels)
+
+    class _ScriptedProvider:
+        name = "scripted"
+
+        def __init__(self, batches):
+            self.batches = list(batches)
+            self.calls = 0
+            self.instructions = []
+
+        def plan(self, instruction, frame, history):
+            self.calls += 1
+            self.instructions.append(instruction)
+            idx = self.calls - 1
+            if idx >= len(self.batches):
+                return []
+            batch = self.batches[idx]
+            if callable(batch):
+                return batch(instruction, frame, history)
+            return list(batch)
+
+    class _ScriptedVerifier:
+        name = "scripted"
+
+        def __init__(self, outcomes):
+            self.outcomes = list(outcomes)
+            self.calls = []
+
+        def verify(self, instruction, frame=None, history=None,
+                   result_events=None, attempts=1):
+            self.calls.append({"attempts": attempts, "frame": frame})
+            if not self.outcomes:
+                raise AssertionError("verifier called more times than scripted")
+            item = self.outcomes.pop(0)
+            if callable(item):
+                item = item(instruction, attempts)
+            return item
+
+    @staticmethod
+    def _verdict(verified, reason):
+        return VerificationResult(
+            verified=verified, reason=reason, confidence=0.8,
+            backend="scripted")
+
+    def _session(self, provider, verifier, source, **cfg):
+        backend = SyntheticInputBackend()
+        cfg.setdefault("fps", 50)
+        cfg.setdefault("frame_wait_timeout", 0.05)
+        cfg.setdefault("post_action_settle_s", 0.0)
+        cfg.setdefault("instant_commands", False)
+        cfg.setdefault("verifier", verifier)
+        session = AgentSession(
+            source, backend, provider,
+            guard=SafetyGuard(), overlay=HeadlessOverlay(),
+            config=SessionConfig(**cfg))
+        return session, backend
+
+    def test_no_action_retry_without_progress_stops_after_one_verification(self):
+        source = self._StaticFrameSource()
+        provider = self._ScriptedProvider([[], [], []])
+        verifier = self._ScriptedVerifier([
+            self._verdict(False, "still blank"),
+            self._verdict(False, "still blank"),
+            self._verdict(False, "still blank"),
+        ])
+        s, backend = self._session(
+            provider, verifier, source, max_re_verifications=2)
+        r = s.run_instruction("finish the task")
+
+        self.assertEqual(provider.calls, 2)
+        self.assertIn("Verifier rejected", provider.instructions[1])
+        self.assertEqual(len(verifier.calls), 1)
+        self.assertFalse(r.verified)
+        self.assertEqual(r.stopped_by, "unverified")
+        reason = (r.verification_reason or "").lower()
+        self.assertIn("no progress", reason)
+        self.assertIn("unchanged", reason)
+        kinds = [e.kind for e in r.events]
+        self.assertIn("unverified", kinds)
+        self.assertNotIn("planner-done", kinds)
+        unverified = next(e for e in r.events if e.kind == "unverified")
+        self.assertIn("unchanged", unverified.text.lower())
+        self.assertEqual(backend.executed, [])
+
+    def test_feedback_retry_action_still_allows_verification_recovery(self):
+        source = self._StaticFrameSource()
+        provider = self._ScriptedProvider([
+            [],
+            [Action("type", {"text": "title"}, "p")],
+            [],
+        ])
+        verifier = self._ScriptedVerifier([
+            self._verdict(False, "blank slide"),
+            self._verdict(True, "title visible"),
+        ])
+        s, backend = self._session(
+            provider, verifier, source, max_re_verifications=2)
+        r = s.run_instruction("add a title")
+
+        self.assertEqual(provider.calls, 3)
+        self.assertEqual([c["attempts"] for c in verifier.calls], [1, 2])
+        self.assertEqual([a.kind for a in backend.executed], ["type"])
+        self.assertTrue(r.verified)
+        self.assertIsNone(r.stopped_by)
+        kinds = [e.kind for e in r.events]
+        self.assertEqual(kinds.count("planner-done"), 1)
+
+    def test_three_attempt_max_still_works_with_action_progress(self):
+        source = self._StaticFrameSource()
+        provider = self._ScriptedProvider([
+            [],
+            [Action("click", {"x": 5, "y": 6}, "p")],
+            [],
+            [Action("click", {"x": 15, "y": 16}, "p")],
+            [],
+        ])
+        verifier = self._ScriptedVerifier([
+            self._verdict(False, "not yet"),
+            self._verdict(False, "not yet"),
+            self._verdict(False, "not yet"),
+        ])
+        s, backend = self._session(
+            provider, verifier, source, max_re_verifications=2)
+        r = s.run_instruction("finish the task")
+
+        self.assertEqual(provider.calls, 5)
+        self.assertEqual(
+            [c["attempts"] for c in verifier.calls], [1, 2, 3])
+        self.assertEqual(
+            [a.kind for a in backend.executed], ["click", "click"])
+        self.assertFalse(r.verified)
+        self.assertEqual(r.stopped_by, "unverified")
+        kinds = [e.kind for e in r.events]
+        self.assertIn("unverified", kinds)
+        self.assertNotIn("planner-done", kinds)
+
+    def test_frame_change_only_allows_verification_retry(self):
+        source = self._StaticFrameSource()
+        changed_pixels = bytes([250, 240, 230]) * (
+            source.width * source.height)
+
+        def change_frame_then_claim_done(instruction, frame, history):
+            source.set_pixels(changed_pixels)
+            time.sleep(0.05)
+            return []
+
+        provider = self._ScriptedProvider([
+            [],
+            change_frame_then_claim_done,
+        ])
+        verifier = self._ScriptedVerifier([
+            self._verdict(False, "old screen"),
+            self._verdict(True, "new screen shows result"),
+        ])
+        s, backend = self._session(
+            provider, verifier, source, max_re_verifications=2)
+        r = s.run_instruction("show the result")
+
+        self.assertEqual(provider.calls, 2)
+        self.assertEqual([c["attempts"] for c in verifier.calls], [1, 2])
+        self.assertEqual(backend.executed, [])
+        self.assertTrue(r.verified)
+        self.assertIsNone(r.stopped_by)
+        kinds = [e.kind for e in r.events]
+        self.assertEqual(kinds.count("planner-done"), 1)
 
 
 if __name__ == "__main__":
