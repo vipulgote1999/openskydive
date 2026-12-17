@@ -570,6 +570,12 @@ class TestNetpolicyLogging(_AuxLogCase):
         self.assertEqual(data["resolved_loopback"], True)
         self.assertFalse(self.records_for("url_rejected"))
 
+    def test_repeated_successful_validation_logs_once_per_state(self):
+        self.configure()
+        for _ in range(5):
+            netpolicy.validate_loopback_url("ws://127.0.0.1:8765/ws")
+        self.assertEqual(len(self.records_for("url_validated")), 1)
+
 
 class _FakeWlVirtual:
     @staticmethod
