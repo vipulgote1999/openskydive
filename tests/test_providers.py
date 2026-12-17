@@ -1309,6 +1309,32 @@ class TestPlannedHybridProvider(unittest.TestCase):
             "Open the Text Editor (xed), type hello into the document, "
             "save it as notes.txt"))
 
+    def test_libreoffice_calc_fast_path_uses_ctrl_home_and_formula(self):
+        from openskydive.providers import _fast_browser_actions
+        acts = _fast_browser_actions(
+            "Open LibreOffice Calc and compute 123+456 in cell A1, "
+            "confirming that 579 is visible.")
+        self.assertIsNotNone(acts)
+        self.assertEqual(acts[0].kind, "open_app")
+        self.assertEqual(acts[0].args["app"], "LibreOffice Calc")
+        keys = [a.args["keys"] for a in acts if a.kind == "key"]
+        self.assertIn(["ctrl", "home"], keys)
+        self.assertEqual(keys[-1], ["Return"])
+        typed = [a.args["text"] for a in acts if a.kind == "type"]
+        self.assertEqual(typed, ["=123+456"])
+        self.assertFalse(any(a.kind == "click" for a in acts))
+
+    def test_libreoffice_calc_does_not_route_to_gnome_calculator(self):
+        from openskydive.providers import (
+            _fast_browser_actions, _fast_calculator_actions,
+            _fast_libreoffice_calc_actions,
+        )
+        text = "Open LibreOffice Calc and compute 123+456 in cell A1"
+        self.assertIsNone(_fast_calculator_actions(text))
+        self.assertIsNotNone(_fast_libreoffice_calc_actions(text))
+        self.assertIsNone(_fast_libreoffice_calc_actions(
+            "Open LibreOffice Calc and compute 123+456 in cell B2"))
+
     def test_calculator_fast_path_types_expression_and_returns(self):
         from openskydive.providers import _fast_browser_actions
         acts = _fast_browser_actions(
