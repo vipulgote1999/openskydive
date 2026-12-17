@@ -1184,7 +1184,7 @@ class X11InputBackend:
         failed = False
         try:
             _run(["xdotool", "mousemove", str(x1), str(y1)])
-            time.sleep(0.3)
+            time.sleep(0.15)
             if alt:
                 _run(["xdotool", "keydown", "alt"])
                 self._track_key_down("alt")
@@ -1192,14 +1192,14 @@ class X11InputBackend:
             _run(["xdotool", "mousedown", "1"])
             self._track_button_down(1)
             pressed_button = True
-            time.sleep(0.1)
-            steps = max(1, max(abs(x2 - x1), abs(y2 - y1)) // 20)
+            time.sleep(0.06)
+            steps = max(3, max(abs(x2 - x1), abs(y2 - y1)) // 20)
             for i in range(1, steps + 1):
                 _run(["xdotool", "mousemove",
                       str(x1 + (x2 - x1) * i // steps),
                       str(y1 + (y2 - y1) * i // steps)])
-                time.sleep(0.05)
-            time.sleep(0.3)
+                time.sleep(0.025)
+            time.sleep(0.18)
         except BaseException:
             failed = True
             raise
@@ -1949,11 +1949,92 @@ def resolve_input_backend(kind: str):
 # Post-action pacing (scaled 1/cursor_speed). Kept small: input backends
 # are synchronous and the session's fresh-frame wait already gives apps a
 # chance to react; long sleeps here stacked up per step in multi-step
-# click/navigation flows. "wait" sleeps exactly its requested seconds.
+# click/navigation flows. A "wait" with no readiness condition sleeps
+# exactly its requested seconds; with conditions it polls in small chunks
+# and returns as soon as they are met (seconds remains the cap).
 _BASE_DELAY = {"move": 0.01, "click": 0.02, "double_click": 0.03,
                "right_click": 0.02, "drag": 0.05, "scroll": 0.015,
                "type": 0.01, "key": 0.015, "open_app": 0.05,
                "open_url": 0.05, "activate_window": 0.02, "wait": 0.0}
+
+_WAIT_CONDITION_POLL_INTERVAL = 0.05
+_WAIT_CONDITION_KEYS = (
+    "until_window_title", "until_window_gone",
+    "until_file_exists", "until_file_gone", "until_file_min_bytes",
+)
+
+
+def _check_wait_conditions(backend, args) -> tuple[bool, str]:
+    """Evaluate declarative wait readiness conditions.
+
+    Returns ``(met, reason)``; all supplied conditions must be satisfied.
+    Window checks use the backend's ``list_windows()`` (case-insensitive
+    title substring, mirroring activate_window); file checks use
+    ``os.path`` only.  Backend/filesystem errors count as "not met" so the
+    wait still falls back to its seconds cap instead of failing the task.
+    """
+    met = True
+    reasons = []
+    if "until_window_title" in args or "until_window_gone" in args:
+        lister = getattr(backend, "list_windows", None)
+        titles = None
+        if callable(lister):
+            try:
+                titles = []
+                for win in lister() or []:
+                    if isinstance(win, dict):
+                        title = win.get("title", "")
+                    else:
+                        title = win
+                    titles.append(str(title).lower())
+            except Exception:
+                titles = None
+        if titles is None:
+            met = False
+            reasons.append("windows_unavailable")
+        else:
+            if "until_window_title" in args:
+                needle = str(args["until_window_title"]).lower()
+                found = any(needle in title for title in titles)
+                if not found:
+                    met = False
+                reasons.append(
+                    "window_title_found" if found else "window_title_missing")
+            if "until_window_gone" in args:
+                needle = str(args["until_window_gone"]).lower()
+                gone = not any(needle in title for title in titles)
+                if not gone:
+                    met = False
+                reasons.append("window_gone" if gone else "window_present")
+    if "until_file_exists" in args:
+        path = str(args["until_file_exists"])
+        exists = False
+        try:
+            exists = os.path.exists(path)
+            if exists and "until_file_min_bytes" in args:
+                try:
+                    exists = (os.path.getsize(path)
+                              >= int(args["until_file_min_bytes"]))
+                except Exception:
+                    exists = False
+        except Exception:
+            exists = False
+        if not exists:
+            met = False
+        reasons.append("file_exists" if exists else "file_missing")
+    if "until_file_gone" in args:
+        path = str(args["until_file_gone"])
+        gone = False
+        try:
+            gone = not os.path.exists(path)
+        except Exception:
+            gone = False
+        if not gone:
+            met = False
+        reasons.append("file_gone" if gone else "file_present")
+    if not reasons:
+        reasons.append("no_conditions")
+    return met, ",".join(reasons)
 
 
 class ActionPreempted(Exception):
@@ -2023,6 +2104,7 @@ class ActionExecutor:
         status = "ok"
         error_text = None
         preempted = False
+        wait_extra = None
         if active:
             _log_action_event(
                 "action_start",
@@ -2054,9 +2136,29 @@ class ActionExecutor:
             elif kind == "delete_file": b.delete_file(str(a.get("target", "")))
             elif kind == "wait":
                 secs = float(a.get("seconds", 1.0) or 0.0)
-                if secs > 0:
-                    # Real sleep so pages can load before the next step or
-                    # verification (steer-preemptible via _pace's poll).
+                condition_keys = [k for k in _WAIT_CONDITION_KEYS if k in a]
+                if condition_keys:
+                    met, reason = _check_wait_conditions(b, a)
+                    remaining = secs
+                    waited = 0.0
+                    while not met and remaining > 1e-9:
+                        chunk = min(_WAIT_CONDITION_POLL_INTERVAL, remaining)
+                        # Steer/stop preemption happens inside _pace's poll;
+                        # normal condition polling does not consult poll.
+                        self._pace(chunk)
+                        remaining -= chunk
+                        waited += chunk
+                        met, reason = _check_wait_conditions(b, a)
+                    wait_extra = {
+                        "condition_met": bool(met),
+                        "reason": reason,
+                        "waited_s": round(waited, 6),
+                        "cap_s": secs,
+                        "conditions": {k: a.get(k) for k in condition_keys},
+                    }
+                elif secs > 0:
+                    # Exact fixed sleep (legacy behavior), steer-preemptible
+                    # via _pace's poll.
                     self._pace(secs)
                 delay = 0.0
             elif kind in ("annotate", "overlay_text", "speak"):
@@ -2097,6 +2199,8 @@ class ActionExecutor:
                         "preempted": preempted,
                         "error": error_text,
                     }
+                    if wait_extra is not None:
+                        data["wait_condition"] = wait_extra
                     _log_action_event(
                         "action_end", data, component="action",
                         level=(logging.WARNING if status == "error"
