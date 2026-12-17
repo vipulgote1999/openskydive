@@ -387,12 +387,48 @@ class WebUiController:
         self._confirm_resolution_source = ""
         self._confirm_local = threading.local()
         self._install_listener()
+        self._install_listening_listener()
         self._install_confirmer()
         _log_webui("controller_init", {
             "session_type": type(session).__name__ if session is not None else None,
             "speed": self.speed,
             "listen_mode": self.listen_mode,
         }, level=logging.DEBUG)
+
+    def _install_listening_listener(self) -> None:
+        """Bridge session-level listening changes into a live state push.
+
+        The global Ctrl+Space watcher calls session.start_listening() /
+        stop_listening() directly, bypassing controller.set_listening;
+        this observer keeps SSE clients and restored pages immediately in
+        sync instead of waiting for the next poll."""
+        prev = getattr(self.session, "listening_listener", None)
+
+        def _listener(active=True, level=None):
+            if callable(prev):
+                try:
+                    prev(active, level)
+                except TypeError:
+                    try:
+                        prev(active)
+                    except Exception:
+                        pass
+                except Exception:
+                    pass
+            self.notify_listening_changed()
+
+        try:
+            self.session.listening_listener = _listener
+        except Exception:
+            pass
+
+    def notify_listening_changed(self) -> None:
+        """Broadcast the current listening/session state immediately."""
+        with self._lock:
+            if self._closed:
+                return
+            state = self._state_locked()
+        self._broadcast({"type": "state", "state": state})
 
     def _install_confirmer(self) -> None:
         """Route risky-action approvals to the browser card when the
