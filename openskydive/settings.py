@@ -147,7 +147,7 @@ UI_BACKENDS = (
 )
 REASONING_EFFORTS = ("none", "minimal", "low", "medium", "high", "max")
 STT_BACKENDS = ("auto", "hex", "whisper")
-VERIFIER_MODES = ("off", "heuristic", "local", "openai-compatible")
+VERIFIER_MODES = ("off", "heuristic", "local", "openai-compatible", "ollaya")
 DECIDER_MODES = ("off", "local", "openai-compatible", "ollaya")
 
 DEFAULT_SETTINGS: dict[str, Any] = {
@@ -799,7 +799,7 @@ def validate_update(payload: dict[str, Any],
             out["dexter_url"] = _validate_ws_url(cleaned)
         elif key == "verifier":
             out["verifier"] = _validate_component_spec(
-                cleaned, "verifier", ("heuristic", "openai-compatible"))
+                cleaned, "verifier", ("heuristic", "openai-compatible", "ollaya"))
         elif key == "decider":
             out["decider"] = _validate_component_spec(
                 cleaned, "decider",
