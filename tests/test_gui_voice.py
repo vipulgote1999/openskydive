@@ -402,6 +402,83 @@ class TestGuiVoiceListener(unittest.TestCase):
         self.assertEqual(transcripts, [])
 
 
+class TestGuiVoiceEndpointing(unittest.TestCase):
+    def _make(self, s, stt, chunks, flush_on_release=False, sleep_s=0.0):
+        from openskydive.gui_voice import GuiVoiceListener
+
+        class TimedSource(FakeSource):
+            def chunks(self):
+                for c in self._chunks:
+                    if self.closed:
+                        return
+                    if sleep_s:
+                        time.sleep(sleep_s)
+                    yield c
+
+        src = TimedSource(chunks)
+        transcripts = []
+        listener = GuiVoiceListener(
+            s, transcripts.append, stt=stt, segment_s=0.05,
+            source_factory=lambda: src, busy=lambda: False, poll_s=0.01,
+            flush_on_release=flush_on_release)
+        return listener, transcripts
+
+    def test_continuous_speech_over_three_seconds_is_one_utterance(self):
+        s = FakeSession(active=True)
+        stt = FakeSTT("set a reminder for later today")
+        # 4 s continuous tone + 600 ms silence (1600-sample = 100 ms chunks)
+        chunks = ([_pcm(1600, 2000)] * 40 + [_pcm(1600, 0)] * 6)
+        listener, transcripts = self._make(s, stt, chunks)
+        listener.start()
+        try:
+            deadline = time.monotonic() + 3.0
+            while not transcripts and time.monotonic() < deadline:
+                time.sleep(0.01)
+        finally:
+            listener.stop()
+        self.assertEqual(transcripts, ["set a reminder for later today"])
+        self.assertEqual(len(stt.calls), 1)
+        # The one transcription covered the whole >3 s utterance.
+        self.assertGreaterEqual(len(stt.calls[0]), 3 * 16000 * 2)
+
+    def test_short_pause_does_not_split_utterance(self):
+        s = FakeSession(active=True)
+        stt = FakeSTT("open the browser and search")
+        # 250 ms speech, 300 ms pause (<500 ms hangover), 250 ms speech,
+        # then 600 ms silence.
+        chunks = ([_pcm(1600, 3000)] * 3 + [_pcm(1600, 0)] * 3
+                  + [_pcm(1600, 3000)] * 3 + [_pcm(1600, 0)] * 6)
+        listener, transcripts = self._make(s, stt, chunks)
+        listener.start()
+        try:
+            deadline = time.monotonic() + 3.0
+            while not transcripts and time.monotonic() < deadline:
+                time.sleep(0.01)
+        finally:
+            listener.stop()
+        self.assertEqual(transcripts, ["open the browser and search"])
+        self.assertEqual(len(stt.calls), 1)
+
+    def test_ptt_release_flushes_spoken_utterance(self):
+        s = FakeSession(active=True)
+        stt = FakeSTT("open the files app")
+        # One 100 ms speech chunk opens the VAD; then PTT is released.
+        listener, transcripts = self._make(
+            s, stt, [_pcm(1600, 3000)] * 5, flush_on_release=True,
+            sleep_s=0.05)
+        listener.start()
+        try:
+            time.sleep(0.08)
+            s.listening_active = False
+            deadline = time.monotonic() + 2.0
+            while not transcripts and time.monotonic() < deadline:
+                time.sleep(0.01)
+        finally:
+            listener.stop()
+        self.assertEqual(transcripts, ["open the files app"])
+        self.assertEqual(len(stt.calls), 1)
+
+
 class TestControlWindowVoiceSubmit(unittest.TestCase):
     def test_submit_voice_text_fills_entry_and_runs(self):
         from openskydive.gui import ControlWindow
@@ -562,8 +639,7 @@ class TestGuiVoiceGating(unittest.TestCase):
 
         s = _GateSession(_GateDecider(addressed=0.9, intent=0.9))
         s.listening_active = True
-        # First segment is background chatter (intent low), second is valid.
-        d = _GateDecider(addressed=0.9, intent=0.9)
+        # First utterance is background chatter (intent low), second is valid.
         class DeciderSequence(_GateDecider):
             def __init__(self):
                 super().__init__()
@@ -582,7 +658,10 @@ class TestGuiVoiceGating(unittest.TestCase):
         decider = DeciderSequence()
         s.config.decider = decider
         transcripts = []
-        chunks = [_pcm(400)] * 12
+        # Two spoken utterances separated by >500 ms hangover silence,
+        # then trailing silence so VAD closes the second one.
+        chunks = ([_pcm(400, 1000)] * 8 + [_pcm(400, 0)] * 22
+                  + [_pcm(400, 1000)] * 8 + [_pcm(400, 0)] * 22)
         src = FakeSource(chunks)
         listener = GuiVoiceListener(
             s, transcripts.append,

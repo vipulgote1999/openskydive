@@ -770,6 +770,7 @@ class ControlWindow:
             self._voice_listener = GuiVoiceListener(
                 session, self._on_voice_transcript,
                 busy=lambda: bool(getattr(self.controller, "running", False)),
+                flush_on_release=(str(listen_mode or "").lower() == "ptt"),
                 log=lambda m: print(f"[gui-voice] {m}", flush=True))
             self._voice_listener.start()
             _log_ui("voice_listener_start", {

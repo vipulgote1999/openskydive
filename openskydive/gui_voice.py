@@ -640,7 +640,8 @@ class GuiVoiceListener(threading.Thread):
 
     def __init__(self, session, on_transcript, stt=None,
                  segment_s: float = 3.0, source_factory=None,
-                 busy=None, poll_s: float = 0.1, log=None):
+                 busy=None, poll_s: float = 0.1, log=None,
+                 flush_on_release: bool = False):
         super().__init__(daemon=True, name="openskydive-gui-voice")
         self._session = session
         self._on_transcript = on_transcript
@@ -649,6 +650,7 @@ class GuiVoiceListener(threading.Thread):
         self._source_factory = source_factory
         self._busy = busy or (lambda: False)
         self._poll_s = float(poll_s)
+        self._flush_on_release = bool(flush_on_release)
         self._stop_event = threading.Event()
         self._source = None
         self._log = log or (lambda _m: None)
@@ -759,9 +761,20 @@ class GuiVoiceListener(threading.Thread):
                 self._wait_instruction()
 
     def _capture(self, seg_bytes: int) -> bool:
-        """Capture until one non-empty transcript is emitted (returns
-        True), or listening stops/toggles off/EOF (returns False)."""
+        """Endpoint utterances with Freefall-style energy VAD until one
+        non-empty transcript is emitted (returns True), or listening
+        stops/toggles off/EOF (returns False).
+
+        Replaces fixed 3 s segment transcription, which cut users off
+        mid-sentence at arbitrary segment boundaries.  Speech opens after
+        90 ms above the adaptive noise floor; an utterance closes after
+        500 ms of hangover silence (or steady-noise escape / 20 s cap),
+        keeping short pauses inside the same request.  Releasing PTT
+        flushes the open utterance instead of dropping it.
+        """
         from .voice import chunk_level
+        from .vad import EnergyVAD
+        from .utterance import clean_transcript
         source = self._make_source()
         if source is None:
             message = "no microphone recorder available (arecord)"
@@ -794,22 +807,75 @@ class GuiVoiceListener(threading.Thread):
             "segment_bytes": seg_bytes,
             "segment_s": self._segment_s,
         }, level=logging.DEBUG)
-        buf = bytearray()
-        # Per-utterance decision cache: repeated identical partials/segments
+        # Per-utterance decision cache: repeated identical transcripts
         # within one continuous capture do not re-call the decider.
         decision_cache: dict[str, bool] = {}
         chunk_count = 0
         total_bytes = 0
         last_chunk_log = time.monotonic()
         segment_index = 0
+        vad = EnergyVAD(rate=_RECORD_RATE)
+
+        def handle_utterance(pcm: bytes) -> bool:
+            nonlocal segment_index
+            if not pcm:
+                return False
+            segment_index += 1
+            _log_voice("segment_capture", {
+                "segment_index": segment_index,
+                "segment_bytes": len(pcm),
+                "segment_s": self._segment_s,
+                "chunks": chunk_count,
+                "vad": "energy",
+                "t": round(len(pcm) / 2 / _RECORD_RATE, 3),
+            }, level=logging.DEBUG)
+            self.stt_state = "transcribing"
+            transcribe_start = time.perf_counter()
+            text = self._stt.transcribe(pcm)
+            text = clean_transcript(text or "")
+            transcribe_ms = (time.perf_counter()
+                             - transcribe_start) * 1000.0
+            self.stt_state = "listening"
+            _log_voice("segment_transcribed", {
+                "segment_index": segment_index,
+                "duration_ms": round(transcribe_ms, 3),
+                "has_text": bool(text),
+                **_text_fields(text, key="transcript"),
+            }, level=logging.INFO if text else logging.DEBUG)
+            if not text:
+                return False
+            if not gate_voice_transcript(
+                    self._session, text, cache=decision_cache,
+                    log=self._log):
+                return False
+            if self._stop_event.is_set():
+                return False
+            try:
+                self._on_transcript(text)
+            except Exception as exc:
+                _log_voice("transcript_callback_error", {
+                    "error_type": type(exc).__name__,
+                    "error": _safe_log_text(
+                        f"{type(exc).__name__}: {exc}"),
+                    **_text_fields(text, key="transcript"),
+                }, level=logging.WARNING)
+            return True
+
         try:
             for chunk in source.chunks():
-                if self._stop_event.is_set() or not getattr(
-                        self._session, "listening_active", False):
+                if self._stop_event.is_set():
+                    return False
+                if not getattr(self._session, "listening_active", False):
+                    # Push-to-talk release ends the utterance and keeps what
+                    # was said up to release; toggling listening off drops an
+                    # unfinished buffer (existing toggle semantics).
+                    if self._flush_on_release:
+                        for ev in vad.flush():
+                            if handle_utterance(ev.pcm):
+                                return True
                     return False
                 level = chunk_level(chunk)
                 self._set_level(level)
-                buf += bytes(chunk)
                 chunk_count += 1
                 total_bytes += len(chunk)
                 now = time.monotonic()
@@ -819,52 +885,22 @@ class GuiVoiceListener(threading.Thread):
                         "chunks": chunk_count,
                         "bytes": total_bytes,
                         "level": round(float(level), 4),
-                        "buffered_bytes": len(buf),
+                        "buffered_bytes": len(vad.utterance()),
                     }, level=logging.DEBUG)
                     last_chunk_log = now
-                while len(buf) >= seg_bytes:
-                    seg = bytes(buf[:seg_bytes])
-                    del buf[:seg_bytes]
-                    segment_index += 1
-                    _log_voice("segment_capture", {
-                        "segment_index": segment_index,
-                        "segment_bytes": len(seg),
-                        "segment_s": self._segment_s,
-                        "chunks": chunk_count,
-                    }, level=logging.DEBUG)
-                    self.stt_state = "transcribing"
-                    transcribe_start = time.perf_counter()
-                    text = self._stt.transcribe(seg)
-                    transcribe_ms = (time.perf_counter()
-                                     - transcribe_start) * 1000.0
-                    self.stt_state = "listening"
-                    _log_voice("segment_transcribed", {
-                        "segment_index": segment_index,
-                        "duration_ms": round(transcribe_ms, 3),
-                        "has_text": bool(text),
-                        **_text_fields(text, key="transcript"),
-                    }, level=logging.INFO if text else logging.DEBUG)
-                    if text:
-                        if self._stop_event.is_set() or not getattr(
-                                self._session, "listening_active", False):
-                            return False
-                        if not gate_voice_transcript(
-                                self._session, text, cache=decision_cache,
-                                log=self._log):
-                            continue
-                        if self._stop_event.is_set() or not getattr(
-                                self._session, "listening_active", False):
-                            return False
-                        try:
-                            self._on_transcript(text)
-                        except Exception as exc:
-                            _log_voice("transcript_callback_error", {
-                                "error_type": type(exc).__name__,
-                                "error": _safe_log_text(
-                                    f"{type(exc).__name__}: {exc}"),
-                                **_text_fields(text, key="transcript"),
-                            }, level=logging.WARNING)
-                        return True
+                for ev in vad.feed(chunk, emit_speech=False):
+                    if ev.kind == "start":
+                        _log_voice("vad_start", {
+                            "t": round(ev.t, 3),
+                            "noise_db": round(float(vad.noise_db), 2),
+                        }, level=logging.DEBUG)
+                    elif ev.kind == "end":
+                        if handle_utterance(ev.pcm):
+                            return True
+            # Source EOF: flush a trailing in-progress utterance.
+            for ev in vad.flush():
+                if handle_utterance(ev.pcm):
+                    return True
         except Exception as exc:
             message = f"capture error: {exc}"
             self._log(message)
@@ -880,7 +916,6 @@ class GuiVoiceListener(threading.Thread):
             self.last_error = str(exc)
             self.stt_state = "error"
         finally:
-            buf.clear()
             self._source = None
             try:
                 source.close()
