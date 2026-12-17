@@ -995,6 +995,13 @@ _SYSTEM = (
     "never click menu-bar menus when an accelerator works, and avoid "
     "system-wide destructive shortcuts. After a click or Enter, re-read "
     "the next frame before typing if focus may have changed. "
+    "For text-editor file tasks (xed/gedit): open/focus the editor, wait 2, "
+    "click the empty document area (target empty document body) and type the "
+    "content, then press ctrl+s, wait 2, click the Name field in the Save As "
+    "dialog (target Name field), press ctrl+a, type the full absolute path, "
+    "click the Save button (target Save button) or press Return, wait 2. Do "
+    "not press ctrl+s again while the Save As dialog is open; interact with "
+    "the dialog. "
     "Never ask for passwords or credentials."
 )
 
