@@ -348,8 +348,11 @@ class ServerIdleManager:
         self._started_by_us = True
         deadline = time.monotonic() + max(0.1, float(timeout_s))
         check = ready or self._ready
+        started_wall = time.monotonic()
+        inactive_since = None
         while time.monotonic() < deadline:
             if self.active():
+                inactive_since = None
                 # systemd is-active is true right after process start
                 # (Type=simple); a supplied readiness probe waits for
                 # the websocket port / handshake.
@@ -374,6 +377,25 @@ class ServerIdleManager:
                         return True
                 except Exception:
                     pass
+            else:
+                # The service can start and immediately die (another app's
+                # lifecycle monitor, crash, OOM). Do not sit on a 120s timeout
+                # when systemd already reports it is not running.
+                now = time.monotonic()
+                if inactive_since is None:
+                    inactive_since = now
+                elif (now - inactive_since > 2.0
+                      and now - started_wall > 1.0):
+                    _log_lifecycle(
+                        "load_failed",
+                        {"service": self.service,
+                         "reason": "service exited during load"},
+                        level=logging.WARNING,
+                    )
+                    self._log("model load failed (service exited)")
+                    self._set_status(
+                        "model not loaded — service exited", "blocked")
+                    return False
             time.sleep(0.25)
         _log_lifecycle(
             "load_timeout",

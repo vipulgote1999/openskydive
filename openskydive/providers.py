@@ -1967,8 +1967,14 @@ class DexterProvider:
         if life is not None:
             mgr, port_ready = life
             try:
-                mgr.ensure_loaded(ready=lambda: port_ready(self.url),
-                                  timeout_s=120.0)
+                try:
+                    load_timeout = float(os.environ.get(
+                        "OPENSKYDIVE_DEXTER_LOAD_TIMEOUT", "30"))
+                except Exception:
+                    load_timeout = 30.0
+                mgr.ensure_loaded(
+                    ready=lambda: port_ready(self.url),
+                    timeout_s=max(1.0, load_timeout))
                 mgr.start_monitor()
             except Exception:
                 pass
@@ -3973,7 +3979,14 @@ def resolve_provider(kind: str):
             if life is not None:
                 mgr, port_ready = life
                 try:
-                    mgr.ensure_loaded(ready=lambda: port_ready(provider.url))
+                    try:
+                        load_timeout = float(os.environ.get(
+                            "OPENSKYDIVE_DEXTER_LOAD_TIMEOUT", "30"))
+                    except Exception:
+                        load_timeout = 30.0
+                    mgr.ensure_loaded(
+                        ready=lambda: port_ready(provider.url),
+                        timeout_s=max(1.0, load_timeout))
                     mgr.start_monitor()
                 except Exception:
                     pass

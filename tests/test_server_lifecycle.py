@@ -64,6 +64,22 @@ class TestServerIdleManager(unittest.TestCase):
         self.assertEqual(fake.calls, [])
         self.assertTrue(fake.active)
 
+    def test_ensure_loaded_returns_early_when_service_exits(self):
+        # If the service starts then immediately dies (e.g. another app's
+        # idle monitor stops it), ensure_loaded must not block for the full
+        # timeout waiting for a port that will never open.
+        import time as _time
+
+        class DyingSystemd(FakeSystemd):
+            def is_active(self):
+                return False  # dies immediately after start
+
+        fake = DyingSystemd()
+        mgr, _ = self._mgr(fake, is_active=fake.is_active)
+        t0 = _time.monotonic()
+        self.assertFalse(mgr.ensure_loaded(timeout_s=30.0))
+        self.assertLess(_time.monotonic() - t0, 5.0)
+
     def test_ensure_loaded_start_failure_returns_false(self):
         fake = FakeSystemd()
         fake.fail_start = True
