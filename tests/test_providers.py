@@ -1212,14 +1212,16 @@ class TestPlannedHybridProvider(unittest.TestCase):
         self.assertEqual(kinds[0], "open_url")
         self.assertEqual(acts[0].args["url"],
                          "https://mail.google.com/mail/u/0/#inbox?compose=new")
-        self.assertNotIn("click", kinds)
+        click = next(a for a in acts if a.kind == "click")
+        self.assertIn("Recipients", click.args["target"])
         typed = [a.args["text"] for a in acts if a.kind == "type"]
         self.assertEqual(typed, ["OpenSkydive Test Draft", "Hello from OpenSkydive"])
-        # Keyboard flow: compose=new focuses To -> Tab(Subject) -> type ->
-        # Tab(body) -> type.
-        self.assertEqual(kinds[1:], ["wait", "key", "type", "key", "type", "wait"])
-        self.assertEqual(acts[2].args["keys"], ["Tab"])
-        self.assertEqual(acts[4].args["keys"], ["Tab"])
+        # Keyboard flow: click To -> Tab(Subject) -> type -> Tab(Body) -> type.
+        kinds = [a.kind for a in acts]
+        self.assertEqual(kinds[-5:],
+                         ["key", "type", "key", "type", "wait"])
+        self.assertEqual(acts[-5].args.get("keys"), ["Tab"])
+        self.assertEqual(acts[-3].args.get("keys"), ["Tab"])
 
     def test_gmail_compose_fast_path_parses_recipient_email(self):
         from openskydive.providers import _fast_browser_actions

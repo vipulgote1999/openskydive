@@ -644,6 +644,13 @@ def _fast_mail_actions(text: str) -> list[Action] | None:
                {"url": "https://mail.google.com/mail/u/0/#inbox?compose=new"},
                "fast-path"),
         Action("wait", {"seconds": 4}, "fast-path"),
+        # URL-opened compose does not reliably focus To; a click in the
+        # recipient field gives deterministic keyboard focus (Tab -> Subject
+        # -> Body).  Coordinates target the standard maximized compose layout.
+        Action("click", {"x": 1316, "y": 526,
+                         "target": "To/Recipients field in compose window"},
+               "fast-path"),
+        Action("wait", {"seconds": 1}, "fast-path"),
     ]
     recipient = None
     m = re.search(r"\b[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}\b", raw)
