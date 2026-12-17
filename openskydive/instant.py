@@ -52,6 +52,7 @@ _SCROLL = re.compile(
     r"|\s+(a\s+(?:little\s+)?bit|a\s+little|a\s+lot|more))?$",
     re.I,
 )
+_UNDO_PHRASES = frozenset({"undo", "undo that", "take that back"})
 _NUM = {"a": 1, "an": 1, "one": 1, "two": 2, "three": 3, "four": 4, "five": 5}
 _PAGE_SCROLL = re.compile(
     r"^(?:scroll|go|move)\s+(up|down)\s+(?:by\s+)?"
@@ -142,7 +143,7 @@ _FKEY = re.compile(r"^f(?:[0-9]|1[0-9]|2[0-4])$")
 
 @dataclass(frozen=True)
 class Intent:
-    kind: str  # scroll | press | click | type | open | repeat
+    kind: str  # scroll | press | click | type | open | repeat | undo
     text: str = ""
     keys: tuple[str, ...] = ()
     direction: str = "down"
@@ -362,13 +363,21 @@ def match(
     m = _PLEASE_SUFFIX.search(request)
     if m:
         request = request[: m.start()].rstrip().removesuffix(",")
-    s = (request.replace("’", "'").replace("‘", "'")
-         .replace("“", '"').replace("”", '"').rstrip(" .!").strip())
+    normalized = (request.replace("’", "'").replace("‘", "'")
+                  .replace("“", '"').replace("”", '"').strip())
+    normalized = unicodedata.normalize("NFC", normalized)
+    s = normalized.rstrip(" .!").strip()
     if not s:
         return _miss(text, "empty_after_normalize", platform=platform,
                      app=app)
-    s = unicodedata.normalize("NFC", s)
     low = s.lower()
+
+    # undo: only the standalone phrase, never prose containing "undo".
+    undo_phrase = " ".join(re.sub(r"[.!?,;:]+$", "", low).split())
+    if undo_phrase in _UNDO_PHRASES:
+        keys = ("super", "z") if platform == "macos" else ("ctrl", "z")
+        return _matched(Intent("undo", keys=keys), text,
+                        platform=platform, app=app)
 
     # type: quoted text is always literal; unquoted must not read like a task.
     m_type = re.match(r"^type\s+(.*)$", s, re.I)
@@ -476,10 +485,17 @@ def match(
             Intent("press", keys=(mod, "=" if m.group(1).lower() == "in" else "-")),
             text, platform=platform, app=app)
 
-    m_press = re.match(r"^press\s+(.*)$", s, re.I)
+    # Try the un-stripped text first: a trailing "." or "+" can be the key
+    # itself ("press cmd+.", "press cmd++"). Fall back to the punctuation-
+    # stripped form for ordinary sentence periods/exclamations.
+    m_press = re.match(r"^press\s+(.*)$", normalized, re.I)
     if m_press:
         rest = m_press.group(1).strip()
         keys = _parse_chord(rest, platform)
+        if keys is None and normalized != s:
+            m_press = re.match(r"^press\s+(.*)$", s, re.I)
+            if m_press:
+                keys = _parse_chord(m_press.group(1).strip(), platform)
         if keys is None:
             return _miss(text, "press_unparseable", platform=platform, app=app)
         return _matched(Intent("press", keys=keys), text,
@@ -543,6 +559,9 @@ def plan(intent: Intent, width: int, height: int,
             "modifiers": modifiers,
             "key": key,
         }, source)])
+    if intent.kind == "undo":
+        keys = list(intent.keys) or ["ctrl", "z"]
+        return _planned(intent, [Action("key", {"keys": keys}, source)])
     if intent.kind == "type":
         return _planned(intent, [Action("type", {"text": intent.text}, source)])
     if intent.kind == "open":
