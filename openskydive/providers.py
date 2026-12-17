@@ -710,6 +710,16 @@ def _fast_editor_actions(text: str) -> list[Action] | None:
                        or m.groupdict().get("val2") or "").strip()
             break
     if content is None:
+        for pat in (
+                r"\btype\s+(?:the\s+text\s+|text\s+)?([\"'])(?P<val3>.+?)\1",
+                r"\btype\s+(?:the\s+text\s+|text\s+)?(?P<val4>.+?)\s+"
+                r"(?=(?:,?\s*(?:and\s+)?save\b))"):
+            m = re.search(pat, raw, re.I)
+            if m:
+                content = (m.groupdict().get("val3")
+                           or m.groupdict().get("val4") or "").strip()
+                break
+    if content is None:
         return None
     # Strip trailing clause punctuation that may be attached to unquoted text.
     content = re.sub(r"\s*[.,;]\s*$", "", content).strip()
@@ -1157,8 +1167,9 @@ _SYSTEM = (
     "click the empty document area (target empty document body) and type the "
     "content, then press ctrl+shift+s (Save As; live-tested in xed, plain "
     "ctrl+s is unreliable for unsaved docs), wait 2, click the Name field in the Save As "
-    "dialog (target Name field), press ctrl+a, type the full absolute path, "
-    "click the Save button (target Save button) or press Return, wait 2. Do "
+    "dialog (press alt+n to focus Name, or click target Name field), press ctrl+a, "
+    "type the full absolute path, click the Save button (target Save button) "
+    "or press Return, wait 2. Do "
     "not press ctrl+s again while the Save As dialog is open; interact with "
     "the dialog. "
     "Never ask for passwords or credentials."
@@ -1244,7 +1255,8 @@ _PLAN_SYSTEM = (
     "click the empty document area (target empty document body) and type the "
     "content, then press ctrl+shift+s (Save As; live-tested in xed, plain "
     "ctrl+s is unreliable for unsaved docs), wait 2, click the Name field in "
-    "the Save As dialog (target Name field), press ctrl+a, type the full "
+    "the Save As dialog (press alt+n to focus Name, or click target Name "
+    "field), press ctrl+a, type the full "
     "absolute path, click the Save button (target Save button) or press "
     "Return, wait 2. Do not press ctrl+s again while the Save As dialog is "
     "open; interact with the dialog. "
