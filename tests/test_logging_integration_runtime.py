@@ -462,6 +462,12 @@ class LoggingIntegrationRuntimeTests(unittest.TestCase):
                 if self.calls == 1:
                     return [Action("click", {"x": 5, "y": 6},
                                    "log-provider")]
+                if self.calls == 3:
+                    # New no-progress fail-fast: make visible action progress
+                    # after the rejected verification so the second verify
+                    # (and retry logging lifecycle) still runs.
+                    return [Action("click", {"x": 5, "y": 7},
+                                   "log-provider")]
                 return []
 
         class ScriptedVerifier:
@@ -494,7 +500,7 @@ class LoggingIntegrationRuntimeTests(unittest.TestCase):
         result = session.run_instruction("UNIQUE_SESSION_TASK_omega")
         self.assertTrue(result.verified)
         self.assertIsNone(result.stopped_by)
-        self.assertEqual(provider.calls, 3)
+        self.assertEqual(provider.calls, 4)
         self.assertIn("Verifier rejected", provider.instructions[2])
         self.assertIn("not done yet", provider.instructions[2])
 
@@ -611,8 +617,9 @@ class LoggingIntegrationRuntimeTests(unittest.TestCase):
         self.assertEqual(
             (rr["session_id"], rr["run_id"], rr["instruction_id"]), corr)
         rdata = rr["data"]
-        self.assertEqual(rdata["planned"], 1)
-        self.assertEqual(rdata["executed"], ["click x=5 y=6"])
+        self.assertEqual(rdata["planned"], 2)
+        self.assertEqual(rdata["executed"],
+                         ["click x=5 y=6", "click x=5 y=7"])
         self.assertEqual(rdata["blocked"], [])
         self.assertEqual(rdata["denied"], [])
         self.assertIsNone(rdata["stopped_by"])
