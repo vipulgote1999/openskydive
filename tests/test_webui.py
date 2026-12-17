@@ -1700,6 +1700,36 @@ class TestWebUiSettingsApi(unittest.TestCase):
             time.sleep(0.01)
         self.assertEqual(self.ctl.snapshot()["turns"][0]["status"], "done")
 
+    def test_post_settings_ollaya_verifier_model_applies_and_persists(self):
+        from openskydive import settings as settings_store
+        status, body = _post(self.url + "/api/settings", {
+            "backend": "auto",
+            "provider_preset": "opencode-go",
+            "base_url": "https://opencode.ai/zen/go/v1",
+            "model": "deepseek-v4.1-flash",
+            "reasoning_effort": "none",
+            "stream": True,
+            "dexter_url": "ws://127.0.0.1:19999/ws",
+            "verifier": "ollaya",
+            "verifier_model": "d1:3b-vision",
+            "decider": "off",
+            "decider_model": "",
+            "stt": "auto",
+            "allow_mock": False,
+        })
+        self.assertEqual(status, 200, body)
+        self.assertTrue(body["ok"])
+        self.assertEqual(body["settings"]["verifier"], "ollaya")
+        self.assertEqual(body["settings"]["verifier_model"], "d1:3b-vision")
+        self.assertEqual(body["state"]["verifier"], "ollaya:d1:3b-vision")
+        verifier = self.session.config.verifier
+        self.assertIsNotNone(verifier)
+        self.assertEqual(getattr(verifier, "backend", None),
+                         "ollaya:d1:3b-vision")
+        stored = settings_store.load_settings()
+        self.assertEqual(stored["verifier"], "ollaya")
+        self.assertEqual(stored["verifier_model"], "d1:3b-vision")
+
     def test_post_settings_rejected_while_running(self):
         slow = FakeSession(delay=0.3)
         ctl = WebUiController(slow)
