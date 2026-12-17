@@ -52,12 +52,7 @@ export default function App() {
 
   return (
     <div className={`app ${sk.loaded ? "app--ready" : ""}`}>
-      <div className="backdrop" aria-hidden="true">
-        <span className="backdrop__blob backdrop__blob--coral" />
-        <span className="backdrop__blob backdrop__blob--sky" />
-        <span className="backdrop__blob backdrop__blob--peach" />
-        <span className="backdrop__grid" />
-      </div>
+      <div className="backdrop" aria-hidden="true" />
 
       <TopBar
         state={sk.state}
