@@ -80,6 +80,20 @@ class TestServerIdleManager(unittest.TestCase):
         self.assertFalse(mgr.ensure_loaded(timeout_s=1.0))
         self.assertEqual(fake.calls, [])
 
+    def test_ensure_loaded_tracks_whether_this_process_started_service(self):
+        fake = FakeSystemd()
+        mgr, _ = self._mgr(fake)
+        self.assertFalse(mgr._started_by_us)
+        self.assertTrue(mgr.ensure_loaded(timeout_s=2.0))
+        self.assertTrue(mgr._started_by_us)
+        # Another manager seeing an already-active service must not claim
+        # ownership (so its app-exit hook won't stop another app's server).
+        other = FakeSystemd()
+        other.active = True
+        mgr2, _ = self._mgr(other)
+        self.assertTrue(mgr2.ensure_loaded(timeout_s=2.0))
+        self.assertFalse(mgr2._started_by_us)
+
     def test_idle_check_unloads_after_timeout(self):
         fake = FakeSystemd()
         fake.active = True

@@ -172,6 +172,10 @@ class ServerIdleManager:
         self._mem_free = memory_free_mb or system_available_mb
         self._gpu_free = gpu_free_mb or gpu_available_mb
         self.last_activity: float | None = None
+        # True only when this process started the systemd service. Used by
+        # the app-exit hook so a short-lived CLI/probe process does not stop a
+        # model server that another OpenSkydive process already loaded.
+        self._started_by_us = False
         # Human-readable model lifecycle state shown in the UI footer
         self.status_text: str | None = None
         self.status_kind: str = ""  # loading|loaded|idle-unloaded|memory-unloaded|blocked
@@ -341,6 +345,7 @@ class ServerIdleManager:
             self._set_status("model not loaded — service start failed",
                              "blocked")
             return False
+        self._started_by_us = True
         deadline = time.monotonic() + max(0.1, float(timeout_s))
         check = ready or self._ready
         while time.monotonic() < deadline:
@@ -573,7 +578,9 @@ def get_server_manager() -> ServerIdleManager:
                 idle_s = _env_float("OPENSKYDIVE_IDLE_UNLOAD_S",
                                     DEFAULT_IDLE_UNLOAD_S)
             _manager = ServerIdleManager(idle_s=idle_s)
-            atexit.register(_manager.shutdown)
+            atexit.register(
+                lambda mgr=_manager: mgr.shutdown(
+                    stop_service=mgr._started_by_us))
         return _manager
 
 
