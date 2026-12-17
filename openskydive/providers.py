@@ -958,6 +958,39 @@ def _fast_excalidraw_actions(text: str, *, width: int = 1920,
     return acts
 
 
+def _fast_evince_actions(text: str) -> list[Action] | None:
+    """Deterministic Document Viewer (Evince) PDF open flow.
+
+    Open Evince, wait for its window/focus, Ctrl+O file chooser, Ctrl+L
+    location entry, absolute PDF path, Return, wait for rendering. Avoids
+    focus races that left a real42 attempt typing into Nemo.
+    """
+    raw = str(text or "")
+    low = raw.lower()
+    if not ("evince" in low or "document viewer" in low
+            or "pdf viewer" in low):
+        return None
+    if "pdf" not in low:
+        return None
+    m = re.search(r"(?<![\w/])(/(?:[\w.\-]+/)*[\w.\-]+\.pdf)\b",
+                  raw, re.I)
+    if not m:
+        return None
+    path = m.group(1)
+    return [
+        Action("open_app", {"app": "Evince"}, "fast-path"),
+        Action("wait", {"seconds": 2}, "fast-path"),
+        Action("key", {"keys": ["ctrl", "o"]}, "fast-path"),
+        Action("wait", {"seconds": 2}, "fast-path"),
+        Action("key", {"keys": ["ctrl", "l"]}, "fast-path"),
+        Action("wait", {"seconds": 1}, "fast-path"),
+        Action("type", {"text": path}, "fast-path"),
+        Action("wait", {"seconds": 1}, "fast-path"),
+        Action("key", {"keys": ["Return"]}, "fast-path"),
+        Action("wait", {"seconds": 2}, "fast-path"),
+    ]
+
+
 def _fast_browser_actions(text: str, *, video_lookup=None,
                           width: int = 1920,
                           height: int = 1080) -> list[Action] | None:
@@ -983,6 +1016,9 @@ def _fast_browser_actions(text: str, *, video_lookup=None,
     excalidraw = _fast_excalidraw_actions(text, width=width, height=height)
     if excalidraw is not None:
         return excalidraw
+    evince = _fast_evince_actions(text)
+    if evince is not None:
+        return evince
     # A simple "open <url>" can skip the planner, but mixed instructions
     # ("open <url>, click Compose, draft a mail") need the full planner —
     # returning only open_url would discard the remaining steps.
