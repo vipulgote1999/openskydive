@@ -155,24 +155,63 @@ class CommandSpeechOutput:
             return False
 
 
+_OUTPUT_LOG_LOCK = threading.Lock()
+_LAST_OUTPUT_LOG: tuple[object, tuple] | None = None
+
+
+def _log_speech_output_resolution_once(sig: tuple, data_factory, *,
+                                       level: int = logging.DEBUG) -> None:
+    """Log speech-output resolution only when the result changes.
+
+    ``resolve_speech_output`` is called from the GUI state poller; logging on
+    every call flooded the structured log.  Resolution itself still runs so
+    tests and PATH changes observe the current tools immediately.
+    """
+    global _LAST_OUTPUT_LOG
+    if not _logging_active():
+        return
+    try:
+        state = _logging_utils.get_logging_state()
+    except Exception:
+        state = None
+    with _OUTPUT_LOG_LOCK:
+        previous = _LAST_OUTPUT_LOG
+        if previous is not None and previous[0] is state and previous[1] == sig:
+            return
+        _LAST_OUTPUT_LOG = (state, sig)
+    try:
+        data = data_factory()
+    except Exception:
+        return
+    _log_voice("speech_output_resolution", data, level=level)
+
+
 def resolve_speech_output():
     out = CommandSpeechOutput.discover()
     if out is not None:
         notice = f"speech output via {out.argv[0]}"
-        _log_voice("speech_output_resolution", {
-            "available": True,
-            "backend": out.name,
-            "command": _argv0(out.argv),
-            "notice": _safe_log_text(notice),
-        }, level=logging.INFO)
+        command = _argv0(out.argv)
+        _log_speech_output_resolution_once(
+            (True, out.name, command, notice),
+            lambda: {
+                "available": True,
+                "backend": out.name,
+                "command": command,
+                "notice": _safe_log_text(notice),
+            },
+            level=logging.INFO,
+        )
         return out, notice
     notice = "speech output unavailable (no espeak/spd-say/flite); text events only"
-    _log_voice("speech_output_resolution", {
-        "available": False,
-        "backend": "null",
-        "command": "",
-        "notice": _safe_log_text(notice),
-    })
+    _log_speech_output_resolution_once(
+        (False, "null", "", notice),
+        lambda: {
+            "available": False,
+            "backend": "null",
+            "command": "",
+            "notice": _safe_log_text(notice),
+        },
+    )
     return NullSpeechOutput(), notice
 
 
