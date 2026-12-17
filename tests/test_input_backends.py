@@ -58,6 +58,125 @@ class TestInputBackends(unittest.TestCase):
         self.assertEqual(delay, 0.0)
         self.assertEqual(sleeps, [2.0])
 
+    def test_wait_condition_early_exits_when_window_title_appears(self):
+        backend = SyntheticInputBackend(
+            windows=[{"id": "1", "title": "LibreOffice Writer"}])
+        sleeps = []
+
+        def fake_sleep(sec):
+            sleeps.append(sec)
+            backend.windows.append({"id": "2", "title": "Save As - Writer"})
+
+        ex = ActionExecutor(backend, sleep=fake_sleep)
+        delay = ex.execute(Action("wait", {
+            "seconds": 2.0, "until_window_title": "save as"}))
+        self.assertEqual(delay, 0.0)
+        self.assertEqual(sleeps, [0.05])
+
+    def test_wait_condition_timeout_falls_back_to_seconds_cap(self):
+        backend = SyntheticInputBackend(windows=[])
+        sleeps = []
+        ex = ActionExecutor(backend, sleep=sleeps.append)
+        delay = ex.execute(Action("wait", {
+            "seconds": 0.3, "until_window_title": "Never Appears"}))
+        self.assertEqual(delay, 0.0)
+        self.assertAlmostEqual(sum(sleeps), 0.3, places=6)
+        self.assertTrue(all(0 < s <= 0.0500001 for s in sleeps))
+
+    def test_wait_condition_window_gone_early_exits(self):
+        backend = SyntheticInputBackend(windows=["Save As"])
+        sleeps = []
+
+        def fake_sleep(sec):
+            sleeps.append(sec)
+            backend.windows.clear()
+
+        ex = ActionExecutor(backend, sleep=fake_sleep)
+        ex.execute(Action("wait", {
+            "seconds": 1.5, "until_window_gone": "save as"}))
+        self.assertEqual(sleeps, [0.05])
+
+    def test_wait_condition_file_exists_and_min_bytes(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "out.odp")
+            with open(path, "wb"):
+                pass
+            sleeps = []
+
+            def fake_sleep(sec):
+                sleeps.append(sec)
+                with open(path, "wb") as fh:
+                    fh.write(b"data")
+
+            ex = ActionExecutor(SyntheticInputBackend(), sleep=fake_sleep)
+            ex.execute(Action("wait", {
+                "seconds": 2.0,
+                "until_file_exists": path,
+                "until_file_min_bytes": 3,
+            }))
+            self.assertEqual(sleeps, [0.05])
+
+    def test_wait_condition_file_gone_early_exits(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "old.txt")
+            with open(path, "w") as fh:
+                fh.write("x")
+            sleeps = []
+
+            def fake_sleep(sec):
+                sleeps.append(sec)
+                os.unlink(path)
+
+            ex = ActionExecutor(SyntheticInputBackend(), sleep=fake_sleep)
+            ex.execute(Action("wait", {
+                "seconds": 1.0, "until_file_gone": path}))
+            self.assertEqual(sleeps, [0.05])
+
+    def test_wait_condition_already_met_does_not_consult_poll(self):
+        backend = SyntheticInputBackend(windows=["Save As"])
+
+        def poll():
+            raise AssertionError("poll must not run when no sleep is needed")
+
+        sleeps = []
+        ex = ActionExecutor(backend, sleep=sleeps.append, poll=poll)
+        ex.execute(Action("wait", {
+            "seconds": 2.0, "until_window_title": "Save As"}))
+        self.assertEqual(sleeps, [])
+
+    def test_wait_condition_is_steer_preemptible(self):
+        from openskydive.input_backends import ActionPreempted
+        sleeps = []
+        polls = {"n": 0}
+
+        def poll():
+            polls["n"] += 1
+            return polls["n"] >= 1
+
+        ex = ActionExecutor(SyntheticInputBackend(), sleep=sleeps.append,
+                            poll=poll)
+        with self.assertRaises(ActionPreempted):
+            ex.execute(Action("wait", {
+                "seconds": 2.0, "until_window_title": "Never"}))
+        self.assertEqual(len(sleeps), 1)
+        self.assertAlmostEqual(sleeps[0], 0.01)
+
+    def test_wait_condition_false_poll_does_not_preempt(self):
+        backend = SyntheticInputBackend(windows=[])
+        sleeps = []
+
+        def fake_sleep(sec):
+            sleeps.append(sec)
+            if sum(sleeps) >= 0.02:
+                backend.windows.append("Save As")
+
+        ex = ActionExecutor(backend, sleep=fake_sleep, poll=lambda: False)
+        ex.execute(Action("wait", {
+            "seconds": 1.0, "until_window_title": "Save As"}))
+        self.assertLess(sum(sleeps), 0.1)
+
     def test_pacing_scales_with_cursor_speed(self):
         from openskydive.input_backends import _BASE_DELAY
         for kind, args in (("move", {"x": 1, "y": 2}),
@@ -561,6 +680,22 @@ class TestX11DragIncremental(unittest.TestCase):
             lines = open(record).read().splitlines()
             self.assertGreaterEqual(lines.count("mousemove"), 7)
             self.assertLess(lines.index("mousedown"), lines.index("mouseup"))
+
+    def test_drag_sleeps_are_bounded(self):
+        import openskydive.input_backends as ib
+        from unittest.mock import patch
+        backend = object.__new__(ib.X11InputBackend)
+        backend._expected_window = None
+        sleeps = []
+        with patch.object(ib, "_run", side_effect=lambda *a, **k: None), \
+             patch.object(ib.time, "sleep", sleeps.append):
+            backend.drag(0, 0, 100, 100)
+        self.assertGreaterEqual(len(sleeps), 5)
+        self.assertLess(sum(sleeps), 0.8)
+        self.assertGreaterEqual(sleeps[0], 0.1)
+        self.assertLessEqual(sleeps[0], 0.2)
+        self.assertEqual(backend.held_buttons, [])
+        self.assertEqual(backend.held_keys, [])
 
     def test_drag_alt_opt_in_wraps_with_alt_key(self):
         import tempfile
