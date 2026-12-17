@@ -184,6 +184,40 @@ def _format_confidence(confidence) -> str:
     return f"{number:.2f}"
 
 
+_DEFAULT_VERIFICATION_SETTLE_S = 0.35
+_NAVIGATION_VERIFICATION_SETTLE_S = 3.5
+
+
+def _completion_settle_seconds(executed_actions) -> float:
+    """Settle time before completion verification sees the post-action UI.
+
+    Browser navigations (open_url/open_app/activate_window, or typing in an
+    address/search field then pressing Return/Enter) can take several seconds
+    to paint the new page.  Live real52: verifying 0.35s after search Return
+    captured the previous page twice and wasted two recovery attempts.
+    """
+    actions = list(executed_actions or [])
+    if not actions:
+        return _DEFAULT_VERIFICATION_SETTLE_S
+    last = actions[-1]
+    kind = str(getattr(last, "kind", "") or "")
+    if kind in ("open_url", "open_app", "activate_window"):
+        return _NAVIGATION_VERIFICATION_SETTLE_S
+    if kind == "key":
+        args = getattr(last, "args", {}) or {}
+        try:
+            keys = [str(k).strip().lower() for k in (args.get("keys") or [])]
+        except Exception:
+            keys = []
+        if keys and keys[-1] in ("return", "enter", "kp_enter"):
+            # Typing a URL/query then submitting is a navigation even though
+            # the final action kind is merely "key".
+            for prev in reversed(actions[-3:-1]):
+                if getattr(prev, "kind", "") == "type":
+                    return _NAVIGATION_VERIFICATION_SETTLE_S
+    return _DEFAULT_VERIFICATION_SETTLE_S
+
+
 @dataclass
 class SessionResult:
     instruction: str
@@ -2121,7 +2155,6 @@ class AgentSession:
                         f"frame seq={current.seq} source={current.source}")
             steps = 0
             last_desc: str | None = None
-            last_executed_kind: str | None = None
             repeat_count = 0
             pending: deque = deque()  # unexecuted chunk actions
             recipe_event_sent = False
@@ -2303,9 +2336,8 @@ class AgentSession:
                                 # Apply steering instead of verifying a
                                 # completion claim the user just overrode.
                                 continue
-                            _settle = (3.5 if last_executed_kind in (
-                                "open_url", "open_app", "activate_window")
-                                else 0.35)
+                            _settle = _completion_settle_seconds(
+                                result.executed_actions)
                             current = self._fresh_verification_frame(
                                 buffer, current, settle_s=_settle)
                             outcome = self._evaluate_completion_verification(
@@ -2497,7 +2529,6 @@ class AgentSession:
                             self.history.append(action.describe())
                             seen.append(action.describe())
                             executed_now = True
-                            last_executed_kind = action.kind
                             # Repeat backstop: identical consecutive executions
                             # (a looping live model) stop deterministically
                             # instead of burning steps until max_steps/deadline.
@@ -2581,8 +2612,8 @@ class AgentSession:
                         # Apply steering instead of verifying a completion
                         # claim the user just overrode.
                         continue
-                    _settle = (3.5 if action.kind in (
-                        "open_url", "open_app", "activate_window") else 0.35)
+                    _settle = _completion_settle_seconds(
+                        result.executed_actions)
                     current = self._fresh_verification_frame(
                         buffer, current, settle_s=_settle)
                     outcome = self._evaluate_completion_verification(
