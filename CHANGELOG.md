@@ -5,7 +5,7 @@ This project follows a continuous-improvement loop; see
 `docs/ROADMAP.md` for per-loop records and `docs/BENCHMARKS.md`
 for measured results with live outputs.
 
-## [Unreleased]
+## [0.3.0]
 
 ### Speed optimizations
 - Reduced executor pacing delays (preserving cursor-speed scaling; `wait`
@@ -43,6 +43,15 @@ for measured results with live outputs.
   records `SessionResult.verified`/`verification_reason`/`verification`,
   emits `verify`/`verify-error`/`unverified` events, and stops with
   `stopped_by=unverified` when exhausted.
+- Added the local Ollaya vision verifier (`--verify ollaya[:model]`,
+  default `d1:3b-vision`) with a completed-state probability floor and
+  `EscalatingVerifier` fallback to the configured LLM verifier on
+  rejection/error. Strict rechecks fail closed for explicit cell/row/
+  column/sheet/field positions, quoted literals, named placeholders and
+  title/text boxes; save/export verification accepts visible edited
+  content with the saved filename/path in the app title bar unless a
+  file-manager listing was requested. Completion verification also waits
+  for browser navigation settle after URL/search `Return`.
 - Stop/steer precedence is preserved (including during verification),
   dry-run previews are never completion evidence, verifier errors are
   redacted, and a screenshot is sent only when a screenshot verifier is
@@ -97,8 +106,10 @@ for measured results with live outputs.
 - Migrated the default `--gui` control surface to the **web Flight Deck**:
   a React 19 + TypeScript + Vite frontend (`web/`) served by a stdlib-only
   HTTP/SSE server (`openskydive/webui.py`) on `127.0.0.1` and opened in a
-  Chromium/Chrome app window. The legacy Tk panel remains available with
-  `--gui-backend tk`.
+  Chromium/Chrome app window. The duplicate legacy Tk panel and xed side
+  panel were removed; the web Flight Deck is the sole control UI, with
+  Settings including the Ollaya verifier model field and responsive
+  desktop/narrow-layout polish.
 - Live conversation/action timeline with turn receipts and dry-run
   previews, state-reactive Presence Orb, Drive/Dry-run/Guide mode switch,
   cursor speed control, voice/listening strip, reconnect snapshot +
@@ -123,6 +134,22 @@ for measured results with live outputs.
   `cuda:0`, ~300 ms/model call). Client deps moved to the
   `openskydive[dexter]` extra. See `docs/DEXTER.md`.
 
+### Real-world reliability and fast paths
+- Added deterministic fast paths for xed Save As, Excalidraw transformer
+  diagrams, explicit-site search result URLs (GitHub/DuckDuckGo/YouTube,
+  preserving quoted multi-word queries), LibreOffice Calc A1 formulas,
+  Writer `.odt` save, Impress `.odp` save with template-gallery
+  windowclose dismissal, Evince PDF open, Files/Nemo rename, and Gmail
+  compose. Default `max_steps` raised to 50 and navigation settle waits
+  added before completion verification.
+- Fixed X11 focus tracking for transient dialogs and same-app windows
+  (Evince file chooser), asynchronous activity activation, drag coordinate
+  aliases/validation, native-task filenames misparsed as URLs, LibreOffice
+  launches via `--norestore` without touching recovery data, and
+  creation-provenance false positives. Added learned recipes, named
+  routines, per-app notes, takeover auto-resume, and independent real-world
+  verification log `docs/REALWORLD-TESTS-2026-12-17.md`.
+
 ### Docs and tests
 - Added `docs/FREEFALL-ANALYSIS.md` (Freefall architecture review and
   OpenSkydive comparison), `docs/FREEFALL-OPEN-PRS.md` (open-PR triage),
@@ -134,8 +161,9 @@ for measured results with live outputs.
   verification (unit + session integration), Ollaya/decider hardening,
   voice decider caching/dual predicates, web UI approvals/API races/
   verification streaming, replay validation, safety PR rules, and GUI
-  summary formatting. Fresh full headless suite: **793 tests OK
-  (skipped=42)** on 2026-12-16.
+  summary formatting, real-world app fast paths, focus/dialog handling,
+  and verifier escalation/strict recheck behavior. Fresh full headless
+  suite: **1470 tests OK (skipped=43)** on 2026-12-17.
 
 ## [0.2.0]
 
