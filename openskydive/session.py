@@ -343,6 +343,7 @@ class AgentSession:
         # hooks are best-effort and must never disturb the agent loop.
         self.cursor_overlay = None
         self.guidance_overlay = None
+        self.recipe_store = None
         self.speech_output = speech_output
         self.config = config or SessionConfig()
         if self.config.mode not in ("drive", "dry-run", "guide"):
@@ -909,6 +910,41 @@ class AgentSession:
         if callable(clearer):
             try:
                 clearer()
+            except Exception:
+                pass
+
+    def _record_recipe_outcome(self, result: SessionResult,
+                               instruction: str,
+                               executed_actions: list[Action]) -> None:
+        """Learn only independently verified successes; penalize bad recipes."""
+        store = getattr(self, "recipe_store", None)
+        if store is None:
+            return
+        rid = getattr(self.provider, "last_recipe_id", None)
+        replanned = bool(getattr(self.provider, "recipe_replanned", False))
+        instant_used = any(e.kind == "instant" for e in result.events)
+        dry_run = (self.config.mode != "drive"
+                   or any(e.kind == "dry-run" for e in result.events))
+        ok = (result.verified is True and result.stopped_by is None
+              and not result.steered and not result.denied
+              and not result.blocked and not dry_run)
+        if rid:
+            if ok and not replanned:
+                try:
+                    store.record_success(rid)
+                except Exception:
+                    pass
+            elif result.stopped_by not in ("stop", "takeover", "deadline",
+                                          "no-frame"):
+                try:
+                    store.record_failure(rid)
+                except Exception:
+                    pass
+            if replanned:
+                return
+        if ok and not rid and executed_actions and not instant_used:
+            try:
+                store.learn(instruction, executed_actions, verified=True)
             except Exception:
                 pass
 
@@ -1898,6 +1934,7 @@ class AgentSession:
 
         buffer = LatestFrameBuffer()
         producer = FrameProducer(self.frame_source, buffer, self.config.fps)
+        executed_actions: list[Action] = []
         producer.start()
         try:
             frame = buffer.get_latest(timeout=self.config.first_frame_timeout)
@@ -1929,6 +1966,7 @@ class AgentSession:
             last_executed_kind: str | None = None
             repeat_count = 0
             pending: deque = deque()  # unexecuted chunk actions
+            recipe_event_sent = False
             loop_instruction = instruction  # planner-facing (steer/feedback)
             instant_eligible = True
             verify_attempt = 1
@@ -2129,6 +2167,11 @@ class AgentSession:
                     run_list = list(actions) if chunk_mode else actions[:1]
                     pending.extend(run_list[1:])
                     action = run_list[0]
+                action_source = str(getattr(action, "source", "") or "")
+                if action_source.startswith("recipe:") and not recipe_event_sent:
+                    recipe_event_sent = True
+                    self._event(result, "recipe",
+                                f"reused learned recipe {action_source.split(':', 1)[1]}")
                 if self._stop.is_set():
                     result.stopped_by = "stop"
                     self._event(result, "stopped", "stop requested")
@@ -2264,6 +2307,8 @@ class AgentSession:
                                 step_acted = True
                             self._record_executed(result, action)
                             self._mark_dry_run_preview(result, action)
+                            if not dry_run_preview:
+                                executed_actions.append(action)
                             result.executed.append(action.describe())
                             self.history.append(action.describe())
                             seen.append(action.describe())
@@ -2482,6 +2527,11 @@ class AgentSession:
                 f"stopped_by={result.stopped_by or '-'}")
             if self.state == "running":
                 self._set_state("idle")
+            try:
+                self._record_recipe_outcome(result, original_instruction,
+                                            executed_actions)
+            except Exception:
+                pass
             self._log_result_summary(
                 result, time.monotonic() - start_t, input_mode=input_mode)
             self._cursor_finish_result(result)

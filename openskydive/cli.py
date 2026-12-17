@@ -360,6 +360,30 @@ def _close_guidance_overlay(session, reason: str = "exit") -> None:
     }, level=logging.INFO)
 
 
+def _resolve_recipe_store(args, session, notices) -> None:
+    """Attach the verified-success recipe store and wrap the provider."""
+    explicit = getattr(args, "recipes", None)
+    env_flag = str(os.environ.get("OPENSKYDIVE_RECIPES", "")).strip().lower()
+    if explicit is False or env_flag in ("0", "false", "off", "no", "disable", "disabled"):
+        return
+    if getattr(args, "demo", False):
+        return
+    if (explicit is None and not env_flag and "unittest" in sys.modules
+            and not os.environ.get("OPENSKYDIVE_RECIPE_FILE")):
+        return
+    try:
+        from .recipes import RecipeProvider, resolve_recipe_store
+        store = resolve_recipe_store()
+        if not store.enabled:
+            return
+        session.recipe_store = store
+        session.provider = RecipeProvider(session.provider, store)
+        notices.append(
+            f"learned recipes: enabled ({store.stats()['path']})")
+    except Exception as exc:
+        notices.append(f"learned recipes: unavailable ({type(exc).__name__}: {exc})")
+
+
 def _resolve_guidance_for_session(args, session, notices) -> None:
     """Create the separate floating guidance-card overlay when available."""
     explicit = getattr(args, "guidance_overlay", None)
@@ -564,6 +588,7 @@ def build_session(args):
     holder["session"] = session
     _resolve_cursor_for_session(args, session, notices)
     _resolve_guidance_for_session(args, session, notices)
+    _resolve_recipe_store(args, session, notices)
     return session, speech_input, notices
 
 
@@ -1175,6 +1200,13 @@ def main(argv=None) -> int:
                         "floating guidance step cards over any app (Freefall-style); "
                         "auto on X11 DISPLAY, off for headless/demo; env "
                         "OPENSKYDIVE_GUIDANCE_OVERLAY=auto|1|0")
+    p.add_argument("--recipes", action=argparse.BooleanOptionalAction,
+                   default=None,
+                   help="learn and reuse verified-success task recipes "
+                        "(exact + parameterized workflows; coordinate-free only); "
+                        "in-memory lookup replaces planner calls on repeat tasks; "
+                        "env OPENSKYDIVE_RECIPES=1|0, file "
+                        "OPENSKYDIVE_RECIPE_FILE or ~/.local/state/openskydive/recipes.json")
     p.add_argument("--log-dir", default=None,
                    help="directory for structured debug logs and events.jsonl "
                         "(default: OPENSKYDIVE_LOG_DIR or "
