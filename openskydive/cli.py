@@ -644,7 +644,7 @@ def build_session(args):
     if verify_spec.lower() != "off":
         resolve_spec = verify_spec
         if (verify_model and ":" not in verify_spec
-                and verify_spec.lower() == "openai-compatible"):
+                and verify_spec.lower() in ("openai-compatible", "ollaya")):
             resolve_spec = f"{verify_spec}:{verify_model}"
         verify_settings = dict(effective)
         verify_settings["verifier"] = resolve_spec
