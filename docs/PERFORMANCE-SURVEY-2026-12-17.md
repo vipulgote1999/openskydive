@@ -318,3 +318,36 @@ Survey scope: re-derived 65 recent runs (2202.6 s wall) and inspected
   confirm 42` completed in **8s** including wrapper/env overhead; active
   `Calculator`, screenshot shows `21×2 = 42`. This confirms the launcher and
   system installation now include the performance optimizations.
+
+## Audit follow-up fixes (v0.3.3)
+
+Addressing the independent root-cause audit (verification 40%, waits 39%,
+cursor flight 4–24%, voice gate fail-open, GUI poller log churn):
+
+- **Adaptive verification settle (`session.py`)**: `_fresh_verification_frame`
+  now polls frames in 40ms chunks; navigation settle returns after a
+  significantly changed frame plus short quiescence (~0.25s) instead of always
+  sleeping 3.5s; small settle 0.35s stays as safe fallback when unchanged;
+  stop/steer break immediately.
+- **Condition-based waits (`actions.py`, `input_backends.py`, `providers.py`)**:
+  wait actions accept validated declarative `until_window_title/gone`,
+  `until_file_exists/gone`, `until_file_min_bytes` with `seconds` as max cap;
+  fast paths use file/window readiness for Impress/Writer/xed/Evince/Nemo;
+  planner prompts discourage unnecessary/long fixed waits and document
+  readiness conditions. Live direct fast paths: Impress 9.17s→**6.53s**,
+  Writer 9.38s→**6.76s**, Nemo 8.03s→**5.90s**, Evince 5.23s→**4.34s**.
+  End-to-end Writer CLI task **10s** (was 25s originally, -60%).
+- **Cursor flight + drag (`cursor_overlay.py`, `input_backends.py`)**: flight
+  clamp 0.55–1.20s → **0.06–0.22s**; X11 drag settle sleeps cut from
+  0.3/0.1/0.05/0.3 to 0.15/0.06/0.025/0.18 preserving motion steps and
+  release safety. Live full 45-action Excalidraw fast path **13.73s**.
+- **Voice gate (`decide.py`)**: decider HTTP error/malformed replies still fail
+  open for clearly actionable commands, but clearly incomplete partials
+  (`"I want you to"`, `"can you"`, `"open"`, `"please"`) now fail closed and
+  are uncached, preventing wasted planning/verification cycles.
+- **GUI poller/log churn (`webui.py`, `gui_voice.py`, `hex_stt.py`, `voice.py`,
+  `netpolicy.py`)**: 2–5s TTL caches for voice/model/speech/settings status,
+  invalidation on settings/listening changes; discovery/status/speech/URL
+  validation logs deduplicated per state change/session, removing ~20
+  events/sec idle log flood while keeping live state dynamic.
+- **Tests**: full headless suite **1527 tests OK (skipped=43)**.
