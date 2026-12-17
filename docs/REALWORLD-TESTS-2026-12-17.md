@@ -57,3 +57,27 @@ pointer-heavy tasks on the 6 GB GPU host used Dexter grounding + LLM verifier.
 - Freefall parity Wave 2 backlog remains (`docs/FREEFALL-PARITY-PLAN-2026-12-17.md`).
 - Self-improving learned-recipe/reuse loop: design discussion pending user
   scoping answer (identical tasks vs parameterized workflow reuse).
+
+## Follow-up tests (same day)
+
+- **Guidance overlay end-to-end** (`real15-guidance.log`): real planned
+  session emitted `overlay_text` (font 24, center) and `annotate` (circle
+  at 500,400 label Tool) on the current desktop. Ollaya D1 verified 0.73 in
+  6 s; independent screenshot (`/tmp/opencode/e2e/guidance-e2e-07.png`)
+  shows the white rounded guidance card with wrapped step text + accent dot,
+  orange annotation ring/label, and the OpenSkydive cursor overlay with
+  system pointer hidden — **MATCH**.
+- **Learned recipe cache** (`real14-recipe-*.log`): Calculator `12 * 12`
+  task learned after D1 verification 0.86; a later run logged
+  `recipe — reused learned recipe r-9ee6261661`, made no planner call,
+  verified D1 0.79 in 7 s; independent screenshot shows `12×12 = 144`
+  (`/tmp/opencode/e2e/indep-calc-recipe.png`); recipe file mode 0600 —
+  **MATCH**.
+- **Real-audio VAD/early STT** (read-only Hex history WAV fixtures):
+  167 (5.00 s), 168 (4.54 s), 169 (6.30 s) streamed through VAD + early
+  transcription + `VoiceTranscriber` (Hex Parakeet) produced transcripts
+  matching the full-file transcription; 169 used the early snapshot
+  (`early_used=True`). Real 3 s microphone quiet-room capture
+  (`arecord -f S16_LE -r 16000 -c 1`) produced `transcripts=[]` and
+  `stt_calls=0` — **MATCH**.
+- Full suite after voice/early/VAD changes: `Ran 1383 tests — OK (skipped=43)`.
