@@ -228,11 +228,16 @@ class TestSessionVerification(unittest.TestCase):
         r = s.run_instruction("finish the task")
 
         self.assertEqual(provider.calls, 2)
-        self.assertEqual(len(verifier.calls), 2)
-        self.assertEqual([c["attempts"] for c in verifier.calls], [1, 2])
+        # New no-progress fail-fast: after the allowed feedback retry
+        # again returns no actions with an unchanged screen, stop without
+        # paying for a second verifier call.
+        self.assertEqual(len(verifier.calls), 1)
+        self.assertEqual([c["attempts"] for c in verifier.calls], [1])
         self.assertEqual(r.stopped_by, "unverified")
         self.assertFalse(r.verified)
-        self.assertEqual(r.verification_reason, "not yet")
+        self.assertIn("no progress after rejected verification",
+                      r.verification_reason)
+        self.assertIn("not yet", r.verification_reason)
         self.assertNotIn("planner-done", kinds(r))
         self.assertIn("unverified", kinds(r))
         self.assertEqual(r.executed, [])
