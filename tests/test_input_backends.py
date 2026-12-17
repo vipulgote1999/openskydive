@@ -51,12 +51,12 @@ class TestInputBackends(unittest.TestCase):
         ex.execute(Action("click", {"x": 1, "y": 2}))
         self.assertEqual(sleeps, [_BASE_DELAY["click"]])
 
-    def test_wait_action_has_no_pacing_sleep(self):
+    def test_wait_action_sleeps_requested_seconds(self):
         sleeps = []
         ex = ActionExecutor(SyntheticInputBackend(), sleep=sleeps.append)
         delay = ex.execute(Action("wait", {"seconds": 2}))
         self.assertEqual(delay, 0.0)
-        self.assertEqual(sleeps, [])
+        self.assertEqual(sleeps, [2.0])
 
     def test_pacing_scales_with_cursor_speed(self):
         from openskydive.input_backends import _BASE_DELAY

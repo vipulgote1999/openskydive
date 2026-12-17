@@ -1442,7 +1442,7 @@ def resolve_input_backend(kind: str):
 # Post-action pacing (scaled 1/cursor_speed). Kept small: input backends
 # are synchronous and the session's fresh-frame wait already gives apps a
 # chance to react; long sleeps here stacked up per step in multi-step
-# click/navigation flows. "wait" is a planning no-op and is not paced.
+# click/navigation flows. "wait" sleeps exactly its requested seconds.
 _BASE_DELAY = {"move": 0.01, "click": 0.02, "double_click": 0.03,
                "right_click": 0.02, "drag": 0.05, "scroll": 0.015,
                "type": 0.01, "key": 0.015, "open_app": 0.05,
@@ -1545,7 +1545,14 @@ class ActionExecutor:
             elif kind == "activate_window": b.activate_window(str(a.get("title", "")))
             elif kind == "send_message": b.send_message(str(a.get("text", "")))
             elif kind == "delete_file": b.delete_file(str(a.get("target", "")))
-            elif kind in ("wait", "annotate", "overlay_text", "speak"):
+            elif kind == "wait":
+                secs = float(a.get("seconds", 1.0) or 0.0)
+                if secs > 0:
+                    # Real sleep so pages can load before the next step or
+                    # verification (steer-preemptible via _pace's poll).
+                    self._pace(secs)
+                delay = 0.0
+            elif kind in ("annotate", "overlay_text", "speak"):
                 pass  # handled by session/overlay, no desktop input
             else:  # pragma: no cover - Action validates kinds
                 raise ValueError(f"cannot execute kind {kind!r}")
