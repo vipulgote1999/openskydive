@@ -154,6 +154,54 @@ _APP_TASK_WORDS = frozenset({
 })
 
 
+_APP_CLASS_ALIASES = {
+    "files": ("nemo",), "file manager": ("nemo",), "nemo": ("nemo",),
+    "text editor": ("xed",), "xed": ("xed",),
+    "calculator": ("calculator", "gnome-calculator"),
+    "gnome calculator": ("calculator", "gnome-calculator"),
+    "google chrome": ("google-chrome", "chrome"),
+    "chrome": ("google-chrome", "chrome"),
+    "chromium": ("chromium", "chromium-browser"),
+    "brave": ("brave-browser", "brave"),
+    "firefox": ("firefox",),
+    "visual studio code": ("code",), "vscode": ("code",),
+    "terminal": ("terminal", "gnome-terminal"),
+    "settings": ("gnome-control-center", "settings"),
+}
+
+
+def _app_match_tokens(app) -> list[str]:
+    """WM_CLASS / title match tokens for re-activating a running app."""
+    raw = str(app or "").strip().lower()
+    if not raw:
+        return []
+    tokens: list[str] = []
+    for tok in _APP_CLASS_ALIASES.get(raw, ()):
+        tokens.append(tok)
+    norm = re.sub(r"[^a-z0-9]+", "-", raw).strip("-")
+    if norm:
+        tokens.append(norm)
+    try:
+        for cand in _app_candidates(str(app)):
+            c = cand.lower()
+            if c.endswith(".desktop"):
+                c = c[:-len(".desktop")]
+            tokens.append(c)
+            last = re.split(r"[.\-_]", c)[-1]
+            if last:
+                tokens.append(last)
+    except Exception:
+        pass
+    out: list[str] = []
+    for tok in tokens:
+        if len(tok) < 2 or tok in out:
+            continue
+        if not re.match(r"^[a-z0-9._-]+$", tok):
+            continue
+        out.append(tok)
+    return out
+
+
 def _app_candidates(app) -> list[str]:
     """gtk-launch desktop-id candidates for a model-supplied app name:
     known display-name mapping first, then the raw name, then a
@@ -1005,6 +1053,67 @@ class X11InputBackend:
                 except Exception:
                     pass
             raise
+    def _search_class_windows(self, token: str) -> list[str]:
+        try:
+            r = subprocess.run(
+                ["xdotool", "search", "--onlyvisible", "--class", token],
+                capture_output=True, text=True, timeout=3,
+                stdin=subprocess.DEVNULL)
+            if r.returncode != 0:
+                return []
+            return [ln.strip() for ln in r.stdout.splitlines() if ln.strip()]
+        except Exception:
+            return []
+
+    def _window_title(self, wid) -> str:
+        try:
+            r = subprocess.run(
+                ["xdotool", "getwindowname", str(wid)],
+                capture_output=True, text=True, timeout=2,
+                stdin=subprocess.DEVNULL)
+            return r.stdout.strip() if r.returncode == 0 else ""
+        except Exception:
+            return ""
+
+    def _find_app_window(self, app) -> str | None:
+        """Best existing visible window for a running application."""
+        tokens = _app_match_tokens(app)
+        if not tokens:
+            return None
+        matches: list[str] = []
+        seen: set[str] = set()
+        for tok in tokens:
+            for wid in self._search_class_windows(tok):
+                if wid in seen:
+                    continue
+                seen.add(wid)
+                title = self._window_title(wid)
+                low = title.lower()
+                if not low or low in ("desktop", "muffin guard window"):
+                    continue
+                matches.append(wid)
+        if matches:
+            try:
+                active = self._active_window_id()
+            except Exception:
+                active = None
+            if active and active in matches:
+                return active
+            return matches[0]
+        # Fallback: title substring for apps whose WM_CLASS is unusual.
+        try:
+            windows = self.list_windows()
+        except Exception:
+            windows = []
+        for w in windows:
+            low = str(w.get("title", "")).lower()
+            if not low or low in ("desktop", "muffin guard window"):
+                continue
+            for tok in tokens:
+                if len(tok) >= 4 and tok in low:
+                    return str(w.get("id"))
+        return None
+
     def _visible_window_ids(self) -> list[str]:
         try:
             r = subprocess.run(["xdotool", "search", "--onlyvisible", "."],
@@ -1129,19 +1238,60 @@ class X11InputBackend:
                 pass
 
     def open_app(self, app):
-        state = {"before": None}
+        state = {"before": None, "existing": None}
 
         def on_phase(phase):
             if phase == "before":
                 state["before"] = set(self._visible_window_ids())
+                try:
+                    state["existing"] = self._find_app_window(app)
+                except Exception:
+                    state["existing"] = None
             else:
                 before = state["before"]
-                if before is not None:
+                if before is None:
+                    return
+                existing = state["existing"]
+                # Give a new window a brief look; if the app was already
+                # running (no new window appears) re-activate its existing
+                # window instead of failing focus after a 5s poll.
+                activated = False
+                try:
+                    for _ in range(2 if existing else 10):
+                        new = [w for w in self._visible_window_ids()
+                               if w not in before]
+                        if new:
+                            self._activate_window(new[-1])
+                            self._expected_window = new[-1]
+                            activated = True
+                            break
+                        time.sleep(0.5)
+                except Exception:
+                    pass
+                if not activated:
+                    target = None
                     try:
-                        self._focus_new_window(before, attempts=10)
-                        self._track_focus()
+                        visible = set(self._visible_window_ids())
                     except Exception:
-                        pass  # focus is best-effort; launch already succeeded
+                        visible = set()
+                    if existing and (not visible or existing in visible):
+                        target = existing
+                    else:
+                        try:
+                            target = self._find_app_window(app)
+                        except Exception:
+                            target = None
+                    if target:
+                        try:
+                            self._activate_window(target)
+                            self._expected_window = target
+                            activated = True
+                        except Exception:
+                            pass
+                try:
+                    self._track_focus()
+                except Exception:
+                    pass  # focus is best-effort; launch already succeeded
 
         _launch_app(app, on_phase)
 

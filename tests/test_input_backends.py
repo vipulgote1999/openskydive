@@ -163,6 +163,67 @@ class TestInputBackends(unittest.TestCase):
             ib._gtk_launch("LibreOffice Calc")  # must not raise or block
         self.assertLess(_time.monotonic() - t0, 1.0)
 
+    def test_app_match_tokens_cover_display_names(self):
+        from openskydive.input_backends import _app_match_tokens
+        self.assertIn("nemo", _app_match_tokens("Files"))
+        self.assertIn("xed", _app_match_tokens("Text Editor"))
+        self.assertIn("calculator", _app_match_tokens("Calculator"))
+        self.assertIn("calendar", _app_match_tokens("Calendar"))
+
+    def test_find_app_window_skips_desktop_and_prefers_active(self):
+        import openskydive.input_backends as ib
+        b = object.__new__(ib.X11InputBackend)
+        b._search_class_windows = lambda tok: ["10", "20", "30"] if tok == "nemo" else []
+        titles = {"10": "Desktop", "20": "Documents", "30": "Music"}
+        b._window_title = lambda wid: titles.get(str(wid), "")
+        b._active_window_id = lambda: "30"
+        self.assertEqual(b._find_app_window("Files"), "30")
+        b._active_window_id = lambda: "999"
+        self.assertEqual(b._find_app_window("Files"), "20")
+
+    def test_open_app_reactivates_existing_window_when_no_new_window(self):
+        from unittest.mock import patch
+        import openskydive.input_backends as ib
+        b = object.__new__(ib.X11InputBackend)
+        b._visible_window_ids = lambda: ["55", "77"]
+        b._find_app_window = lambda app: "77"
+        b._activate_window = lambda wid: activated.append(wid)
+        b._track_focus = lambda: None
+        b._expected_window = None
+        activated = []
+
+        def fake_launch(app, on_phase):
+            on_phase("before")
+            on_phase("after")
+
+        with patch.object(ib, "_launch_app", side_effect=fake_launch), \
+             patch.object(ib.time, "sleep", lambda s: None):
+            b.open_app("Files")
+        self.assertEqual(activated, ["77"])
+        self.assertEqual(b._expected_window, "77")
+
+    def test_open_app_prefers_new_window_when_one_appears(self):
+        from unittest.mock import patch
+        import openskydive.input_backends as ib
+        b = object.__new__(ib.X11InputBackend)
+        seqs = [["1"], ["1", "2"], ["1", "2"]]
+        b._visible_window_ids = lambda: seqs.pop(0) if seqs else ["1", "2"]
+        b._find_app_window = lambda app: "1"
+        b._activate_window = lambda wid: activated.append(wid)
+        b._track_focus = lambda: None
+        b._expected_window = None
+        activated = []
+
+        def fake_launch(app, on_phase):
+            on_phase("before")
+            on_phase("after")
+
+        with patch.object(ib, "_launch_app", side_effect=fake_launch), \
+             patch.object(ib.time, "sleep", lambda s: None):
+            b.open_app("Calculator")
+        self.assertEqual(activated, ["2"])
+        self.assertEqual(b._expected_window, "2")
+
     def test_press_key_normalizes_key_names(self):
         # Live models emit uppercase keysym names ("TAB", "ENTER")
         # which xdotool silently no-ops — cells never advanced and
