@@ -214,7 +214,7 @@ class SessionConfig:
     # Auto-resume after user takeover once the user's pointer stops moving
     # for this many seconds (0/None disables). Explicit resume/stop always win.
     takeover_auto_resume_s: float | None = 10.0
-    max_steps: int = 25                 # planner steps per instruction
+    max_steps: int = 50                 # planner steps per instruction
     frame_wait_timeout: float = 0.5     # max wait for the feed to advance per step
     # Short, steer-preemptible grace before asking the frame producer for an
     # early post-action capture (only used when no newer frame already
