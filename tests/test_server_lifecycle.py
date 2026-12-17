@@ -32,6 +32,7 @@ class FakeSystemd:
 
 class TestServerIdleManager(unittest.TestCase):
     def _mgr(self, fake, **kw):
+        owned = kw.pop("owned", True)
         clock = kw.pop("clock", None) or [0.0]
         clock_fn = kw.pop("clock_fn", None)
         mgr = ServerIdleManager(
@@ -47,6 +48,8 @@ class TestServerIdleManager(unittest.TestCase):
             memory_free_mb=kw.pop("memory_free_mb", lambda: 8192.0),
             gpu_free_mb=kw.pop("gpu_free_mb", lambda: 9999.0),
             **kw)
+        if owned:
+            mgr._started_by_us = True
         return mgr, clock
 
     def test_ensure_loaded_starts_when_inactive(self):
@@ -98,7 +101,7 @@ class TestServerIdleManager(unittest.TestCase):
 
     def test_ensure_loaded_tracks_whether_this_process_started_service(self):
         fake = FakeSystemd()
-        mgr, _ = self._mgr(fake)
+        mgr, _ = self._mgr(fake, owned=False)
         self.assertFalse(mgr._started_by_us)
         self.assertTrue(mgr.ensure_loaded(timeout_s=2.0))
         self.assertTrue(mgr._started_by_us)
@@ -106,7 +109,7 @@ class TestServerIdleManager(unittest.TestCase):
         # ownership (so its app-exit hook won't stop another app's server).
         other = FakeSystemd()
         other.active = True
-        mgr2, _ = self._mgr(other)
+        mgr2, _ = self._mgr(other, owned=False)
         self.assertTrue(mgr2.ensure_loaded(timeout_s=2.0))
         self.assertFalse(mgr2._started_by_us)
 
@@ -122,6 +125,15 @@ class TestServerIdleManager(unittest.TestCase):
         self.assertTrue(mgr.check_idle())
         self.assertFalse(fake.active)
         self.assertEqual(fake.calls, ["stop"])
+
+    def test_idle_does_not_stop_service_started_by_another_process(self):
+        fake = FakeSystemd()
+        fake.active = True
+        mgr, clock = self._mgr(fake, idle_s=60.0, owned=False)
+        mgr.touch()
+        clock[0] = 500.0
+        self.assertFalse(mgr.check_idle())
+        self.assertTrue(fake.active)
 
     def test_touch_resets_idle_timer(self):
         fake = FakeSystemd()

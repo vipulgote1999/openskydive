@@ -421,6 +421,11 @@ class ServerIdleManager:
                 return False
             if not self.available() or not self.active():
                 return False
+            # Never idle-stop a service another OpenSkydive process loaded:
+            # an idle manager in one process would otherwise bounce/kill the
+            # model server another process (or CLI trial) just started.
+            if not self._started_by_us:
+                return False
             _log_lifecycle(
                 "idle_unload",
                 {"service": self.service, "idle_s": self.idle_s},
@@ -430,6 +435,7 @@ class ServerIdleManager:
                       f"unloading model (stopping {self.service})")
             ok = self._runner("stop")
             if ok:
+                self._started_by_us = False
                 _log_lifecycle(
                     "unloaded",
                     {"service": self.service, "reason": "idle",
