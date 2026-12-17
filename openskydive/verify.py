@@ -528,7 +528,7 @@ class OpenAICompatibleVerifier:
         api_key: str,
         base_url: str = "https://api.openai.com/v1",
         model: str = "gpt-4o-mini",
-        timeout: float = 15.0,
+        timeout: float = 25.0,
         transport: Transport | None = None,
         max_image_width: int = 960,
     ) -> None:
