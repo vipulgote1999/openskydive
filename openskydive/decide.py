@@ -1119,13 +1119,16 @@ VOICE_GATE_THRESHOLD = 0.5
 class VoiceGateResult:
     """Structured outcome of gating a voice transcript through the decider.
 
-    ``verdict`` is True when the transcript may be acted on (or the gate
-    failed open), False when the decider validly says it is not addressed
-    to the agent or not a complete intent. ``probs`` carries the valid
+    ``verdict`` is True when the transcript may be acted on, False when the
+    decider validly says it is not addressed to the agent or not a complete
+    intent. When the decider fails or returns malformed/out-of-range
+    answers the gate fails open (True) for clearly actionable requests but
+    fails closed (False) for obviously incomplete partials such as trailing
+    connectors or bare request openers. ``probs`` carries the valid
     probabilities that were returned (when any), ``reason`` is a short
     human-readable explanation, ``cached`` marks a memoized verdict, and
-    ``error`` carries a redacted failure detail for fail-open results
-    (None on valid/no-decider results).
+    ``error`` carries a redacted failure detail for fail-open/fail-closed
+    error results (None on valid/no-decider results).
     """
 
     verdict: bool
@@ -1193,6 +1196,49 @@ def _voice_gate_answers(answers: Any) -> tuple[dict[str, float], list[str]]:
     return probs, problems
 
 
+def _voice_request_clearly_incomplete(text: str) -> bool:
+    """Conservative local completeness check for fail-closed error paths.
+
+    Only used when the decider is unavailable or returned unusable answers.
+    Clear imperatives with an object (for example ``"open editor"``) stay
+    allowed so decider outages do not block actionable requests, while
+    trailing partials and bare openers/fragments (``"I want you to"``,
+    ``"can you"``, ``"open"``, ``"please"``) are rejected.
+    """
+    stripped = (text or "").strip()
+    if not stripped:
+        return False
+    if is_trailing_partial(stripped):
+        return True
+    return _intent_complete_level(stripped) < VOICE_GATE_THRESHOLD
+
+
+def _voice_gate_error_result(
+    text: str,
+    detail: str,
+    *,
+    probs: dict[str, float] | None = None,
+) -> "VoiceGateResult":
+    """Build the fail-open/fail-closed result for a decider error path.
+
+    ``detail`` must already be redacted. Error results are never cached by
+    the caller so a later retry can consult the decider again.
+    """
+    if _voice_request_clearly_incomplete(text):
+        return VoiceGateResult(
+            verdict=False,
+            probs=dict(probs or {}),
+            reason=f"fail-closed: incomplete voice request ({detail})",
+            error=detail,
+        )
+    return VoiceGateResult(
+        verdict=True,
+        probs=dict(probs or {}),
+        reason=f"fail-open: {detail}",
+        error=detail,
+    )
+
+
 async def voice_gate(
     decider: Any,
     text: str,
@@ -1204,11 +1250,15 @@ async def voice_gate(
     """Gate a voice transcript with the configured decider (async).
 
     Asks for both ``addressed_to_agent`` and ``intent_complete`` in one
-    decider call. No decider / empty text / malformed answers / decider
-    exceptions fail open with ``verdict=True``. A valid low probability
-    (``< threshold``) blocks (``verdict=False``). Missing, malformed and
-    out-of-range answers are never cached; valid verdicts are memoized
-    under the exact ``text`` key when ``cache`` is provided.
+    decider call. No decider / empty text fail open with ``verdict=True``.
+    Decider exceptions and missing/malformed/out-of-range answers fail open
+    for clearly actionable requests but fail closed (``verdict=False``) for
+    obviously incomplete local partials (trailing connectors, bare openers or
+    fragments). A valid low probability (``< threshold``) blocks
+    (``verdict=False``), and a valid high score on a trailing partial is
+    vetoed. Missing, malformed, out-of-range and error-path answers are
+    never cached; valid verdicts are memoized under the exact ``text`` key
+    when ``cache`` is provided.
     """
     gate_start = time.perf_counter()
     log_threshold = threshold if threshold is not None else VOICE_GATE_THRESHOLD
@@ -1264,21 +1314,12 @@ async def voice_gate(
         secret = getattr(decider, "api_key", "")
         detail = redact(f"{type(exc).__name__}: {exc}",
                         extra=(secret if isinstance(secret, str) else "",))
-        return _finish(VoiceGateResult(
-            verdict=True,
-            reason=f"fail-open: {detail}",
-            error=detail,
-        ))
+        return _finish(_voice_gate_error_result(text, detail))
 
     probs, problems = _voice_gate_answers(answers)
     if problems:
         detail = redact("; ".join(problems))
-        return _finish(VoiceGateResult(
-            verdict=True,
-            probs=probs,
-            reason=f"fail-open: {detail}",
-            error=detail,
-        ))
+        return _finish(_voice_gate_error_result(text, detail, probs=probs))
 
     addressed = probs["addressed_to_agent"]
     intent = probs["intent_complete"]
@@ -1316,7 +1357,10 @@ def voice_gate_sync(
     """Synchronous wrapper around :func:`voice_gate` for thread callbacks.
 
     Uses ``asyncio.run`` normally and falls back to a short-lived helper
-    thread when called from a thread that already has a running loop.
+    thread when called from a thread that already has a running loop. If
+    even the helper thread fails, the redacted error result fails open for
+    clearly actionable requests and fails closed for obviously incomplete
+    partials, exactly like :func:`voice_gate` error paths.
     """
     start = time.perf_counter()
     try:
@@ -1345,8 +1389,7 @@ def voice_gate_sync(
     detail = redact(
         f"{type(box.get('error')).__name__}: {box.get('error')}",
         extra=(secret if isinstance(secret, str) else "",))
-    result = VoiceGateResult(verdict=True, reason=f"fail-open: {detail}",
-                             error=detail)
+    result = _voice_gate_error_result(text, detail)
     _emit_voice_gate_log(
         decider, text, state, result,
         threshold=threshold if threshold is not None else VOICE_GATE_THRESHOLD,
