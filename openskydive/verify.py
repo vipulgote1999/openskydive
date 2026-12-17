@@ -367,6 +367,18 @@ _SYSTEM_PROMPT = (
     "sufficient evidence of the saved file unless the instruction explicitly "
     "requires the file listed in a file manager/folder view; do not reject "
     "solely because no file-manager window is open. "
+    "Interpret noisy user instructions by intent as well: speech-to-text or "
+    "typing errors, phonetic spellings, split/joined words and filler noise "
+    "are not grounds to reject an otherwise correct result. Correct obvious "
+    "identifier typos in context (for example spoken 'name at gmail dot com' "
+    "or an obvious Gmail task written as 'rategmail.com' means gmail.com) "
+    "while still honoring explicit quoted literal and positional requirements "
+    "above. Evaluate only requirements actually stated by the user: do not "
+    "require optional fields the planner merely attempted or invented (for "
+    "example an email Subject when the user only asked to draft a recipient "
+    "and message); leaving unrequested fields blank is fine. Conversely, a "
+    "missing or wrong requested recipient, subject, body, path, or location "
+    "must not be accepted merely because the action history intended it. "
     "If the target or expected result is not visible, answer verified false. "
     "Reply "
     "with ONLY a JSON object of the form "
@@ -1030,8 +1042,10 @@ class OllayaVerifier:
             "completed": {
                 "type": "noul",
                 "instructions": (
-                    "The requested task is visibly completed on screen, not "
-                    "paused, halfway, or failed."),
+                    "The user's intended requested result is visibly completed "
+                    "on screen — not paused, halfway, or failed. Interpret noisy "
+                    "speech-to-text or typing mistakes by intent and do not "
+                    "require unrequested optional fields."),
             },
             "status": {
                 "type": "choice",
