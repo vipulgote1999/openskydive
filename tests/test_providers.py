@@ -1264,6 +1264,23 @@ class TestPlannedHybridProvider(unittest.TestCase):
         self.assertIn(["alt", "n"], keys)
         self.assertIn(["Return"], keys)
 
+    def test_editor_fast_path_accepts_quoted_type_without_into_phrase(self):
+        from openskydive.providers import _fast_browser_actions
+        acts = _fast_browser_actions(
+            "Open the Text Editor (xed), type 'OpenSkydive route test 24', "
+            "and save the file as /tmp/opencode/e2e/real24-note.txt")
+        self.assertIsNotNone(acts)
+        self.assertEqual(acts[0].kind, "open_app")
+        self.assertEqual(acts[0].args["app"], "xed")
+        typed = [a.args["text"] for a in acts if a.kind == "type"]
+        self.assertEqual(typed, ["OpenSkydive route test 24",
+                                 "/tmp/opencode/e2e/real24-note.txt"])
+        keys = [a.args["keys"] for a in acts if a.kind == "key"]
+        self.assertIn(["ctrl", "n"], keys)
+        self.assertIn(["ctrl", "shift", "s"], keys)
+        self.assertIn(["alt", "n"], keys)
+        self.assertEqual(keys[-1], ["Return"])
+
     def test_editor_fast_path_requires_abs_path_and_ignores_plain_open(self):
         from openskydive.providers import _fast_browser_actions
         self.assertIsNone(_fast_browser_actions(
