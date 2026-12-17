@@ -1049,7 +1049,9 @@ _SYSTEM = (
     "first (and wait briefly) before interacting with its fields. If the "
     "dialog is already open, do not click its opener again; to type into a "
     "message body containing a signature, click an empty spot above the "
-    "signature first. "
+    "signature first. If the CURRENT screenshot already visibly shows the "
+    "requested end result, reply with {\"actions\": []} immediately — "
+    "do not click around just to confirm; the verifier checks the screen. "
     "Return at most ONE action per reply: the single next step. "
     "You are re-asked after every action with a fresh frame and a list "
     "of already executed actions and failed attempts. If the task is "
@@ -1088,7 +1090,12 @@ _PLAN_SYSTEM = (
     "Never assume a dialog/form is already open; conversely if the needed "
     "dialog/form IS already open in the screenshot (e.g. a Gmail compose "
     "window), do not click its Compose/open button again — fill the existing "
-    "one. When typing a message with a signature block, click an empty area "
+    "one. If the CURRENT screenshot already visibly shows the requested end "
+    "result (e.g. the target folder is open with the requested item visible, "
+    "or the requested message is open), return {\"actions\": []} "
+    "immediately — do not add unnecessary navigation clicks just to "
+    "confirm; the verifier re-checks the screen. When typing a message with a "
+    "signature block, click an empty area "
     "ABOVE the signature before typing. Allowed "
     "kinds: move, click, double_click, right_click, drag, scroll, "
     "type, key, wait, open_app, open_url, activate_window, annotate, "
@@ -1894,8 +1901,10 @@ class OpenAICompatibleProvider:
                      "is playing), not merely because an app, site, or "
                      "URL was opened. Return the concrete ordered action "
                      "list now, including alternative steps for any "
-                     "failed attempts (only return an empty list if the "
-                     "task is truly impossible)."}]},
+                     "failed attempts — UNLESS the current screenshot "
+                     "already visibly shows the requested end result, in "
+                     "which case return the empty list again to let the "
+                     "verifier check it."}]},
             ]
             actions = _scale_actions(
                 self._call_messages(messages + nudge), factor)

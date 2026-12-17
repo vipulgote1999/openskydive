@@ -531,7 +531,7 @@ class OpenAICompatibleVerifier:
         model: str = "gpt-4o-mini",
         timeout: float = 25.0,
         transport: Transport | None = None,
-        max_image_width: int = 960,
+        max_image_width: int = 1920,
     ) -> None:
         self.api_key = api_key or ""
         self.base_url = base_url
@@ -577,7 +577,7 @@ class OpenAICompatibleVerifier:
             return "data:image/png;base64," + base64.b64encode(png).decode("ascii")
         # Large screenshot: JPEG + byte budget keeps verifier bodies small
         # (large PNG data URLs were causing gateway 403/413 responses).
-        jpeg = _jpeg_data_url(frame, self.max_image_width or 960,
+        jpeg = _jpeg_data_url(frame, self.max_image_width or 1920,
                               self.image_max_bytes)
         if jpeg is not None:
             self._last_image_info = {

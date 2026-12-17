@@ -161,6 +161,15 @@ class TestHeuristicVerifier(unittest.TestCase):
         self.assertFalse(r.verified)
 
 
+class TestVerifierResolutionDefault(unittest.TestCase):
+    def test_openai_verifier_keeps_full_text_resolution_by_default(self):
+        # Downscaling a 1080p screenshot to 960px made folder labels
+        # unreadable (Nemo 'OpenSkydive Test Folder' falsely rejected).
+        from openskydive.verify import OpenAICompatibleVerifier
+        v = OpenAICompatibleVerifier(api_key="k", transport=lambda p: {})
+        self.assertEqual(v.max_image_width, 1920)
+
+
 class TestEscalatingVerifier(unittest.TestCase):
     def test_primary_success_does_not_call_fallback(self):
         from openskydive.verify import EscalatingVerifier, VerificationResult
