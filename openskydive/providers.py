@@ -1069,6 +1069,14 @@ _PLAN_SYSTEM = (
     "press Space. On Linux use ctrl+... shortcuts (not cmd); avoid "
     "clicking menu bars when a keyboard accelerator exists, and avoid "
     "system-wide destructive shortcuts. "
+    "For text-editor file tasks (xed/gedit): open/focus the editor, wait 2, "
+    "click the empty document area (target empty document body) and type the "
+    "content, then press ctrl+shift+s (Save As; live-tested in xed, plain "
+    "ctrl+s is unreliable for unsaved docs), wait 2, click the Name field in "
+    "the Save As dialog (target Name field), press ctrl+a, type the full "
+    "absolute path, click the Save button (target Save button) or press "
+    "Return, wait 2. Do not press ctrl+s again while the Save As dialog is "
+    "open; interact with the dialog. "
     "Never ask for passwords or credentials."
 )
 
