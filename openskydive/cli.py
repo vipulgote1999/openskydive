@@ -419,14 +419,91 @@ def _resolve_guidance_for_session(args, session, notices) -> None:
             f"guidance overlay: unavailable ({type(exc).__name__}: {exc})")
 
 
+def _x11_private_candidates():
+    """Visible X11 windows as privacy.TargetCandidate entries."""
+    import re
+    import subprocess
+    from .privacy import ProcessProbe, TargetCandidate
+
+    try:
+        r = subprocess.run(
+            ["xdotool", "search", "--onlyvisible", "."],
+            capture_output=True, text=True, timeout=3,
+            stdin=subprocess.DEVNULL)
+        ids = [ln.strip() for ln in r.stdout.splitlines() if ln.strip()]             if r.returncode == 0 else []
+    except Exception:
+        ids = []
+    probe = ProcessProbe()
+    out = []
+    aliases = {
+        "gnome-calculator": ("Calculator", "gnome calculator"),
+        "google-chrome": ("Google Chrome", "Chrome"),
+        "chromium": ("Chromium",),
+        "nemo": ("Files", "Nemo", "File Manager"),
+        "xed": ("Text Editor", "xed"),
+        "code": ("Visual Studio Code", "code"),
+    }
+    for wid in ids:
+        try:
+            pr = subprocess.run(
+                ["xprop", "-id", str(wid), "_NET_WM_PID", "WM_CLASS"],
+                capture_output=True, text=True, timeout=2,
+                stdin=subprocess.DEVNULL)
+            text = pr.stdout or ""
+        except Exception:
+            continue
+        m = re.search(r"_NET_WM_PID\(CARDINAL\)\s*=\s*(\d+)", text)
+        if not m:
+            continue
+        pid = int(m.group(1))
+        start = probe.start_time(pid)
+        if start is None:
+            continue
+        classes = re.findall(r'"([^"]+)"', text.split("WM_CLASS", 1)[-1]) \
+            if "WM_CLASS" in text else []
+        names = list(probe.names(pid))
+        for cls in classes:
+            if cls and cls not in names:
+                names.append(cls)
+        low = {n.lower() for n in names}
+        for key, extra in aliases.items():
+            if key in low:
+                names.extend(extra)
+        name = probe.comm(pid) or (classes[0] if classes else "")
+        out.append(TargetCandidate(
+            pid=pid, name=name, exe=probe.exe_path(pid) or "",
+            start_time=start, window_id=int(wid),
+            names=names, display=os.environ.get("DISPLAY")))
+    return out
+
+
+def _resolve_private_binding(query: str):
+    from .privacy import PrivacyError, resolve_target
+    if not os.environ.get("DISPLAY"):
+        raise PrivacyError("--private requires an X11 DISPLAY for target binding")
+    return resolve_target(query, _x11_private_candidates())
+
+
 def build_session(args):
     notices: list[str] = []
     idle_s = getattr(args, "idle_unload_s", None)
     if idle_s is not None:
         from .server_lifecycle import configure
         configure(idle_s)
-    frame_source, note = resolve_frame_source(args.display_backend)
+    private_binding = None
+    private_scope = None
+    private_query = getattr(args, "private", None)
+    if private_query:
+        private_binding = _resolve_private_binding(private_query)
+        private_scope = private_binding
+    frame_source, note = resolve_frame_source(
+        args.display_backend, private_scope=private_scope)
     notices.append(f"frames: {note}")
+    if private_binding is not None:
+        notices.append(
+            f"private mode: target pid={private_binding.pid} "
+            f"name={private_binding.name or '?'} "
+            f"window_id={private_binding.window_id} (capture-only)")
     input_kind = ("wayland" if args.display_backend == "portal"
                   else args.display_backend)
     input_backend, note = resolve_input_backend(input_kind)
@@ -550,6 +627,9 @@ def build_session(args):
         decider=decider,
         verifier=verifier,
         max_re_verifications=max_re_verifications,
+        private=(private_binding.to_dict() if private_binding is not None else None),
+        privacy=({"mode": "private", "pid": private_binding.pid}
+                 if private_binding is not None else None),
         confirm_via_ui=bool(
             getattr(args, "gui", False)
             and getattr(args, "gui_backend", "web") == "web"
@@ -1201,6 +1281,10 @@ def main(argv=None) -> int:
                    help="provider/backend strategy (default: saved settings, env OPENSKYDIVE_BACKEND, or auto)")
     p.add_argument("--display-backend", default="auto",
                    choices=["auto", "synthetic", "x11", "wayland", "portal"])
+    p.add_argument("--private", metavar="APP|pid:N", default=None,
+                   help="private capture: bind one app instance (exact app "
+                        "name or pid:N) and capture only its windows onto a "
+                        "black canvas (fail-closed; no fullscreen fallback)")
     p.add_argument("--overlay", default="auto", choices=["auto", "headless", "tk"])
     p.add_argument("--cursor-overlay", action=argparse.BooleanOptionalAction,
                    default=None,

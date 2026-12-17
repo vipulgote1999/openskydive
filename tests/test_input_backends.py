@@ -207,13 +207,28 @@ class TestInputBackends(unittest.TestCase):
         self.assertEqual(activated, ["77"])
         self.assertEqual(b._expected_window, "77")
 
+    def test_open_app_focuses_existing_before_launching(self):
+        from unittest.mock import patch
+        import openskydive.input_backends as ib
+        b = object.__new__(ib.X11InputBackend)
+        b._find_app_window = lambda app: "77"
+        b._activate_window = lambda wid: activated.append(wid)
+        b._track_focus = lambda: None
+        b._expected_window = None
+        activated = []
+        with patch.object(ib, "_launch_app",
+                          side_effect=AssertionError("must not launch duplicate")):
+            b.open_app("Calculator")
+        self.assertEqual(activated, ["77"])
+        self.assertEqual(b._expected_window, "77")
+
     def test_open_app_prefers_new_window_when_one_appears(self):
         from unittest.mock import patch
         import openskydive.input_backends as ib
         b = object.__new__(ib.X11InputBackend)
         seqs = [["1"], ["1", "2"], ["1", "2"]]
         b._visible_window_ids = lambda: seqs.pop(0) if seqs else ["1", "2"]
-        b._find_app_window = lambda app: "1"
+        b._find_app_window = lambda app: None
         b._activate_window = lambda wid: activated.append(wid)
         b._track_focus = lambda: None
         b._expected_window = None

@@ -239,6 +239,9 @@ class SessionConfig:
     # this verifier before accepting planner-done/completion claims.
     verifier: object | None = None
     max_re_verifications: int = 2
+    # Private capture target binding (privacy.py) / mode metadata.
+    private: object | None = None
+    privacy: object | None = None
 
     def __post_init__(self) -> None:
         self.max_re_verifications = max(0, int(self.max_re_verifications))

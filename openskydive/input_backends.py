@@ -1271,6 +1271,22 @@ class X11InputBackend:
                 pass
 
     def open_app(self, app):
+        # Prefer focusing an already-running app window instead of launching
+        # a duplicate instance (live: Calculator/Nemo allow multiple windows,
+        # so gtk-launch created a second blank window while private capture
+        # stayed bound to the old instance).
+        try:
+            existing_now = self._find_app_window(app)
+        except Exception:
+            existing_now = None
+        if existing_now:
+            try:
+                self._activate_window(existing_now)
+                self._expected_window = existing_now
+                self._track_focus()
+                return
+            except Exception:
+                pass
         state = {"before": None, "existing": None}
 
         def on_phase(phase):
